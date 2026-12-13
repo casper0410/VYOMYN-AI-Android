@@ -23,22 +23,27 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
-import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
- * Handles zero-permission Photo Picker / SAF media ingestion, URI permission persistence,
- * managed local copies when needed, real metadata extraction, bounded low-memory thumbnails,
- * PCM audio waveform extraction, freeze-frame capture, and lossless video->audio extraction.
+ * Handles zero-permission Photo Picker / SAF media ingestion, durable URI permission or verified
+ * managed copy, truthful metadata validation (never fabricating 1s for corrupt media), dynamically
+ * bounded thumbnail memory cache (P2), sequential drained PCM waveform peaks (E13), freeze frames (E08),
+ * and validated video->audio extraction (E15).
  */
 class MediaImportManager(
     private val context: Context,
     private val storage: ProjectStorageManager,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
-    // Bounded memory cache (12 MB ceiling) — avoids full-resolution bitmap copies
+    // Dynamically resizable bounded memory cache wired to ResourcePolicyManager (Audit P2)
     private val thumbnailMemCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
+    }
+
+    fun updateCacheBudget(budgetBytes: Long) {
+        val clamped = budgetBytes.coerceIn(2L * 1024L * 1024L, 24L * 1024L * 1024L).toInt()
+        thumbnailMemCache.resize(clamped)
     }
 
     fun clearMemoryCaches() {
@@ -47,8 +52,8 @@ class MediaImportManager(
 
     /**
      * Imports a user-selected URI (video, audio, or image), persists read permission where supported,
-     * inspects real stream metadata, and falls back to an app-private managed copy if URI access
-     * cannot be persisted. Never modifies the original file.
+     * or requires a verified app-private managed copy if URI access cannot be persisted (Audit D2, E01).
+     * Never modifies the original file.
      */
     suspend fun importMediaUri(
         projectId: String,
@@ -68,21 +73,30 @@ class MediaImportManager(
             }
             val sizeBytes = queryFileSize(uri)
 
-            // If URI permission couldn't be persisted (e.g., transient Photo Picker grant) and storage permits,
-            // create an explicit app-private managed copy so the project survives restarts.
+            // Audit D2: Transient content:// URIs MUST have a verified managed copy so projects
+            // never become broken after restart; if storage is insufficient, fail clearly.
             var managedCopyPath: String? = null
-            if (forceManagedCopy || (!persisted && uri.scheme == "content")) {
+            val needsManagedCopy = forceManagedCopy || (!persisted && uri.scheme == "content")
+            if (needsManagedCopy) {
                 val estSize = sizeBytes.coerceAtLeast(1024L)
-                if (storage.hasEnoughStorage(estSize)) {
-                    val ext = displayName.substringAfterLast('.', missingDelimiterValue = defaultExtFor(kind))
-                    managedCopyPath = storage.copyUriToManagedStorage(projectId, uri, ext).getOrNull()?.absolutePath
+                if (!storage.hasEnoughStorage(estSize)) {
+                    throw IllegalStateException("Insufficient storage to create a durable local copy of '$displayName'.")
                 }
+                val ext = displayName.substringAfterLast('.', missingDelimiterValue = defaultExtFor(kind))
+                val copied = storage.copyUriToManagedStorage(projectId, uri, ext).getOrThrow()
+                managedCopyPath = copied.absolutePath
             }
 
-            when (kind) {
-                MediaAssetKind.VIDEO -> inspectVideoAsset(uri, managedCopyPath, displayName, mimeType, sizeBytes)
-                MediaAssetKind.AUDIO -> inspectAudioAsset(uri, managedCopyPath, displayName, mimeType, sizeBytes)
-                MediaAssetKind.IMAGE -> inspectImageAsset(uri, managedCopyPath, displayName, mimeType, sizeBytes)
+            try {
+                when (kind) {
+                    MediaAssetKind.VIDEO -> inspectVideoAsset(uri, managedCopyPath, displayName, mimeType, sizeBytes)
+                    MediaAssetKind.AUDIO -> inspectAudioAsset(uri, managedCopyPath, displayName, mimeType, sizeBytes)
+                    MediaAssetKind.IMAGE -> inspectImageAsset(uri, managedCopyPath, displayName, mimeType, sizeBytes)
+                }
+            } catch (t: Throwable) {
+                // Clean up managed copy if media metadata inspection fails (corrupt/unsupported file)
+                managedCopyPath?.let { runCatching { File(it).delete() } }
+                throw t
             }
         }
     }
@@ -108,11 +122,12 @@ class MediaImportManager(
     ): MediaAssetRef {
         val retriever = MediaMetadataRetriever()
         var durationUs = 0L
-        var width = 1920
-        var height = 1080
+        var width = 0
+        var height = 0
         var rotation = 0
         var hasAudio = false
         var fps = 30f
+        var hasVideoTrack = false
 
         try {
             if (managedPath != null) {
@@ -121,35 +136,48 @@ class MediaImportManager(
                 retriever.setDataSource(context, uri)
             }
             durationUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
-            width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1920
-            height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1080
+            width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != null
+            if (width > 0 && height > 0) hasVideoTrack = true
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 fps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toFloatOrNull() ?: 30f
             }
+        } catch (_: Throwable) {
+            // Fall through to MediaExtractor inspection
         } finally {
             runCatching { retriever.release() }
         }
 
-        // Refine frame rate via MediaExtractor track format if available
         val extractor = MediaExtractor()
         try {
             if (managedPath != null) extractor.setDataSource(managedPath) else extractor.setDataSource(context, uri, null)
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val trackMime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
-                if (trackMime.startsWith("video/") && fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                    fps = runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) }
-                        .getOrElse { fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() }
-                        .coerceIn(1f, 240f)
+                if (trackMime.startsWith("video/")) {
+                    hasVideoTrack = true
+                    if (width <= 0 && fmt.containsKey(MediaFormat.KEY_WIDTH)) width = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                    if (height <= 0 && fmt.containsKey(MediaFormat.KEY_HEIGHT)) height = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    if (durationUs <= 0L && fmt.containsKey(MediaFormat.KEY_DURATION)) durationUs = fmt.getLong(MediaFormat.KEY_DURATION)
+                    if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        fps = runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) }
+                            .getOrElse { fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() }
+                            .coerceIn(1f, 240f)
+                    }
                 }
                 if (trackMime.startsWith("audio/")) hasAudio = true
             }
         } catch (_: Throwable) {
-            // Keep retriever fallback
+            // Keep retriever metadata if valid
         } finally {
             runCatching { extractor.release() }
+        }
+
+        // Audit E01/D2: Reject corrupt or zero-duration videos instead of fabricating 1s / 1080p
+        if (!hasVideoTrack || width <= 0 || height <= 0 || durationUs <= 0L) {
+            throw IllegalArgumentException("'$displayName' is not a valid playable video (missing video track or zero duration).")
         }
 
         return MediaAssetRef(
@@ -159,7 +187,7 @@ class MediaImportManager(
             displayName = displayName,
             kind = MediaAssetKind.VIDEO,
             mimeType = mimeType,
-            durationUs = durationUs.coerceAtLeast(1_000_000L),
+            durationUs = durationUs,
             width = width,
             height = height,
             frameRate = fps,
@@ -178,12 +206,39 @@ class MediaImportManager(
         sizeBytes: Long
     ): MediaAssetRef {
         val retriever = MediaMetadataRetriever()
-        val durationUs = try {
+        var durationUs = 0L
+        try {
             if (managedPath != null) retriever.setDataSource(managedPath) else retriever.setDataSource(context, uri)
-            (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 10_000L) * 1000L
+            durationUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
+        } catch (_: Throwable) {
         } finally {
             runCatching { retriever.release() }
         }
+
+        var hasAudioTrack = durationUs > 0L
+        val extractor = MediaExtractor()
+        try {
+            if (managedPath != null) extractor.setDataSource(managedPath) else extractor.setDataSource(context, uri, null)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val trackMime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (trackMime.startsWith("audio/")) {
+                    hasAudioTrack = true
+                    if (durationUs <= 0L && fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                        durationUs = fmt.getLong(MediaFormat.KEY_DURATION)
+                    }
+                    break
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            runCatching { extractor.release() }
+        }
+
+        if (!hasAudioTrack || durationUs <= 0L) {
+            throw IllegalArgumentException("'$displayName' is not a valid playable audio file.")
+        }
+
         return MediaAssetRef(
             id = UUID.randomUUID().toString(),
             uriString = uri.toString(),
@@ -191,7 +246,7 @@ class MediaImportManager(
             displayName = displayName,
             kind = MediaAssetKind.AUDIO,
             mimeType = mimeType,
-            durationUs = durationUs.coerceAtLeast(1_000_000L),
+            durationUs = durationUs,
             sizeBytes = if (managedPath != null) File(managedPath).length() else sizeBytes,
             hasAudio = true,
             isMissing = false
@@ -213,6 +268,9 @@ class MediaImportManager(
                 context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
             }
         }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            throw IllegalArgumentException("'$displayName' could not be decoded as a valid image.")
+        }
         return MediaAssetRef(
             id = UUID.randomUUID().toString(),
             uriString = uri.toString(),
@@ -221,8 +279,8 @@ class MediaImportManager(
             kind = MediaAssetKind.IMAGE,
             mimeType = mimeType,
             durationUs = 4_000_000L,
-            width = opts.outWidth.coerceAtLeast(1),
-            height = opts.outHeight.coerceAtLeast(1),
+            width = opts.outWidth,
+            height = opts.outHeight,
             sizeBytes = if (managedPath != null) File(managedPath).length() else sizeBytes,
             hasAudio = false,
             isMissing = false
@@ -278,9 +336,7 @@ class MediaImportManager(
                         runCatching { retriever.release() }
                     }
                 }
-                MediaAssetKind.IMAGE -> {
-                    decodeSampledImage(asset, maxWidth, maxHeight)
-                }
+                MediaAssetKind.IMAGE -> decodeSampledImage(asset, maxWidth, maxHeight)
                 MediaAssetKind.AUDIO -> null
             }
         }.getOrNull()
@@ -308,7 +364,7 @@ class MediaImportManager(
     }
 
     /**
-     * Extracts a clean high-resolution frame at the playhead for non-destructive Freeze Frame insertion.
+     * Extracts a clean high-resolution frame at the playhead for non-destructive Freeze Frame insertion (Audit E08).
      */
     suspend fun captureFreezeFrame(
         projectId: String,
@@ -317,6 +373,7 @@ class MediaImportManager(
     ): Result<String> = withContext(ioDispatcher) {
         runCatching {
             val retriever = MediaMetadataRetriever()
+            val clampedTimeUs = sourceTimeUs.coerceIn(0L, asset.durationUs.coerceAtLeast(0L))
             val frame = try {
                 if (!asset.managedCopyPath.isNullOrBlank()) {
                     retriever.setDataSource(asset.managedCopyPath)
@@ -325,31 +382,40 @@ class MediaImportManager(
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     retriever.getScaledFrameAtTime(
-                        sourceTimeUs,
+                        clampedTimeUs,
                         MediaMetadataRetriever.OPTION_CLOSEST,
                         1920,
                         1080
                     )
                 } else {
-                    retriever.getFrameAtTime(sourceTimeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    retriever.getFrameAtTime(clampedTimeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                 }
             } finally {
                 runCatching { retriever.release() }
             } ?: throw IllegalStateException("Could not decode frame at requested position")
 
             val outFile = storage.createFreezeFrameFile(projectId)
-            FileOutputStream(outFile).use { fos ->
-                frame.compress(Bitmap.CompressFormat.PNG, 100, fos)
-                fos.flush()
+            try {
+                FileOutputStream(outFile).use { fos ->
+                    if (!frame.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                        throw IllegalStateException("Failed to encode freeze frame PNG")
+                    }
+                    fos.flush()
+                    fos.fd.sync()
+                }
+            } catch (t: Throwable) {
+                runCatching { outFile.delete() }
+                throw t
+            } finally {
+                frame.recycle()
             }
-            frame.recycle()
             outFile.absolutePath
         }
     }
 
     /**
      * Losslessly extracts the audio stream from a source video file into an independent app-private .m4a file
-     * using MediaExtractor + MediaMuxer so users can detach, mix, fade, or trim audio separately.
+     * using dynamic buffer sizing, stream validation, and cleanup on failure (Audit E15).
      */
     suspend fun extractAudioFromVideo(
         projectId: String,
@@ -359,6 +425,9 @@ class MediaImportManager(
             val extractor = MediaExtractor()
             var muxer: MediaMuxer? = null
             val outFile = storage.createExtractedAudioFile(projectId)
+            var extractedDurationUs = 0L
+            var sampleCount = 0
+
             try {
                 if (!videoAsset.managedCopyPath.isNullOrBlank()) {
                     extractor.setDataSource(videoAsset.managedCopyPath)
@@ -381,18 +450,42 @@ class MediaImportManager(
                     throw IllegalStateException("Selected video clip contains no audio track to extract.")
                 }
 
+                val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime != MediaFormat.MIMETYPE_AUDIO_AAC &&
+                    mime != MediaFormat.MIMETYPE_AUDIO_MPEG &&
+                    mime != MediaFormat.MIMETYPE_AUDIO_OPUS &&
+                    mime != MediaFormat.MIMETYPE_AUDIO_FLAC &&
+                    mime != MediaFormat.MIMETYPE_AUDIO_AMR_NB &&
+                    mime != MediaFormat.MIMETYPE_AUDIO_AMR_WB
+                ) {
+                    throw IllegalStateException("Audio codec '$mime' cannot be losslessly remuxed into MP4 container.")
+                }
+
+                extractedDurationUs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                    audioFormat.getLong(MediaFormat.KEY_DURATION)
+                } else {
+                    videoAsset.durationUs
+                }
+
+                val maxInputSize = if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceIn(64 * 1024, 4 * 1024 * 1024)
+                } else {
+                    512 * 1024
+                }
+
                 extractor.selectTrack(audioTrackIndex)
                 muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 val muxTrackIndex = muxer.addTrack(audioFormat)
                 muxer.start()
 
-                val buffer = ByteBuffer.allocate(256 * 1024)
+                val buffer = ByteBuffer.allocate(maxInputSize)
                 val info = MediaCodec.BufferInfo()
                 while (true) {
+                    buffer.clear()
                     info.offset = 0
                     info.size = extractor.readSampleData(buffer, 0)
                     if (info.size < 0) break
-                    info.presentationTimeUs = extractor.sampleTime
+                    info.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
                     val rawFlags = extractor.sampleFlags
                     var codecFlags = 0
                     if ((rawFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
@@ -403,12 +496,21 @@ class MediaImportManager(
                     }
                     info.flags = codecFlags
                     muxer.writeSampleData(muxTrackIndex, buffer, info)
+                    sampleCount++
                     extractor.advance()
                 }
                 muxer.stop()
+            } catch (t: Throwable) {
+                runCatching { outFile.delete() }
+                throw t
             } finally {
                 runCatching { muxer?.release() }
                 runCatching { extractor.release() }
+            }
+
+            if (sampleCount == 0 || !outFile.exists() || outFile.length() == 0L) {
+                runCatching { outFile.delete() }
+                throw IllegalStateException("Extracted audio stream produced no audio samples.")
             }
 
             MediaAssetRef(
@@ -418,7 +520,7 @@ class MediaImportManager(
                 displayName = "${videoAsset.displayName.substringBeforeLast('.')} (Audio)",
                 kind = MediaAssetKind.AUDIO,
                 mimeType = "audio/mp4",
-                durationUs = videoAsset.durationUs,
+                durationUs = extractedDurationUs.coerceAtLeast(100_000L),
                 sizeBytes = outFile.length(),
                 hasAudio = true,
                 isMissing = false
@@ -427,14 +529,16 @@ class MediaImportManager(
     }
 
     /**
-     * Extracts real PCM amplitude waveform peaks (normalized 0f..1f) from an audio or video asset
-     * using MediaExtractor + MediaCodec on a background thread, bounded to [bucketCount] samples.
+     * Extracts real PCM amplitude waveform peaks (normalized 0f..1f) via sequential drained
+     * MediaCodec decoding (Audit E13). Never fabricates non-zero bars on failure or missing audio:
+     * returns an empty list when no audio stream can be decoded.
      */
     suspend fun extractAudioWaveformPeaks(
         asset: MediaAssetRef,
         bucketCount: Int = 64
     ): List<Float> = withContext(ioDispatcher) {
-        val cacheFile = File(storage.waveformCacheDir, "wf_${asset.id}_$bucketCount.txt")
+        if (bucketCount <= 0) return@withContext emptyList()
+        val cacheFile = File(storage.waveformCacheDir, "wf_v2_${asset.id}_$bucketCount.txt")
         if (cacheFile.exists() && cacheFile.length() > 0L) {
             runCatching {
                 cacheFile.readText().split(',').mapNotNull { it.toFloatOrNull() }
@@ -460,66 +564,93 @@ class MediaImportManager(
                         break
                     }
                 }
-                if (audioIdx < 0 || audioFmt == null) return@runCatching List(bucketCount) { 0.05f }
+                if (audioIdx < 0 || audioFmt == null) return@runCatching emptyList<Float>()
 
-                val mime = audioFmt.getString(MediaFormat.KEY_MIME) ?: return@runCatching List(bucketCount) { 0.05f }
-                val totalUs = audioFmt.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(1_000_000L)
+                val mime = audioFmt.getString(MediaFormat.KEY_MIME) ?: return@runCatching emptyList<Float>()
+                val totalUs = if (audioFmt.containsKey(MediaFormat.KEY_DURATION)) {
+                    audioFmt.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(100_000L)
+                } else {
+                    asset.durationUs.coerceAtLeast(100_000L)
+                }
+
                 extractor.selectTrack(audioIdx)
                 codec = MediaCodec.createDecoderByType(mime).apply {
                     configure(audioFmt, null, null, 0)
                     start()
                 }
 
-                val result = FloatArray(bucketCount) { 0.08f }
+                val sumSqPerBucket = DoubleArray(bucketCount)
+                val countPerBucket = LongArray(bucketCount)
                 val info = MediaCodec.BufferInfo()
-                val stepUs = (totalUs / bucketCount.coerceAtLeast(1)).coerceAtLeast(50_000L)
+                var inputDone = false
+                var outputDone = false
+                var decodedBuffers = 0
+                val maxDecodeSteps = 4_000 // Bounded work so long tracks never stall
 
-                for (bucket in 0 until bucketCount) {
-                    val seekUs = bucket * stepUs
-                    extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                    codec.flush()
-
-                    val inIdx = codec.dequeueInputBuffer(10_000L)
-                    if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)
-                        if (inBuf != null) {
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize > 0) {
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                var steps = 0
+                while (!outputDone && steps < maxDecodeSteps) {
+                    steps++
+                    if (!inputDone) {
+                        val inIdx = codec.dequeueInputBuffer(5_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val size = extractor.readSampleData(inBuf, 0)
+                                if (size < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    inputDone = true
+                                } else {
+                                    codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                                    extractor.advance()
+                                }
                             }
                         }
                     }
 
-                    val outIdx = codec.dequeueOutputBuffer(info, 15_000L)
+                    val outIdx = codec.dequeueOutputBuffer(info, 5_000L)
                     if (outIdx >= 0) {
                         val outBuf = codec.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size >= 2) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
                             val shortBuf = outBuf.asShortBuffer()
-                            var sumSq = 0.0
-                            var count = 0
-                            while (shortBuf.hasRemaining() && count < 512) {
+                            val bucket = (((info.presentationTimeUs.coerceAtLeast(0L)).toDouble() / totalUs.toDouble()) * bucketCount)
+                                .toInt()
+                                .coerceIn(0, bucketCount - 1)
+                            var localSumSq = 0.0
+                            var localCount = 0L
+                            while (shortBuf.hasRemaining()) {
                                 val s = shortBuf.get().toDouble() / 32768.0
-                                sumSq += s * s
-                                count++
+                                localSumSq += s * s
+                                localCount++
                             }
-                            if (count > 0) {
-                                val rms = sqrt(sumSq / count).toFloat()
-                                result[bucket] = (rms * 2.4f).coerceIn(0.08f, 1.0f)
-                            }
+                            sumSqPerBucket[bucket] += localSumSq
+                            countPerBucket[bucket] += localCount
+                            decodedBuffers++
                         }
                         codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
                     }
                 }
-                result.toList()
+
+                if (decodedBuffers == 0) return@runCatching emptyList<Float>()
+
+                val rawRms = FloatArray(bucketCount) { i ->
+                    if (countPerBucket[i] > 0L) sqrt(sumSqPerBucket[i] / countPerBucket[i]).toFloat() else 0f
+                }
+                val maxRms = rawRms.maxOrNull()?.coerceAtLeast(0.05f) ?: 1f
+                rawRms.map { (it / maxRms).coerceIn(0f, 1f) }
             } finally {
                 runCatching { codec?.stop(); codec?.release() }
                 runCatching { extractor.release() }
             }
-        }.getOrDefault(List(bucketCount) { 0.1f })
+        }.getOrDefault(emptyList())
 
-        runCatching { cacheFile.writeText(peaks.joinToString(",")) }
+        if (peaks.size == bucketCount) {
+            runCatching { cacheFile.writeText(peaks.joinToString(",")) }
+        }
         peaks
     }
 

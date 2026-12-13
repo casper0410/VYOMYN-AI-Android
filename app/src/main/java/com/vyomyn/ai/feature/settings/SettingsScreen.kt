@@ -1,5 +1,10 @@
 package com.vyomyn.ai.feature.settings
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,8 +36,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -43,6 +50,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vyomyn.ai.BuildConfig
 import com.vyomyn.ai.app.di.AppContainer
@@ -58,12 +66,15 @@ import com.vyomyn.ai.core.designsystem.ObsidianScreenBackground
 import com.vyomyn.ai.core.designsystem.ObsidianSecondaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianSwitch
 import com.vyomyn.ai.data.preferences.UserPreferences
+import com.vyomyn.ai.data.storage.StorageUsageSnapshot
 import com.vyomyn.ai.domain.model.AspectRatio
 import com.vyomyn.ai.domain.model.BitratePreset
 import com.vyomyn.ai.domain.model.ExportCodec
 import com.vyomyn.ai.domain.model.ExportResolution
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class SettingsDialogSection {
     NONE,
@@ -76,9 +87,10 @@ private enum class SettingsDialogSection {
 }
 
 /**
- * Settings Screen matching 04_settings_ghost.png Panel 1 exactly.
- * Strictly NO performance mode selector, NO quality-performance toggle,
- * NO unapproved theme customization, and NO third-party AI settings.
+ * Settings Screen matching 04_settings_ghost.png Panel 1:
+ * - Zero main-thread disk inspection or asset I/O (P5)
+ * - Strictly NO performance mode selector, NO quality-performance toggle,
+ *   NO unapproved theme customization, and NO third-party AI settings.
  */
 @Composable
 fun SettingsScreen(
@@ -88,13 +100,43 @@ fun SettingsScreen(
 ) {
     val prefs by container.preferencesRepository.preferences.collectAsStateWithLifecycle(initialValue = UserPreferences())
     val policy by container.resourcePolicyManager.policy.collectAsStateWithLifecycle()
+    val caps by container.deviceCapabilitiesFlow.collectAsStateWithLifecycle()
     val ghostAvailability by container.ghostGateway.availabilityProvider.availability.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
     var activeDialog by remember { mutableStateOf(SettingsDialogSection.NONE) }
-    var storageSnapshot by remember { mutableStateOf(container.storageManager.inspectStorageUsage()) }
+    var storageSnapshot by remember { mutableStateOf<StorageUsageSnapshot?>(null) }
     var clearedMessage by remember { mutableStateOf<String?>(null) }
+    var notifPermissionNotice by remember { mutableStateOf<String?>(null) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notifPermissionNotice = if (granted) {
+            "Notification permission granted."
+        } else {
+            "Notification permission denied by Android. Export alerts will not appear in the status bar."
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        storageSnapshot = withContext(Dispatchers.IO) {
+            container.storageManager.inspectStorageUsage()
+        }
+    }
+
+    val ensureNotificationPermissionIfNeeded: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     ObsidianScreenBackground {
         Scaffold(
@@ -131,7 +173,6 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                     }
 
-                    // Highlighted GHOST Engine card matching 04_settings_ghost.png
                     item {
                         SettingsRowCard(
                             icon = Icons.Outlined.Memory,
@@ -152,7 +193,7 @@ fun SettingsScreen(
                         SettingsRowCard(
                             icon = Icons.Outlined.Tune,
                             title = "Edit Preferences",
-                            subtitle = "Default aspect ratio, timeline snapping & haptics",
+                            subtitle = "Default aspect ratio (${prefs.defaultAspectRatio.label}), snapping & haptics",
                             testTag = "settings_edit_prefs_row",
                             onClick = { activeDialog = SettingsDialogSection.EDIT_PREFS }
                         )
@@ -169,15 +210,24 @@ fun SettingsScreen(
                     }
 
                     item {
+                        val snap = storageSnapshot
                         SettingsRowCard(
                             icon = Icons.Outlined.Folder,
                             title = "Storage",
-                            subtitle = "App data: ${FormatUtils.formatFileSize(storageSnapshot.totalAppUsedBytes)} • Free: ${FormatUtils.formatFileSize(storageSnapshot.availableDeviceBytes)}",
+                            subtitle = if (snap != null) {
+                                "App data: ${FormatUtils.formatFileSize(snap.totalAppUsedBytes)} • Free: ${FormatUtils.formatFileSize(snap.availableDeviceBytes)}"
+                            } else {
+                                "Calculating local storage usage..."
+                            },
                             testTag = "settings_storage_row",
                             onClick = {
-                                storageSnapshot = container.storageManager.inspectStorageUsage()
                                 clearedMessage = null
                                 activeDialog = SettingsDialogSection.STORAGE
+                                scope.launch {
+                                    storageSnapshot = withContext(Dispatchers.IO) {
+                                        container.storageManager.inspectStorageUsage()
+                                    }
+                                }
                             }
                         )
                     }
@@ -188,7 +238,10 @@ fun SettingsScreen(
                             title = "Notifications",
                             subtitle = "Processing and export alerts",
                             testTag = "settings_notifications_row",
-                            onClick = { activeDialog = SettingsDialogSection.NOTIFICATIONS }
+                            onClick = {
+                                notifPermissionNotice = null
+                                activeDialog = SettingsDialogSection.NOTIFICATIONS
+                            }
                         )
                     }
 
@@ -316,26 +369,36 @@ fun SettingsScreen(
         }
 
         SettingsDialogSection.STORAGE -> {
+            val snap = storageSnapshot
             AlertDialog(
                 onDismissRequest = { activeDialog = SettingsDialogSection.NONE },
                 containerColor = ObsidianColors.SurfaceCardMid,
                 title = { Text("Local Storage & Caches", color = ObsidianColors.TextPrimary) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Available Device Space: ${FormatUtils.formatFileSize(storageSnapshot.availableDeviceBytes)}", style = MaterialTheme.typography.bodySmall)
-                        Text("Project Documents & Snapshots: ${FormatUtils.formatFileSize(storageSnapshot.projectDocsBytes)}", style = MaterialTheme.typography.bodySmall)
-                        Text("Managed Local Copies: ${FormatUtils.formatFileSize(storageSnapshot.managedMediaBytes)}", style = MaterialTheme.typography.bodySmall)
-                        Text("Thumbnail & Waveform Cache: ${FormatUtils.formatFileSize(storageSnapshot.thumbnailCacheBytes)}", style = MaterialTheme.typography.bodySmall)
-                        Text("Proxy & Temp Cache: ${FormatUtils.formatFileSize(storageSnapshot.proxyCacheBytes + storageSnapshot.tempExportBytes)}", style = MaterialTheme.typography.bodySmall)
-                        Text("Exported Videos: ${FormatUtils.formatFileSize(storageSnapshot.exportedVideosBytes)}", style = MaterialTheme.typography.bodySmall)
+                        if (snap == null) {
+                            Text("Inspecting local app storage...", style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            Text("Available Device Space: ${FormatUtils.formatFileSize(snap.availableDeviceBytes)}", style = MaterialTheme.typography.bodySmall)
+                            Text("Project Documents & Snapshots: ${FormatUtils.formatFileSize(snap.projectDocsBytes)}", style = MaterialTheme.typography.bodySmall)
+                            Text("Managed Local Copies: ${FormatUtils.formatFileSize(snap.managedMediaBytes)}", style = MaterialTheme.typography.bodySmall)
+                            Text("Thumbnail & Waveform Cache: ${FormatUtils.formatFileSize(snap.thumbnailCacheBytes)}", style = MaterialTheme.typography.bodySmall)
+                            Text("Proxy & Temp Cache: ${FormatUtils.formatFileSize(snap.proxyCacheBytes + snap.tempExportBytes)}", style = MaterialTheme.typography.bodySmall)
+                            Text("Exported Videos: ${FormatUtils.formatFileSize(snap.exportedVideosBytes)}", style = MaterialTheme.typography.bodySmall)
+                        }
                         Spacer(modifier = Modifier.height(6.dp))
                         ObsidianSecondaryButton(
                             text = "Clear Regenerable Caches",
                             onClick = {
-                                val freed = container.storageManager.clearRegenerableCaches()
-                                container.mediaImportManager.clearMemoryCaches()
-                                storageSnapshot = container.storageManager.inspectStorageUsage()
-                                clearedMessage = "Cleared ${FormatUtils.formatFileSize(freed)} of regenerable cache. Projects and media untouched."
+                                scope.launch {
+                                    val freed = withContext(Dispatchers.IO) {
+                                        val bytes = container.storageManager.clearRegenerableCaches()
+                                        container.mediaImportManager.clearMemoryCaches()
+                                        storageSnapshot = container.storageManager.inspectStorageUsage()
+                                        bytes
+                                    }
+                                    clearedMessage = "Cleared ${FormatUtils.formatFileSize(freed)} of regenerable cache. Active exports, projects, and media untouched."
+                                }
                             },
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -359,11 +422,16 @@ fun SettingsScreen(
                 title = { Text("Notifications", color = ObsidianColors.TextPrimary) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        SettingSwitchLine("Active Export Progress Alerts", prefs.exportProgressNotifications) {
-                            scope.launch { container.preferencesRepository.updateNotifications(progress = it) }
+                        SettingSwitchLine("Active Export Progress Alerts", prefs.exportProgressNotifications) { enabled ->
+                            if (enabled) ensureNotificationPermissionIfNeeded()
+                            scope.launch { container.preferencesRepository.updateNotifications(progress = enabled) }
                         }
-                        SettingSwitchLine("Export Complete Notifications", prefs.exportCompleteNotifications) {
-                            scope.launch { container.preferencesRepository.updateNotifications(complete = it) }
+                        SettingSwitchLine("Export Complete Notifications", prefs.exportCompleteNotifications) { enabled ->
+                            if (enabled) ensureNotificationPermissionIfNeeded()
+                            scope.launch { container.preferencesRepository.updateNotifications(complete = enabled) }
+                        }
+                        notifPermissionNotice?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.StatusWarning)
                         }
                     }
                 },
@@ -400,12 +468,13 @@ fun SettingsScreen(
         }
 
         SettingsDialogSection.ABOUT -> {
-            val fontLicenseText = remember {
-                runCatching {
-                    context.assets.open("licenses/SPACE_GROTESK_LICENSE_NOTICE.txt").bufferedReader().use { it.readText() }
-                }.getOrDefault("Space Grotesk — SIL Open Font License 1.1")
+            val fontLicenseText by produceState(initialValue = "Loading typography license...", key1 = context) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.assets.open("licenses/SPACE_GROTESK_LICENSE_NOTICE.txt").bufferedReader().use { it.readText() }
+                    }.getOrDefault("Space Grotesk — SIL Open Font License 1.1")
+                }
             }
-            val caps = container.deviceCapabilities
             AlertDialog(
                 onDismissRequest = { activeDialog = SettingsDialogSection.NONE },
                 containerColor = ObsidianColors.SurfaceCardMid,
@@ -419,7 +488,7 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall
                         )
                         Text(
-                            "Hardware Encoders: H.264 (${if (caps.h264.hasHardwareEncoder) "HW" else "SW"}), HEVC (${if (caps.hevc.hasHardwareEncoder) "HW" else "N/A"}) • Thermal: ${policy.thermalTier.label}",
+                            "Hardware Encoders: H.264 (${if (caps.h264.hasHardwareEncoder) "HW" else "SW/None"}), HEVC (${if (caps.hevc.hasHardwareEncoder) "HW" else "N/A"}) • Thermal: ${policy.thermalTier.label}",
                             style = MaterialTheme.typography.bodySmall
                         )
                         Text(fontLicenseText, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.TextMuted)

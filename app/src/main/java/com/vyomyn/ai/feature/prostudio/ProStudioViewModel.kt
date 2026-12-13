@@ -2,14 +2,21 @@ package com.vyomyn.ai.feature.prostudio
 
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.CreationExtras
 import com.vyomyn.ai.app.di.AppContainer
 import com.vyomyn.ai.core.performance.DeviceMediaCapabilities
 import com.vyomyn.ai.core.performance.UiWorkloadMode
+import com.vyomyn.ai.data.database.ExportRecordEntity
 import com.vyomyn.ai.data.repository.SaveState
+import com.vyomyn.ai.domain.editing.EditResult
 import com.vyomyn.ai.domain.editing.EditorHistoryManager
 import com.vyomyn.ai.domain.editing.TimelineEditorEngine
+import com.vyomyn.ai.domain.editing.TimelineTimeMap
 import com.vyomyn.ai.domain.model.AspectRatio
 import com.vyomyn.ai.domain.model.AudioClip
 import com.vyomyn.ai.domain.model.AudioSourceType
@@ -37,19 +44,29 @@ import com.vyomyn.ai.domain.model.VideoClip
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
 import com.vyomyn.ai.ghost.api.GhostCapability
 import com.vyomyn.ai.media.audio.VoiceOverState
+import com.vyomyn.ai.media.effects.VyomynLutFactory
 import com.vyomyn.ai.media.playback.MediaPreviewController
 import com.vyomyn.ai.processing.jobs.ActiveExportUiState
+import com.vyomyn.ai.processing.jobs.GlobalRunningExportInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
 enum class ProToolCategory(val label: String) {
@@ -72,6 +89,13 @@ enum class ProActivePanel {
     GHOST_ASSIST
 }
 
+sealed interface ActiveSelection {
+    data class Video(val clipId: String) : ActiveSelection
+    data class Audio(val clipId: String) : ActiveSelection
+    data class Text(val overlayId: String) : ActiveSelection
+    data class Image(val overlayId: String) : ActiveSelection
+}
+
 data class ProStudioUiState(
     val isLoading: Boolean = true,
     val document: ProjectDocument? = null,
@@ -81,16 +105,19 @@ data class ProStudioUiState(
     val showBeforeAfterOriginal: Boolean = false,
     val activeCategory: ProToolCategory = ProToolCategory.EDIT,
     val activePanel: ProActivePanel = ProActivePanel.NONE,
+    val activeSelection: ActiveSelection? = null,
     val selectedVideoClipId: String? = null,
     val selectedAudioClipId: String? = null,
     val selectedTextOverlayId: String? = null,
     val selectedImageOverlayId: String? = null,
     val timelineZoomPxPerSec: Float = 44f,
     val snapEnabled: Boolean = true,
+    val autosaveEnabled: Boolean = true,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val thumbnailsByAssetId: Map<String, Bitmap> = emptyMap(),
     val waveformsByAssetId: Map<String, List<Float>> = emptyMap(),
+    val activeProxyAssetIds: Set<String> = emptySet(),
     val statusNotice: String? = null,
     val isBusyMediaOp: Boolean = false
 ) {
@@ -103,9 +130,26 @@ data class ProStudioUiState(
             ?: document?.audioClips?.firstOrNull()
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class ProStudioViewModel(
-    private val container: AppContainer
+    private val container: AppContainer,
+    private val savedStateHandle: SavedStateHandle
 ) : ViewModel() {
+
+    companion object {
+        private const val KEY_PROJECT_ID = "pro_active_project_id"
+        private const val LEASE_PLAYBACK = "pro_preview_playback"
+        private const val LEASE_SCRUB = "pro_timeline_scrub"
+        private const val MAX_UI_THUMBS = 16
+
+        fun factory(container: AppContainer): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
+                    return ProStudioViewModel(container, extras.createSavedStateHandle()) as T
+                }
+            }
+    }
 
     private val history = EditorHistoryManager(maxHistoryDepth = 50)
     val previewController: MediaPreviewController = container.createPreviewController()
@@ -116,20 +160,80 @@ class ProStudioViewModel(
     val saveState: StateFlow<SaveState> = container.projectRepository.saveState
     val ghostAvailability: StateFlow<GhostAvailabilityState> = container.ghostGateway.availabilityProvider.availability
     val voiceOverState: StateFlow<VoiceOverState> = container.voiceOverRecorder.state
-    val activeExport: StateFlow<ActiveExportUiState> = container.exportCoordinator.activeExport
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ActiveExportUiState())
     val deviceCapabilities: DeviceMediaCapabilities get() = container.deviceCapabilities
+    val deviceCapabilitiesFlow: StateFlow<DeviceMediaCapabilities> = container.deviceCapabilitiesFlow
+
+    /** Strictly project-scoped export state so Project B never sees Project A's export (Audit C3). */
+    val activeExport: StateFlow<ActiveExportUiState> = _uiState
+        .map { it.document?.id ?: savedStateHandle.get<String>(KEY_PROJECT_ID) }
+        .distinctUntilChanged()
+        .flatMapLatest { id ->
+            if (id.isNullOrBlank()) flowOf(ActiveExportUiState())
+            else container.exportCoordinator.observeExportForProject(id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ActiveExportUiState())
+
+    val globalActiveExport: StateFlow<GlobalRunningExportInfo?> = container.exportCoordinator.globalActiveJob
+
+    val exportHistory: StateFlow<List<ExportRecordEntity>> = _uiState
+        .map { it.document?.id ?: savedStateHandle.get<String>(KEY_PROJECT_ID) }
+        .distinctUntilChanged()
+        .flatMapLatest { id ->
+            if (id.isNullOrBlank()) flowOf(emptyList())
+            else container.projectRepository.observeExportsForProject(id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val lowBatteryWarning: StateFlow<Boolean> = container.resourcePolicyManager.policy
+        .map { it.lowBatteryWarningRequired }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     private var playbackTickerJob: Job? = null
 
     init {
+        // Observe live user preferences (snap & autosave toggles — Audit G4)
         viewModelScope.launch {
-            val prefs = container.preferencesRepository.preferences.first()
-            _uiState.update { it.copy(snapEnabled = prefs.snapToTimelineEnabled) }
+            container.preferencesRepository.preferences.collect { prefs ->
+                _uiState.update {
+                    it.copy(
+                        snapEnabled = prefs.snapToTimelineEnabled,
+                        autosaveEnabled = prefs.autosaveEnabled
+                    )
+                }
+            }
+        }
+
+        // Observe real ExoPlayer events (EOF, errors — Audit E10)
+        viewModelScope.launch {
+            previewController.events.collect { ev ->
+                if (ev.ended && _uiState.value.isPlaying) {
+                    stopPlaybackTicker()
+                    container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
+                    _uiState.update { it.copy(isPlaying = false) }
+                }
+                if (ev.errorMessage != null) {
+                    stopPlaybackTicker()
+                    container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
+                    _uiState.update { it.copy(isPlaying = false, statusNotice = ev.errorMessage) }
+                }
+            }
+        }
+
+        // Observe completed preview proxies and seamlessly switch preview to proxy (never export! — Audit P1)
+        viewModelScope.launch {
+            container.proxyMediaManager.proxiesByAssetId.collect { proxyMap ->
+                val doc = _uiState.value.document ?: return@collect
+                val relevant = doc.assets.mapNotNull { a -> proxyMap[a.id]?.let { a.id to it } }.toMap()
+                if (relevant.keys != _uiState.value.activeProxyAssetIds) {
+                    _uiState.update { it.copy(activeProxyAssetIds = relevant.keys) }
+                    previewController.prepareForProject(doc, relevant, preservePlayheadUs = _uiState.value.playheadUs)
+                }
+            }
         }
     }
 
     fun openProject(projectId: String) {
+        savedStateHandle[KEY_PROJECT_ID] = projectId
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, statusNotice = null) }
             history.clear()
@@ -140,6 +244,11 @@ class ProStudioViewModel(
             }
             applyLoadedDocument(doc)
         }
+    }
+
+    fun openProjectIfNeeded(projectId: String) {
+        if (_uiState.value.document?.id == projectId && !_uiState.value.isLoading) return
+        openProject(projectId)
     }
 
     fun createNewProject(
@@ -153,13 +262,15 @@ class ProStudioViewModel(
             val projectId = UUID.randomUUID().toString()
             val prefs = container.preferencesRepository.preferences.first()
             val assets = ArrayList<MediaAssetRef>()
+            var lastImportError: String? = null
             for (uri in videoUris) {
                 container.mediaImportManager.importMediaUri(projectId, uri, MediaAssetKind.VIDEO)
                     .onSuccess { assets.add(it) }
+                    .onFailure { lastImportError = it.message }
             }
             var cursor = 0L
             val clips = assets.map { asset ->
-                val dur = asset.durationUs.coerceAtLeast(1_000_000L)
+                val dur = asset.durationUs.coerceAtLeast(TimelineEditorEngine.MIN_CLIP_DURATION_US)
                 val c = VideoClip(
                     assetId = asset.id,
                     trackIndex = 0,
@@ -183,19 +294,26 @@ class ProStudioViewModel(
                 thumbnailPath = cover
             )
             container.projectRepository.commitProjectNow(doc)
-            _uiState.update { it.copy(isBusyMediaOp = false) }
+            _uiState.update { it.copy(isBusyMediaOp = false, statusNotice = lastImportError) }
             onCreated(doc.id)
         }
     }
 
     private fun applyLoadedDocument(doc: ProjectDocument) {
-        previewController.prepareForProject(doc)
+        val proxyMap = container.proxyMediaManager.proxiesByAssetId.value
+        previewController.prepareForProject(doc, proxyMap)
+        container.proxyMediaManager.requestProxiesForAssets(doc.assets)
+
+        val firstVideoId = doc.videoClips.firstOrNull()?.id
         _uiState.update {
             it.copy(
                 isLoading = false,
                 document = doc,
-                selectedVideoClipId = doc.videoClips.firstOrNull()?.id,
+                activeSelection = firstVideoId?.let { id -> ActiveSelection.Video(id) },
+                selectedVideoClipId = firstVideoId,
                 selectedAudioClipId = doc.audioClips.firstOrNull()?.id,
+                selectedTextOverlayId = doc.textOverlays.firstOrNull()?.id,
+                selectedImageOverlayId = doc.imageOverlays.firstOrNull()?.id,
                 playheadUs = 0L,
                 isPlaying = false,
                 canUndo = history.canUndo,
@@ -209,12 +327,14 @@ class ProStudioViewModel(
         val policy = container.resourcePolicyManager.policy.value
         if (!policy.allowSpeculativeThumbnails) return
         viewModelScope.launch {
-            doc.assets.filter { !it.isMissing }.forEach { asset ->
+            doc.assets.filter { !it.isMissing }.take(MAX_UI_THUMBS).forEach { asset ->
                 if (asset.kind == MediaAssetKind.VIDEO || asset.kind == MediaAssetKind.IMAGE) {
                     val bmp = container.mediaImportManager.getScaledThumbnail(asset)
                     if (bmp != null) {
                         _uiState.update { s ->
-                            s.copy(thumbnailsByAssetId = s.thumbnailsByAssetId + (asset.id to bmp))
+                            val nextMap = (s.thumbnailsByAssetId + (asset.id to bmp))
+                                .entries.toList().takeLast(MAX_UI_THUMBS).associate { it.key to it.value }
+                            s.copy(thumbnailsByAssetId = nextMap)
                         }
                     }
                 }
@@ -239,20 +359,33 @@ class ProStudioViewModel(
         if (!continuous) {
             history.recordBeforeMutation(current)
         }
-        previewController.prepareForProject(next)
+        val preservedPlayhead = _uiState.value.playheadUs.coerceIn(0L, next.totalDurationUs.coerceAtLeast(0L))
+        previewController.prepareForProject(
+            next,
+            container.proxyMediaManager.proxiesByAssetId.value,
+            preservePlayheadUs = preservedPlayhead
+        )
         _uiState.update {
             it.copy(
                 document = next,
-                playheadUs = it.playheadUs.coerceIn(0L, next.totalDurationUs.coerceAtLeast(0L)),
+                playheadUs = preservedPlayhead,
                 selectedVideoClipId = it.selectedVideoClipId?.takeIf { id -> next.videoClips.any { c -> c.id == id } }
                     ?: next.videoClips.firstOrNull()?.id,
+                selectedAudioClipId = it.selectedAudioClipId?.takeIf { id -> next.audioClips.any { c -> c.id == id } }
+                    ?: next.audioClips.firstOrNull()?.id,
+                selectedTextOverlayId = it.selectedTextOverlayId?.takeIf { id -> next.textOverlays.any { t -> t.id == id } }
+                    ?: next.textOverlays.firstOrNull()?.id,
+                selectedImageOverlayId = it.selectedImageOverlayId?.takeIf { id -> next.imageOverlays.any { img -> img.id == id } }
+                    ?: next.imageOverlays.firstOrNull()?.id,
                 canUndo = history.canUndo,
                 canRedo = history.canRedo
             )
         }
 
         if (continuous) {
-            container.projectRepository.scheduleAutosave(next)
+            if (_uiState.value.autosaveEnabled) {
+                container.projectRepository.scheduleAutosave(next)
+            }
         } else {
             viewModelScope.launch {
                 container.projectRepository.commitProjectNow(next)
@@ -273,13 +406,24 @@ class ProStudioViewModel(
         }
     }
 
+    fun saveNow() {
+        val current = _uiState.value.document ?: return
+        viewModelScope.launch {
+            container.projectRepository.commitProjectNow(current)
+                .onSuccess { _uiState.update { it.copy(statusNotice = "Project saved") } }
+                .onFailure { err -> _uiState.update { it.copy(statusNotice = err.message ?: "Save failed") } }
+        }
+    }
+
     fun undo() {
         val current = _uiState.value.document ?: return
         val prev = history.undo(current) ?: return
-        previewController.prepareForProject(prev)
+        val preserved = _uiState.value.playheadUs.coerceIn(0L, prev.totalDurationUs.coerceAtLeast(0L))
+        previewController.prepareForProject(prev, container.proxyMediaManager.proxiesByAssetId.value, preserved)
         _uiState.update {
             it.copy(
                 document = prev,
+                playheadUs = preserved,
                 canUndo = history.canUndo,
                 canRedo = history.canRedo,
                 statusNotice = "Undone"
@@ -291,10 +435,12 @@ class ProStudioViewModel(
     fun redo() {
         val current = _uiState.value.document ?: return
         val next = history.redo(current) ?: return
-        previewController.prepareForProject(next)
+        val preserved = _uiState.value.playheadUs.coerceIn(0L, next.totalDurationUs.coerceAtLeast(0L))
+        previewController.prepareForProject(next, container.proxyMediaManager.proxiesByAssetId.value, preserved)
         _uiState.update {
             it.copy(
                 document = next,
+                playheadUs = preserved,
                 canUndo = history.canUndo,
                 canRedo = history.canRedo,
                 statusNotice = "Redone"
@@ -303,7 +449,7 @@ class ProStudioViewModel(
         viewModelScope.launch { container.projectRepository.commitProjectNow(next) }
     }
 
-    // --- Playback & Timeline Controls (Adaptive Refresh Rate Integrated) ---
+    // --- Playback & Timeline Controls (Multi-Lease 144 Hz Integrated) ---
 
     fun togglePlayPause() {
         val doc = _uiState.value.document ?: return
@@ -311,12 +457,20 @@ class ProStudioViewModel(
         _uiState.update { it.copy(isPlaying = playing) }
         if (playing) {
             val fps = doc.assets.firstOrNull()?.frameRate ?: 30f
-            container.resourcePolicyManager.setUiWorkload(UiWorkloadMode.VIDEO_PLAYBACK, fps)
+            container.resourcePolicyManager.acquireRefreshLease(LEASE_PLAYBACK, UiWorkloadMode.VIDEO_PLAYBACK, fps)
             startPlaybackTicker()
         } else {
             stopPlaybackTicker()
-            container.resourcePolicyManager.setUiWorkload(UiWorkloadMode.IDLE_STATIC)
+            container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
         }
+    }
+
+    fun stepFrame(deltaFrames: Int) {
+        val doc = _uiState.value.document ?: return
+        stopPlaybackTicker()
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
+        val newPos = previewController.stepFrame(deltaFrames, doc, _uiState.value.playheadUs)
+        _uiState.update { it.copy(isPlaying = false, playheadUs = newPos) }
     }
 
     fun seekToUs(rawUs: Long, isDragging: Boolean = false) {
@@ -330,13 +484,12 @@ class ProStudioViewModel(
         previewController.seekToTimelineUs(effective, doc)
         _uiState.update { it.copy(playheadUs = effective) }
         if (isDragging) {
-            container.resourcePolicyManager.setUiWorkload(UiWorkloadMode.TIMELINE_DRAG_SCRUB)
+            container.resourcePolicyManager.acquireRefreshLease(LEASE_SCRUB, UiWorkloadMode.TIMELINE_DRAG_SCRUB)
         }
     }
 
     fun onTimelineDragEnded() {
-        val mode = if (_uiState.value.isPlaying) UiWorkloadMode.VIDEO_PLAYBACK else UiWorkloadMode.IDLE_STATIC
-        container.resourcePolicyManager.setUiWorkload(mode)
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_SCRUB)
     }
 
     private fun startPlaybackTicker() {
@@ -346,7 +499,7 @@ class ProStudioViewModel(
                 val doc = _uiState.value.document ?: break
                 val pos = previewController.currentTimelinePositionUs(doc)
                 _uiState.update { it.copy(playheadUs = pos) }
-                delay(32L)
+                delay(16L)
             }
         }
     }
@@ -358,11 +511,51 @@ class ProStudioViewModel(
 
     fun toggleFullscreen() = _uiState.update { it.copy(isFullscreenPreview = !it.isFullscreenPreview) }
     fun setBeforeAfterOriginal(showOriginal: Boolean) = _uiState.update { it.copy(showBeforeAfterOriginal = showOriginal) }
-    fun selectCategory(cat: ProToolCategory) = _uiState.update { it.copy(activeCategory = cat) }
-    fun openPanel(panel: ProActivePanel) = _uiState.update { it.copy(activePanel = panel) }
-    fun selectVideoClip(id: String) = _uiState.update { it.copy(selectedVideoClipId = id) }
-    fun selectAudioClip(id: String) = _uiState.update { it.copy(selectedAudioClipId = id) }
-    fun selectTextOverlay(id: String) = _uiState.update { it.copy(selectedTextOverlayId = id) }
+
+    fun selectCategory(cat: ProToolCategory) {
+        container.resourcePolicyManager.acquireTimedRefreshLease("pro_tool_switch", UiWorkloadMode.CONTROL_ANIMATION, 350L)
+        _uiState.update { it.copy(activeCategory = cat) }
+    }
+
+    fun openPanel(panel: ProActivePanel) {
+        container.resourcePolicyManager.acquireTimedRefreshLease("pro_panel_anim", UiWorkloadMode.CONTROL_ANIMATION, 350L)
+        _uiState.update { it.copy(activePanel = panel) }
+    }
+
+    fun selectVideoClip(id: String) = _uiState.update {
+        it.copy(selectedVideoClipId = id, activeSelection = ActiveSelection.Video(id))
+    }
+
+    fun selectAudioClip(id: String) = _uiState.update {
+        it.copy(selectedAudioClipId = id, activeSelection = ActiveSelection.Audio(id))
+    }
+
+    fun selectTextOverlay(id: String) = _uiState.update {
+        it.copy(selectedTextOverlayId = id, activeSelection = ActiveSelection.Text(id))
+    }
+
+    fun selectImageOverlay(id: String) = _uiState.update {
+        it.copy(selectedImageOverlayId = id, activeSelection = ActiveSelection.Image(id))
+    }
+
+    fun deleteActiveSelection() {
+        when (val sel = _uiState.value.activeSelection) {
+            is ActiveSelection.Audio -> {
+                mutateDocument { TimelineEditorEngine.deleteAudioClip(it, sel.clipId) }
+                _uiState.update { it.copy(statusNotice = "Audio clip removed") }
+            }
+            is ActiveSelection.Text -> {
+                mutateDocument { TimelineEditorEngine.deleteTextOverlay(it, sel.overlayId) }
+                _uiState.update { it.copy(statusNotice = "Text overlay removed") }
+            }
+            is ActiveSelection.Image -> {
+                mutateDocument { TimelineEditorEngine.deleteImageOverlay(it, sel.overlayId) }
+                _uiState.update { it.copy(statusNotice = "Image overlay removed") }
+            }
+            is ActiveSelection.Video, null -> deleteSelectedClip()
+        }
+    }
+
     fun toggleSnap() = _uiState.update { it.copy(snapEnabled = !it.snapEnabled) }
     fun adjustZoom(factor: Float) = _uiState.update {
         it.copy(timelineZoomPxPerSec = (it.timelineZoomPxPerSec * factor).coerceIn(16f, 180f))
@@ -375,22 +568,33 @@ class ProStudioViewModel(
         val doc = _uiState.value.document ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusyMediaOp = true) }
+            var lastErr: String? = null
             for (uri in uris) {
                 container.mediaImportManager.importMediaUri(doc.id, uri, MediaAssetKind.VIDEO)
                     .onSuccess { asset ->
                         mutateDocument { TimelineEditorEngine.appendVideoClip(it, asset) }
+                        container.proxyMediaManager.requestProxiesForAssets(listOf(asset))
                         loadMediaVisualsAsync(_uiState.value.document ?: return@onSuccess)
                     }
+                    .onFailure { lastErr = it.message }
             }
-            _uiState.update { it.copy(isBusyMediaOp = false) }
+            _uiState.update { it.copy(isBusyMediaOp = false, statusNotice = lastErr) }
         }
     }
 
     fun splitSelectedClip() {
+        val doc = _uiState.value.document ?: return
         val clip = _uiState.value.selectedVideoClip ?: return
         val playhead = _uiState.value.playheadUs
-        mutateDocument { TimelineEditorEngine.splitClipAt(it, clip.id, playhead) }
-        _uiState.update { it.copy(statusNotice = "Clip split at ${playhead / 1_000_000}s") }
+        when (val res = TimelineEditorEngine.splitClipAtResult(doc, clip.id, playhead)) {
+            is EditResult.Applied -> {
+                mutateDocument { res.document }
+                _uiState.update { it.copy(statusNotice = "Clip split at ${playhead / 1_000_000}.${(playhead % 1_000_000) / 100_000}s") }
+            }
+            is EditResult.Rejected -> {
+                _uiState.update { it.copy(statusNotice = res.reason) }
+            }
+        }
     }
 
     fun trimSelectedClip(newStartUs: Long, newEndUs: Long, continuous: Boolean = false) {
@@ -416,15 +620,16 @@ class ProStudioViewModel(
     }
 
     fun mergeSelectedWithNext() {
+        val doc = _uiState.value.document ?: return
         val clip = _uiState.value.selectedVideoClip ?: return
-        val before = _uiState.value.document?.videoClips?.size ?: 0
-        mutateDocument { TimelineEditorEngine.mergeWithNextClip(it, clip.id) }
-        val after = _uiState.value.document?.videoClips?.size ?: 0
-        _uiState.update {
-            it.copy(
-                statusNotice = if (after < before) "Adjacent clips merged"
-                else "Merge requires an adjacent clip from the same source video"
-            )
+        when (val res = TimelineEditorEngine.mergeWithNextClipResult(doc, clip.id)) {
+            is EditResult.Applied -> {
+                mutateDocument { res.document }
+                _uiState.update { it.copy(statusNotice = res.notice ?: "Adjacent clips merged") }
+            }
+            is EditResult.Rejected -> {
+                _uiState.update { it.copy(statusNotice = res.reason) }
+            }
         }
     }
 
@@ -445,7 +650,7 @@ class ProStudioViewModel(
         _uiState.update {
             it.copy(
                 statusNotice = if (reversed) {
-                    "Reverse flag saved on clip. Note: full hardware GOP reversal requires native backend beyond Media3."
+                    "Reverse enabled (bounded GOP reverse pass runs automatically during export)"
                 } else {
                     "Reverse cleared"
                 }
@@ -459,7 +664,7 @@ class ProStudioViewModel(
         val asset = doc.assets.find { it.id == clip.assetId } ?: return
         val playhead = _uiState.value.playheadUs
         val offsetInClip = (playhead - clip.timelineStartUs).coerceIn(0L, clip.timelineDurationUs)
-        val sourceTime = clip.sourceStartUs + (offsetInClip * clip.effectiveSpeed).toLong()
+        val sourceTime = clip.sourceStartUs + TimelineTimeMap.editOffsetToSourceOffsetUs(clip, offsetInClip)
 
         viewModelScope.launch {
             _uiState.update { it.copy(isBusyMediaOp = true) }
@@ -476,9 +681,9 @@ class ProStudioViewModel(
         }
     }
 
-    fun setClipSpeed(speed: Float) {
+    fun setClipSpeed(speed: Float, continuous: Boolean = false) {
         val clip = _uiState.value.selectedVideoClip ?: return
-        mutateDocument { TimelineEditorEngine.setClipSpeed(it, clip.id, speed) }
+        mutateDocument(continuous = continuous) { TimelineEditorEngine.setClipSpeed(it, clip.id, speed) }
     }
 
     fun setClipSpeedRamp(points: List<SpeedRampPoint>) {
@@ -541,24 +746,37 @@ class ProStudioViewModel(
         mutateDocument { TimelineEditorEngine.setColorGrade(it, clip.id, ColorGradeSettings()) }
     }
 
+    /** Copies & validates .cube LUT strictly off the main thread (Audit E23, P5). */
     fun importCustomCubeLut(uri: Uri) {
         val doc = _uiState.value.document ?: return
         val clip = _uiState.value.selectedVideoClip ?: return
         viewModelScope.launch {
-            container.storageManager.copyUriToManagedStorage(doc.id, uri, "cube")
-                .onSuccess { file ->
-                    mutateDocument {
-                        TimelineEditorEngine.setColorGrade(
-                            it,
-                            clip.id,
-                            clip.colorGrade.copy(customLutPath = file.absolutePath, lutPresetId = null)
-                        )
-                    }
-                    _uiState.update { it.copy(statusNotice = "3D LUT (.cube) imported and applied") }
+            _uiState.update { it.copy(isBusyMediaOp = true) }
+            val result = withContext(Dispatchers.IO) {
+                val copied = container.storageManager.copyUriToManagedStorage(doc.id, uri, "cube")
+                if (copied.isFailure) return@withContext copied
+                val file = copied.getOrThrow()
+                val validation = VyomynLutFactory.validateCubeFile(file)
+                if (validation.isFailure) {
+                    runCatching { file.delete() }
+                    return@withContext Result.failure<File>(
+                        validation.exceptionOrNull() ?: IllegalArgumentException("Invalid .cube 3D LUT file")
+                    )
                 }
-                .onFailure { err ->
-                    _uiState.update { it.copy(statusNotice = "LUT import failed: ${err.message}") }
+                Result.success(file)
+            }
+            result.onSuccess { file ->
+                mutateDocument {
+                    TimelineEditorEngine.setColorGrade(
+                        it,
+                        clip.id,
+                        clip.colorGrade.copy(customLutPath = file.absolutePath, lutPresetId = null)
+                    )
                 }
+                _uiState.update { it.copy(isBusyMediaOp = false, statusNotice = "3D LUT (.cube) validated & applied") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isBusyMediaOp = false, statusNotice = "LUT rejected: ${err.message}") }
+            }
         }
     }
 
@@ -580,7 +798,14 @@ class ProStudioViewModel(
                     )
                     mutateDocument { TimelineEditorEngine.addAudioClip(it, asset, clip) }
                     loadMediaVisualsAsync(_uiState.value.document ?: return@onSuccess)
-                    _uiState.update { it.copy(isBusyMediaOp = false, selectedAudioClipId = clip.id, statusNotice = "Audio track imported") }
+                    _uiState.update {
+                        it.copy(
+                            isBusyMediaOp = false,
+                            selectedAudioClipId = clip.id,
+                            activeSelection = ActiveSelection.Audio(clip.id),
+                            statusNotice = "Audio track imported"
+                        )
+                    }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isBusyMediaOp = false, statusNotice = "Audio import failed: ${err.message}") }
@@ -601,8 +826,9 @@ class ProStudioViewModel(
                         label = audioAsset.displayName,
                         sourceType = AudioSourceType.EXTRACTED,
                         timelineStartUs = clip.timelineStartUs,
-                        sourceStartUs = clip.sourceStartUs,
-                        sourceEndUs = clip.sourceEndUs
+                        sourceStartUs = clip.sourceStartUs.coerceAtMost(audioAsset.durationUs),
+                        sourceEndUs = clip.sourceEndUs.coerceAtMost(audioAsset.durationUs)
+                            .coerceAtLeast((clip.sourceStartUs + TimelineEditorEngine.MIN_CLIP_DURATION_US).coerceAtMost(audioAsset.durationUs))
                     )
                     mutateDocument { d ->
                         val mutedVideo = TimelineEditorEngine.updateClip(d, clip.id) { it.copy(muted = true) }
@@ -613,6 +839,7 @@ class ProStudioViewModel(
                         it.copy(
                             isBusyMediaOp = false,
                             selectedAudioClipId = extractedClip.id,
+                            activeSelection = ActiveSelection.Audio(extractedClip.id),
                             statusNotice = "Audio extracted to dedicated track"
                         )
                     }
@@ -625,21 +852,36 @@ class ProStudioViewModel(
 
     fun startVoiceOverRecording() {
         val doc = _uiState.value.document ?: return
-        container.voiceOverRecorder.startRecording(doc.id)
+        val startPlayhead = _uiState.value.playheadUs
+        viewModelScope.launch {
+            val ok = container.voiceOverRecorder.startRecording(doc.id, startPlayhead)
+            if (!ok) {
+                _uiState.update { it.copy(statusNotice = container.voiceOverRecorder.state.value.error ?: "Unable to start recording") }
+            }
+        }
     }
 
     fun stopVoiceOverRecording() {
-        val asset = container.voiceOverRecorder.stopRecording() ?: return
-        val clip = AudioClip(
-            assetId = asset.id,
-            label = asset.displayName,
-            sourceType = AudioSourceType.VOICEOVER,
-            timelineStartUs = _uiState.value.playheadUs,
-            sourceStartUs = 0L,
-            sourceEndUs = asset.durationUs
-        )
-        mutateDocument { TimelineEditorEngine.addAudioClip(it, asset, clip) }
-        _uiState.update { it.copy(selectedAudioClipId = clip.id, statusNotice = "Voice-over added to timeline") }
+        viewModelScope.launch {
+            val recorded = container.voiceOverRecorder.stopRecording() ?: return@launch
+            val clip = AudioClip(
+                assetId = recorded.asset.id,
+                label = recorded.asset.displayName,
+                sourceType = AudioSourceType.VOICEOVER,
+                timelineStartUs = recorded.timelineStartUs,
+                sourceStartUs = 0L,
+                sourceEndUs = recorded.asset.durationUs
+            )
+            mutateDocument { TimelineEditorEngine.addAudioClip(it, recorded.asset, clip) }
+            loadMediaVisualsAsync(_uiState.value.document ?: return@launch)
+            _uiState.update {
+                it.copy(
+                    selectedAudioClipId = clip.id,
+                    activeSelection = ActiveSelection.Audio(clip.id),
+                    statusNotice = "Voice-over placed at ${recorded.timelineStartUs / 1_000_000}s"
+                )
+            }
+        }
     }
 
     fun updateSelectedVideoAudio(volume: Float? = null, muted: Boolean? = null, fadeInUs: Long? = null, fadeOutUs: Long? = null, continuous: Boolean = false) {
@@ -683,6 +925,7 @@ class ProStudioViewModel(
 
     fun removeBeatMarker(id: String) {
         mutateDocument { TimelineEditorEngine.removeBeatMarker(it, id) }
+        _uiState.update { it.copy(statusNotice = "Beat marker removed") }
     }
 
     // --- Text, Captions, Watermark, Custom Font, Image Overlays & PiP ---
@@ -702,7 +945,13 @@ class ProStudioViewModel(
             else LayerTransform()
         )
         mutateDocument { TimelineEditorEngine.addTextOverlay(it, item) }
-        _uiState.update { it.copy(selectedTextOverlayId = item.id, statusNotice = "Text layer added") }
+        _uiState.update {
+            it.copy(
+                selectedTextOverlayId = item.id,
+                activeSelection = ActiveSelection.Text(item.id),
+                statusNotice = "Text layer added"
+            )
+        }
     }
 
     fun updateTextOverlay(
@@ -711,7 +960,9 @@ class ProStudioViewModel(
         fontFamilyId: String? = null,
         animation: TextAnimationType? = null,
         opacity: Float? = null,
-        fontSizeSp: Float? = null
+        fontSizeSp: Float? = null,
+        startUs: Long? = null,
+        endUs: Long? = null
     ) {
         mutateDocument { d ->
             TimelineEditorEngine.updateTextOverlay(d, overlayId) { item ->
@@ -720,24 +971,31 @@ class ProStudioViewModel(
                     fontFamilyId = fontFamilyId ?: item.fontFamilyId,
                     animation = animation ?: item.animation,
                     fontSizeSp = fontSizeSp ?: item.fontSizeSp,
+                    startUs = startUs ?: item.startUs,
+                    endUs = endUs ?: item.endUs,
                     transform = item.transform.copy(opacity = opacity ?: item.transform.opacity)
                 )
             }
         }
     }
 
+    /** Copies custom TTF/OTF font strictly off the main thread (Audit P5). */
     fun importCustomFont(overlayId: String, uri: Uri) {
         val doc = _uiState.value.document ?: return
         viewModelScope.launch {
-            container.storageManager.copyUriToManagedStorage(doc.id, uri, "ttf")
-                .onSuccess { file ->
-                    mutateDocument { d ->
-                        TimelineEditorEngine.updateTextOverlay(d, overlayId) {
-                            it.copy(fontFamilyId = "custom", customFontPath = file.absolutePath)
-                        }
+            val res = withContext(Dispatchers.IO) {
+                container.storageManager.copyUriToManagedStorage(doc.id, uri, "ttf")
+            }
+            res.onSuccess { file ->
+                mutateDocument { d ->
+                    TimelineEditorEngine.updateTextOverlay(d, overlayId) {
+                        it.copy(fontFamilyId = "custom", customFontPath = file.absolutePath)
                     }
-                    _uiState.update { it.copy(statusNotice = "Custom font loaded") }
                 }
+                _uiState.update { it.copy(statusNotice = "Custom font loaded") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusNotice = "Font import failed: ${err.message}") }
+            }
         }
     }
 
@@ -760,7 +1018,16 @@ class ProStudioViewModel(
                     )
                     mutateDocument { TimelineEditorEngine.addImageOverlay(it, asset, item) }
                     loadMediaVisualsAsync(_uiState.value.document ?: return@onSuccess)
-                    _uiState.update { it.copy(selectedImageOverlayId = item.id, statusNotice = if (isPiP) "PiP overlay added" else "Image overlay added") }
+                    _uiState.update {
+                        it.copy(
+                            selectedImageOverlayId = item.id,
+                            activeSelection = ActiveSelection.Image(item.id),
+                            statusNotice = if (isPiP) "PiP overlay added" else "Image overlay added"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusNotice = "Image import failed: ${err.message}") }
                 }
         }
     }
@@ -776,8 +1043,19 @@ class ProStudioViewModel(
         viewModelScope.launch {
             container.mediaImportManager.importMediaUri(doc.id, uri, forceManagedCopy = true)
                 .onSuccess { imported ->
-                    mutateDocument { TimelineEditorEngine.relinkAsset(it, assetId, imported.uriString, imported.managedCopyPath) }
+                    mutateDocument {
+                        TimelineEditorEngine.relinkAsset(
+                            doc = it,
+                            assetId = assetId,
+                            newUriString = imported.uriString,
+                            managedPath = imported.managedCopyPath,
+                            newDurationUs = imported.durationUs
+                        )
+                    }
                     _uiState.update { it.copy(statusNotice = "Missing source media relinked") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusNotice = "Relink failed: ${err.message}") }
                 }
         }
     }
@@ -797,13 +1075,15 @@ class ProStudioViewModel(
         }
     }
 
-    // --- Export Settings & Trigger ---
+    // --- Export Settings & Project-Scoped Trigger ---
 
     fun updateExportSettings(
         aspectRatio: AspectRatio? = null,
         resolution: ExportResolution? = null,
         frameRate: Int? = null,
         bitratePreset: BitratePreset? = null,
+        customBitrateMbps: Float? = null,
+        clearCustomBitrate: Boolean = false,
         codec: ExportCodec? = null
     ) {
         mutateDocument { d ->
@@ -812,6 +1092,11 @@ class ProStudioViewModel(
                 resolution = resolution ?: d.exportSettings.resolution,
                 frameRate = frameRate ?: d.exportSettings.frameRate,
                 bitratePreset = bitratePreset ?: d.exportSettings.bitratePreset,
+                customBitrateMbps = when {
+                    clearCustomBitrate -> null
+                    customBitrateMbps != null -> customBitrateMbps.coerceIn(2f, 120f)
+                    else -> d.exportSettings.customBitrateMbps
+                },
                 codec = codec ?: d.exportSettings.codec
             )
             d.copy(
@@ -825,19 +1110,28 @@ class ProStudioViewModel(
 
     fun startExport() {
         val doc = _uiState.value.document ?: return
+        stopPlaybackTicker()
         previewController.setPlaying(false)
-        _uiState.update { it.copy(isPlaying = false) }
-        container.exportCoordinator.startExport(doc)
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
+        _uiState.update { it.copy(isPlaying = false, statusNotice = null) }
+        val admittedJobId = container.exportCoordinator.startExport(doc)
+        if (admittedJobId == null) {
+            _uiState.update {
+                it.copy(statusNotice = "Another project export is currently running. Wait for it to finish.")
+            }
+        }
     }
 
     fun cancelExport() {
-        container.exportCoordinator.cancelActiveExport()
+        val projectId = _uiState.value.document?.id ?: savedStateHandle.get<String>(KEY_PROJECT_ID) ?: return
+        container.exportCoordinator.cancelExportForProject(projectId)
     }
 
     fun flushOnExit() {
         stopPlaybackTicker()
         previewController.setPlaying(false)
-        container.resourcePolicyManager.setUiWorkload(UiWorkloadMode.IDLE_STATIC)
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_SCRUB)
         val id = _uiState.value.document?.id ?: return
         viewModelScope.launch {
             runCatching { container.projectRepository.flushPendingSave(id) }
@@ -847,6 +1141,8 @@ class ProStudioViewModel(
     override fun onCleared() {
         super.onCleared()
         stopPlaybackTicker()
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_SCRUB)
         previewController.release()
         container.voiceOverRecorder.cancelRecording()
     }

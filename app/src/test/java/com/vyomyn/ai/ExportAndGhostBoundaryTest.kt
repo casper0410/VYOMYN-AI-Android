@@ -4,11 +4,18 @@ import android.content.Context
 import android.content.pm.PackageManager
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.vyomyn.ai.core.performance.CodecCapabilityReport
+import com.vyomyn.ai.core.performance.CodecSupportVerdict
+import com.vyomyn.ai.core.performance.DeviceMediaCapabilities
 import com.vyomyn.ai.core.performance.ResourcePolicyManager
 import com.vyomyn.ai.data.database.VyomynDatabase
 import com.vyomyn.ai.data.repository.ProjectRepository
 import com.vyomyn.ai.data.storage.ProjectStorageManager
+import com.vyomyn.ai.domain.model.AspectRatio
 import com.vyomyn.ai.domain.model.ColorGradeSettings
+import com.vyomyn.ai.domain.model.ExportCodec
+import com.vyomyn.ai.domain.model.ExportResolution
+import com.vyomyn.ai.domain.model.ExportSettings
 import com.vyomyn.ai.domain.model.ProjectDocument
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
 import com.vyomyn.ai.ghost.api.GhostCapability
@@ -17,18 +24,21 @@ import com.vyomyn.ai.ghost.integration.LocalGhostEngineGateway
 import com.vyomyn.ai.media.effects.VyomynColorMatrixEffect
 import com.vyomyn.ai.media.effects.VyomynLutFactory
 import com.vyomyn.ai.media.export.ExportBackendOutcome
+import com.vyomyn.ai.media.export.ExportCancellationToken
 import com.vyomyn.ai.media.export.ExportValidationResult
 import com.vyomyn.ai.media.export.MediaExportBackend
 import com.vyomyn.ai.processing.jobs.ExportCoordinator
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -74,7 +84,6 @@ class ExportAndGhostBoundaryTest {
 
     @Test
     fun ghostBoundary_reportsHonestUnavailableState_andRejectsOperationsWithoutFabrication() = runBlocking {
-        // Ensure clean ghost directory
         storage.ghostDir.listFiles()?.forEach { it.deleteRecursively() }
         val gateway = LocalGhostEngineGateway(storage, Dispatchers.Unconfined)
 
@@ -91,7 +100,7 @@ class ExportAndGhostBoundaryTest {
     }
 
     @Test
-    fun cube3DLutParser_andColorMatrix_workWithoutExternalDependencies() {
+    fun cube3DLutParser_validatesValidAndRejectsMalformedFiles() {
         val cubeFile = File(context.cacheDir, "test_identity.cube")
         cubeFile.writeText(
             """
@@ -110,9 +119,15 @@ class ExportAndGhostBoundaryTest {
         val parsed = VyomynLutFactory.parseCubeFile(cubeFile)
         assertNotNull(parsed)
         assertEquals(2, parsed!!.size)
-        // [R=1][G=0][B=0] should pack to pure opaque red 0xFFFF0000
         assertEquals(0xFFFF0000.toInt(), parsed[1][0][0])
+        assertTrue(VyomynLutFactory.validateCubeFile(cubeFile).isSuccess)
         cubeFile.delete()
+
+        val corruptCube = File(context.cacheDir, "corrupt.cube").apply {
+            writeText("LUT_3D_SIZE 3\n0.0 0.0 0.0\n")
+        }
+        assertTrue(VyomynLutFactory.validateCubeFile(corruptCube).isFailure)
+        corruptCube.delete()
 
         val identityMatrix = VyomynColorMatrixEffect.buildColorMatrix4x4(ColorGradeSettings())
         assertEquals(16, identityMatrix.size)
@@ -123,7 +138,52 @@ class ExportAndGhostBoundaryTest {
     }
 
     @Test
-    fun exportCoordinator_supportsImmediateCancellationAndPreservesProject() = runBlocking {
+    fun hardwareCapabilityInspector_neverFabricatesSupportWhenUnprobed_andSeparates1440p60From1080p60() {
+        val unprobedReport = CodecCapabilityReport(
+            mimeType = "video/avc",
+            hasHardwareEncoder = false,
+            hasHardwareDecoder = false,
+            hasAnyEncoder = false,
+            encoderName = null,
+            maxWidth = 0,
+            maxHeight = 0,
+            maxBitrateBps = 0,
+            supports1080p60 = false,
+            supports1440p60 = false,
+            supports4k30 = false,
+            supports4k60 = false,
+            probedRuntime = false
+        )
+        val unprobedCaps = DeviceMediaCapabilities(unprobedReport, unprobedReport.copy(mimeType = "video/hevc"), "Test", 35)
+        assertEquals(
+            CodecSupportVerdict.UNKNOWN_RUNTIME,
+            unprobedCaps.evaluateExportConfiguration(ExportSettings(AspectRatio.RATIO_16_9, ExportResolution.FHD_1080, 60, codec = ExportCodec.H264))
+        )
+
+        val limited1080 = unprobedReport.copy(
+            hasHardwareEncoder = true,
+            hasAnyEncoder = true,
+            encoderName = "c2.test.avc",
+            maxWidth = 2560,
+            maxHeight = 1440,
+            maxBitrateBps = 40_000_000,
+            supports1080p60 = true,
+            supports1440p60 = false,
+            probedRuntime = true
+        )
+        val caps1080 = DeviceMediaCapabilities(limited1080, unprobedReport.copy(mimeType = "video/hevc", probedRuntime = true), "Test", 35)
+        assertEquals(
+            CodecSupportVerdict.HARDWARE_SUPPORTED,
+            caps1080.evaluateExportConfiguration(ExportSettings(AspectRatio.RATIO_16_9, ExportResolution.FHD_1080, 60, codec = ExportCodec.H264))
+        )
+        assertEquals(
+            CodecSupportVerdict.UNSUPPORTED,
+            caps1080.evaluateExportConfiguration(ExportSettings(AspectRatio.RATIO_16_9, ExportResolution.QHD_1440, 60, codec = ExportCodec.H264))
+        )
+    }
+
+    @Test
+    fun exportCoordinator_supportsImmediateCancellation_isolatesProjects_andRejectsDoubleTap() = runBlocking {
         val repo = ProjectRepository(db.projectDao(), db.processingJobDao(), storage, Dispatchers.IO)
         val policy = ResourcePolicyManager(context)
         val startedSignal = CompletableDeferred<Unit>()
@@ -134,6 +194,7 @@ class ExportAndGhostBoundaryTest {
                 doc: ProjectDocument,
                 tempOutputFile: File,
                 finalOutputFile: File,
+                cancellationToken: ExportCancellationToken,
                 onProgress: (Float, String) -> Unit
             ): ExportBackendOutcome {
                 tempOutputFile.writeText("temp-stream")
@@ -143,7 +204,7 @@ class ExportAndGhostBoundaryTest {
                 return ExportBackendOutcome.Cancelled
             }
 
-            override fun cancelActiveExport() {
+            override fun cancelExport(jobId: String) {
                 cancelGate.complete(Unit)
             }
         }
@@ -158,39 +219,57 @@ class ExportAndGhostBoundaryTest {
             ioDispatcher = Dispatchers.IO
         )
 
-        val doc = ProjectDocument(id = "proj-cancel-1", name = "Cancelable Export", revision = 1L)
-        coordinator.startExport(doc)
-        withTimeout(5_000L) {
-            startedSignal.await()
-        }
+        val docA = ProjectDocument(id = "proj-cancel-A", name = "Cancelable Export A", revision = 1L)
+        val docB = ProjectDocument(id = "proj-cancel-B", name = "Other Project B", revision = 1L)
+        assertTrue(repo.commitProjectNow(docA).isSuccess)
+        assertTrue(repo.commitProjectNow(docB).isSuccess)
 
-        coordinator.cancelActiveExport()
-        // Immediate state transition should reflect cancellation request or completed cancel
-        assertTrue(
-            coordinator.activeExport.value.state in setOf("CANCELLATION_REQUESTED", "CANCELLED")
-        )
+        val firstJob = coordinator.startExport(docA)
+        assertNotNull(firstJob)
+        withTimeout(5_000L) { startedSignal.await() }
 
-        // Wait briefly for coroutine to finish cancellation cleanup
-        repeat(20) {
-            if (coordinator.activeExport.value.state == "CANCELLED") return@repeat
+        // Double-tap admission lock MUST reject a second simultaneous export (Audit D3)
+        assertNull(coordinator.startExport(docA))
+        assertNull(coordinator.startExport(docB))
+
+        // Project B's scoped export state MUST stay IDLE (Audit C3)
+        val stateB = coordinator.observeExportForProject(docB.id).first()
+        assertEquals("IDLE", stateB.state)
+
+        // Attempting to cancel Project B MUST NOT cancel Project A (Audit C3)
+        coordinator.cancelExportForProject(docB.id)
+        assertTrue(coordinator.observeExportForProject(docA.id).first().isRunning)
+
+        // Now cancel Project A via its project-scoped API
+        coordinator.cancelExportForProject(docA.id)
+        repeat(30) {
+            if (coordinator.observeExportForProject(docA.id).first().state == "CANCELLED") return@repeat
             delay(25L)
         }
-        assertEquals("CANCELLED", coordinator.activeExport.value.state)
-        assertNotNull(repo.loadProjectDocument(doc.id))
+        assertEquals("CANCELLED", coordinator.observeExportForProject(docA.id).first().state)
+        assertNotNull(repo.loadProjectDocument(docA.id))
     }
 
     @Test
-    fun exportCoordinator_updatesProjectToExportedOnSuccess() = runBlocking {
+    fun exportCoordinator_preservesConcurrentEditsAndIgnoresLateProgressAfterTerminal() = runBlocking {
         val repo = ProjectRepository(db.projectDao(), db.processingJobDao(), storage, Dispatchers.IO)
         val policy = ResourcePolicyManager(context)
+        val started = CompletableDeferred<Unit>()
+        val proceedFinish = CompletableDeferred<Unit>()
+        var capturedProgressCb: ((Float, String) -> Unit)? = null
 
         val successBackend = object : MediaExportBackend {
             override suspend fun exportProject(
                 doc: ProjectDocument,
                 tempOutputFile: File,
                 finalOutputFile: File,
+                cancellationToken: ExportCancellationToken,
                 onProgress: (Float, String) -> Unit
             ): ExportBackendOutcome {
+                capturedProgressCb = onProgress
+                onProgress(0.4f, "Working...")
+                started.complete(Unit)
+                proceedFinish.await()
                 finalOutputFile.writeBytes(ByteArray(2048) { 1 })
                 onProgress(1f, "Done")
                 return ExportBackendOutcome.Success(
@@ -208,7 +287,7 @@ class ExportAndGhostBoundaryTest {
                 )
             }
 
-            override fun cancelActiveExport() = Unit
+            override fun cancelExport(jobId: String) = Unit
         }
 
         val coordinator = ExportCoordinator(
@@ -221,14 +300,35 @@ class ExportAndGhostBoundaryTest {
             ioDispatcher = Dispatchers.IO
         )
 
-        val doc = ProjectDocument(id = "proj-success-1", name = "Clean Export", revision = 1L)
-        coordinator.startExport(doc)
+        val doc = ProjectDocument(id = "proj-success-1", name = "Original Title", revision = 1L)
+        assertTrue(repo.commitProjectNow(doc).isSuccess)
+
+        val jobId = coordinator.startExport(doc)
+        assertNotNull(jobId)
+        withTimeout(5_000L) { started.await() }
+
+        // User renames & edits project while export is running (Audit C1)
+        assertTrue(repo.commitProjectNow(doc.copy(name = "Edited While Exporting", revision = 2L)).isSuccess)
+        proceedFinish.complete(Unit)
 
         repeat(40) {
-            if (coordinator.activeExport.value.state == "COMPLETED") return@repeat
+            if (coordinator.observeExportForProject(doc.id).first().state == "COMPLETED") return@repeat
             delay(25L)
         }
-        assertEquals("COMPLETED", coordinator.activeExport.value.state)
-        assertEquals(2048L, coordinator.activeExport.value.outputSizeBytes)
+        val finalUi = coordinator.observeExportForProject(doc.id).first()
+        assertEquals("COMPLETED", finalUi.state)
+        assertEquals(2048L, finalUi.outputSizeBytes)
+
+        // Fire a stale/late progress callback AFTER terminal state — must be ignored (Audit D3)
+        capturedProgressCb?.invoke(0.55f, "Stale late progress")
+        delay(50L)
+        assertEquals("COMPLETED", coordinator.observeExportForProject(doc.id).first().state)
+        assertEquals("COMPLETED", db.processingJobDao().getJobById(jobId!!)?.state)
+
+        // Project must still have the concurrent edit (rev 2, new title) intact (Audit C1)
+        val reloaded = repo.loadProjectDocument(doc.id)
+        assertNotNull(reloaded)
+        assertEquals("Edited While Exporting", reloaded!!.name)
+        assertEquals(2L, reloaded.revision)
     }
 }

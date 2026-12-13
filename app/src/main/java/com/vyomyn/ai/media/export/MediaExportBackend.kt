@@ -14,10 +14,14 @@ import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import com.vyomyn.ai.core.performance.HardwareCapabilityInspector
 import com.vyomyn.ai.domain.model.ProjectDocument
+import com.vyomyn.ai.media.audio.VyomynMultiTrackAudioMixer
+import com.vyomyn.ai.media.effects.BoundedVideoReverser
+import com.vyomyn.ai.media.timeline.CompositionPreflightValidator
 import com.vyomyn.ai.media.timeline.Media3CompositionCompiler
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
@@ -37,18 +41,18 @@ sealed interface ExportBackendOutcome {
 }
 
 /**
- * Isolated media export backend interface so experimental or platform-limited rendering backends
- * can be swapped without modifying domain or UI layers.
+ * Isolated media export backend interface with per-job [ExportCancellationToken] support (Audit D4).
  */
 interface MediaExportBackend {
     suspend fun exportProject(
         doc: ProjectDocument,
         tempOutputFile: File,
         finalOutputFile: File,
+        cancellationToken: ExportCancellationToken,
         onProgress: (Float, String) -> Unit
     ): ExportBackendOutcome
 
-    fun cancelActiveExport()
+    fun cancelExport(jobId: String)
 }
 
 @OptIn(UnstableApi::class)
@@ -57,93 +61,178 @@ class Media3ExportBackend(
 ) : MediaExportBackend {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    @Volatile
-    private var activeTransformer: Transformer? = null
-    private val cancelRequested = AtomicBoolean(false)
+    private val activeTransformers = ConcurrentHashMap<String, Transformer>()
 
     override suspend fun exportProject(
         doc: ProjectDocument,
         tempOutputFile: File,
         finalOutputFile: File,
+        cancellationToken: ExportCancellationToken,
         onProgress: (Float, String) -> Unit
     ): ExportBackendOutcome {
-        cancelRequested.set(false)
+        if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
 
-        // Verify hardware codec combination honestly — NEVER silently downgrade requested resolution/FPS
-        val caps = HardwareCapabilityInspector.inspect()
-        val settings = doc.exportSettings
-        if (!caps.isExportCombinationSupported(settings.codec, settings.resolution, settings.frameRate, settings.aspectRatio)) {
-            return ExportBackendOutcome.Failure(
-                category = "UNSUPPORTED_CODEC_COMBINATION",
-                message = "This device's MediaCodec encoder does not support ${settings.resolution.label} @ ${settings.frameRate}fps (${settings.codec.label}). Select a supported export configuration."
+        val workDir = File(tempOutputFile.parentFile, "work_${cancellationToken.jobId}").apply { mkdirs() }
+        try {
+            // 1. Run single preflight validator before doing any heavy work (Audit H1, X1, X3)
+            onProgress(0.02f, "Validating timeline, assets & device codec support...")
+            val caps = HardwareCapabilityInspector.inspect()
+            val preflight = CompositionPreflightValidator.validate(doc, caps)
+            if (!preflight.isValid) {
+                val first = preflight.blockingIssues.first()
+                return ExportBackendOutcome.Failure(
+                    category = "PREFLIGHT_BLOCKED_${first.operation.uppercase().replace(' ', '_')}",
+                    message = "${first.operation}: ${first.detail} ${first.remedy}"
+                )
+            }
+            if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
+
+            val assetsById = doc.assets.associateBy { it.id }
+
+            // 2. Bounded GOP reversal for any clip with isReversed = true (Audit E07)
+            val reversedClips = doc.videoClips.filter { it.isReversed && !it.isFreezeFrame }
+            val reversedFiles = HashMap<String, File>()
+            if (reversedClips.isNotEmpty()) {
+                onProgress(0.04f, "Reversing ${reversedClips.size} clip(s) via bounded GOP pass...")
+                for ((idx, clip) in reversedClips.withIndex()) {
+                    if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
+                    val asset = assetsById[clip.assetId]
+                        ?: return ExportBackendOutcome.Failure("MISSING_ASSET", "Missing asset for reversed clip.")
+                    val revFile = File(workDir, "rev_${clip.id}.mp4")
+                    val revRes = BoundedVideoReverser.reverseClipToTempMp4(
+                        context = context,
+                        asset = asset,
+                        clip = clip,
+                        outputMp4File = revFile,
+                        cancellationToken = cancellationToken
+                    )
+                    if (revRes.isFailure) {
+                        if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
+                        return ExportBackendOutcome.Failure(
+                            category = "REVERSE_PASS_FAILED",
+                            message = "Unable to reverse '${asset.displayName}': ${revRes.exceptionOrNull()?.message}"
+                        )
+                    }
+                    reversedFiles[clip.id] = revRes.getOrThrow()
+                    onProgress(0.04f + ((idx + 1).toFloat() / reversedClips.size) * 0.06f, "Reversed clip ${idx + 1}/${reversedClips.size}")
+                }
+            }
+            if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
+
+            // 3. Synchronized floating-point PCM multi-track audio mix (Audit E17, E18)
+            var mixedAudioWav: File? = null
+            if (doc.audioClips.any { !it.muted }) {
+                onProgress(0.11f, "Mixing multi-track audio at exact timeline offsets...")
+                val wavTarget = File(workDir, "mixed_audio.wav")
+                val mixRes = VyomynMultiTrackAudioMixer.mixProjectAudioClipsToWav(
+                    context = context,
+                    doc = doc,
+                    outputWavFile = wavTarget,
+                    cancellationToken = cancellationToken
+                )
+                if (mixRes.isFailure) {
+                    if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
+                    return ExportBackendOutcome.Failure(
+                        category = "AUDIO_MIX_FAILED",
+                        message = "Audio multi-track mix failed: ${mixRes.exceptionOrNull()?.message}"
+                    )
+                }
+                mixedAudioWav = mixRes.getOrNull()
+            }
+            if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
+
+            // 4. Compile Media3 Composition with all GPU shaders, timed overlays & frame cadence
+            onProgress(0.14f, "Compiling timeline composition...")
+            val compiledResult = Media3CompositionCompiler.compileForExport(
+                doc = doc,
+                context = context,
+                reversedClipFiles = reversedFiles,
+                mixedAudioTrackFile = mixedAudioWav
             )
-        }
+            if (compiledResult.isFailure) {
+                return ExportBackendOutcome.Failure(
+                    category = "COMPOSITION_ERROR",
+                    message = compiledResult.exceptionOrNull()?.message ?: "Failed to compile timeline."
+                )
+            }
+            val compiled = compiledResult.getOrThrow()
 
-        onProgress(0.02f, "Compiling timeline composition...")
-        val compiledResult = Media3CompositionCompiler.compileForExport(doc)
-        if (compiledResult.isFailure) {
-            return ExportBackendOutcome.Failure(
-                category = "COMPOSITION_ERROR",
-                message = compiledResult.exceptionOrNull()?.message ?: "Failed to compile timeline."
+            if (tempOutputFile.exists()) tempOutputFile.delete()
+            tempOutputFile.parentFile?.mkdirs()
+
+            // 5. Run Media3 Transformer with per-job cancellation token
+            val rawOutcome = runTransformerOnMainLooper(
+                doc = doc,
+                compiled = compiled,
+                tempOutputFile = tempOutputFile,
+                cancellationToken = cancellationToken,
+                onProgress = onProgress
             )
-        }
-        val compiled = compiledResult.getOrThrow()
 
-        if (tempOutputFile.exists()) tempOutputFile.delete()
-        tempOutputFile.parentFile?.mkdirs()
+            if (rawOutcome !is ExportBackendOutcome.Success) {
+                runCatching { tempOutputFile.delete() }
+                return rawOutcome
+            }
+            if (cancellationToken.isCancelled) {
+                runCatching { tempOutputFile.delete() }
+                return ExportBackendOutcome.Cancelled
+            }
 
-        val rawOutcome = runTransformerOnMainLooper(
-            doc = doc,
-            compiled = compiled,
-            tempOutputFile = tempOutputFile,
-            onProgress = onProgress
-        )
-
-        if (rawOutcome !is ExportBackendOutcome.Success) {
-            runCatching { tempOutputFile.delete() }
-            return rawOutcome
-        }
-
-        // Validate temporary file BEFORE promoting to final path
-        onProgress(0.96f, "Validating exported video & audio streams...")
-        val validation = ExportOutputValidator.validateFile(tempOutputFile)
-        if (!validation.isValid) {
-            runCatching { tempOutputFile.delete() }
-            return ExportBackendOutcome.Failure(
-                category = "OUTPUT_VALIDATION_FAILED",
-                message = validation.errorReason ?: "Exported output failed stream validation."
+            // 6. Strict post-export stream & frame validation BEFORE promoting to final path (Audit X4)
+            onProgress(0.96f, "Validating exported dimensions, duration, audio & frames...")
+            val validation = ExportOutputValidator.validateFile(
+                file = tempOutputFile,
+                expectedWidth = compiled.outputWidth,
+                expectedHeight = compiled.outputHeight,
+                expectedDurationUs = compiled.expectedDurationUs,
+                expectAudioTrack = compiled.expectAudioTrack,
+                verifyDecodedFrames = true
             )
-        }
+            if (!validation.isValid) {
+                runCatching { tempOutputFile.delete() }
+                return ExportBackendOutcome.Failure(
+                    category = "OUTPUT_VALIDATION_FAILED",
+                    message = validation.errorReason ?: "Exported output failed stream validation."
+                )
+            }
+            if (cancellationToken.isCancelled) {
+                runCatching { tempOutputFile.delete() }
+                return ExportBackendOutcome.Cancelled
+            }
 
-        finalOutputFile.parentFile?.mkdirs()
-        if (finalOutputFile.exists()) finalOutputFile.delete()
-        val promoted = tempOutputFile.renameTo(finalOutputFile) || runCatching {
-            tempOutputFile.copyTo(finalOutputFile, overwrite = true)
-            tempOutputFile.delete()
-            true
-        }.getOrDefault(false)
+            // 7. Atomic promotion to final unique output path
+            finalOutputFile.parentFile?.mkdirs()
+            if (finalOutputFile.exists()) finalOutputFile.delete()
+            val promoted = tempOutputFile.renameTo(finalOutputFile) || runCatching {
+                tempOutputFile.copyTo(finalOutputFile, overwrite = true)
+                tempOutputFile.delete()
+                true
+            }.getOrDefault(false)
 
-        if (!promoted) {
-            runCatching { tempOutputFile.delete() }
-            return ExportBackendOutcome.Failure(
-                category = "FINALIZE_IO_ERROR",
-                message = "Unable to finalize validated export file."
+            if (!promoted) {
+                runCatching { tempOutputFile.delete() }
+                return ExportBackendOutcome.Failure(
+                    category = "FINALIZE_IO_ERROR",
+                    message = "Unable to finalize validated export file."
+                )
+            }
+
+            onProgress(1f, "Export validated and ready")
+            return ExportBackendOutcome.Success(
+                outputFile = finalOutputFile,
+                validation = validation,
+                warnings = preflight.warnings + compiled.warnings
             )
+        } finally {
+            runCatching { workDir.deleteRecursively() }
         }
-
-        onProgress(1f, "Export validated and ready")
-        return ExportBackendOutcome.Success(
-            outputFile = finalOutputFile,
-            validation = validation,
-            warnings = compiled.warnings
-        )
     }
 
-    override fun cancelActiveExport() {
-        cancelRequested.set(true)
+    override fun cancelExport(jobId: String) {
         mainHandler.post {
-            runCatching { activeTransformer?.cancel() }
-            activeTransformer = null
+            activeTransformers.remove(jobId)?.let { transformer ->
+                runCatching { transformer.cancel() }
+            }
         }
     }
 
@@ -151,27 +240,38 @@ class Media3ExportBackend(
         doc: ProjectDocument,
         compiled: Media3CompositionCompiler.CompilationResult,
         tempOutputFile: File,
+        cancellationToken: ExportCancellationToken,
         onProgress: (Float, String) -> Unit
     ): ExportBackendOutcome = suspendCancellableCoroutine { cont: CancellableContinuation<ExportBackendOutcome> ->
         val settled = AtomicBoolean(false)
         val progressHolder = ProgressHolder()
+        val jobId = cancellationToken.jobId
 
         fun finishOnce(outcome: ExportBackendOutcome) {
             if (settled.compareAndSet(false, true)) {
-                activeTransformer = null
+                activeTransformers.remove(jobId)
                 if (cont.isActive) cont.resume(outcome)
             }
         }
 
+        cancellationToken.addOnCancelListener {
+            cancelExport(jobId)
+            finishOnce(ExportBackendOutcome.Cancelled)
+        }
+
         val listener = object : Transformer.Listener {
             override fun onCompleted(composition: androidx.media3.transformer.Composition, exportResult: ExportResult) {
-                finishOnce(
-                    ExportBackendOutcome.Success(
-                        outputFile = tempOutputFile,
-                        validation = ExportValidationResult(isValid = true),
-                        warnings = compiled.warnings
+                if (cancellationToken.isCancelled) {
+                    finishOnce(ExportBackendOutcome.Cancelled)
+                } else {
+                    finishOnce(
+                        ExportBackendOutcome.Success(
+                            outputFile = tempOutputFile,
+                            validation = ExportValidationResult(isValid = true),
+                            warnings = compiled.warnings
+                        )
                     )
-                )
+                }
             }
 
             override fun onError(
@@ -179,7 +279,7 @@ class Media3ExportBackend(
                 exportResult: ExportResult,
                 exportException: ExportException
             ) {
-                if (cancelRequested.get()) {
+                if (cancellationToken.isCancelled) {
                     finishOnce(ExportBackendOutcome.Cancelled)
                 } else {
                     finishOnce(
@@ -198,13 +298,13 @@ class Media3ExportBackend(
                     .setBitrate(doc.exportSettings.effectiveVideoBitrateBps())
                     .build()
             )
-            .setEnableFallback(false) // Do not silently downgrade user's requested export quality
+            .setEnableFallback(false) // Never silently downgrade requested resolution/FPS/codec
             .build()
 
         val videoMime = doc.exportSettings.codec.mimeType
 
         mainHandler.post {
-            if (cancelRequested.get() || !cont.isActive) {
+            if (cancellationToken.isCancelled || !cont.isActive) {
                 finishOnce(ExportBackendOutcome.Cancelled)
                 return@post
             }
@@ -216,21 +316,21 @@ class Media3ExportBackend(
                     .addListener(listener)
                     .build()
 
-                activeTransformer = transformer
+                activeTransformers[jobId] = transformer
                 transformer.start(compiled.composition, tempOutputFile.absolutePath)
 
                 val pollRunnable = object : Runnable {
                     override fun run() {
                         if (settled.get()) return
-                        if (cancelRequested.get()) {
+                        if (cancellationToken.isCancelled) {
                             runCatching { transformer.cancel() }
                             finishOnce(ExportBackendOutcome.Cancelled)
                             return
                         }
                         val state = transformer.getProgress(progressHolder)
                         if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                            val fraction = (progressHolder.progress.coerceIn(0, 100) / 100f) * 0.92f + 0.03f
-                            onProgress(fraction, "Rendering hardware video (${progressHolder.progress}%)")
+                            val fraction = 0.15f + (progressHolder.progress.coerceIn(0, 100) / 100f) * 0.79f
+                            onProgress(fraction, "Rendering video (${progressHolder.progress}%)")
                         }
                         mainHandler.postDelayed(this, 250L)
                     }
@@ -247,7 +347,7 @@ class Media3ExportBackend(
         }
 
         cont.invokeOnCancellation {
-            cancelActiveExport()
+            cancelExport(jobId)
             finishOnce(ExportBackendOutcome.Cancelled)
         }
     }

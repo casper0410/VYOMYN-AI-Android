@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,6 +36,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,9 +57,9 @@ import com.vyomyn.ai.domain.model.ProjectDocument
 
 /**
  * Multi-track interactive Obsidian timeline matching 02_auto_and_pro_studios.png:
- * - Time ruler with zoom & snapping controls
- * - Video track with real extracted frame thumbnails, speed/transition/reverse badges, + add button
- * - Audio track with real PCM waveform peaks & beat markers
+ * - Time ruler with zoom, snapping & 48dp touch targets (V6)
+ * - Video track with viewport-culled real extracted frame thumbnails (P5)
+ * - Audio track with real PCM waveform peaks (zero fake fallback bars — E13)
  * - Overlay / Text / Effects track
  * - Precision orange playhead scrubbing triggering adaptive 144 Hz hints via onSeek(isDragging = true)
  */
@@ -88,12 +90,15 @@ fun ProStudioMultiTrackTimeline(
     val pxPerSec = zoomPxPerSec.coerceIn(16f, 180f)
     val trackWidthDp = with(density) { (totalSec * pxPerSec).toDp().coerceAtLeast(320.dp) }
     val scrollState = rememberScrollState()
+    val primaryClips = remember(doc.videoClips) {
+        doc.videoClips.filter { it.trackIndex == 0 }.sortedBy { it.timelineStartUs }
+    }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF0C0D10))
+            .background(Color(0xFF0B0C0F))
             .border(1.dp, ObsidianColors.BevelSubtle, RoundedCornerShape(14.dp))
             .padding(vertical = 6.dp)
             .testTag("pro_timeline_container")
@@ -113,15 +118,17 @@ fun ProStudioMultiTrackTimeline(
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Box(
                     modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 40.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (snapEnabled) Color(0xFF2D1B0F) else ObsidianColors.SurfaceCardMid)
+                        .background(if (snapEnabled) Color(0xFF231D18) else ObsidianColors.SurfaceCardMid)
                         .border(1.dp, if (snapEnabled) ObsidianColors.OrangeBorder else ObsidianColors.BevelMid, RoundedCornerShape(8.dp))
                         .obsidianPressable(onClick = onToggleSnap)
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = if (snapEnabled) "Snap ON" else "Snap OFF",
@@ -129,11 +136,11 @@ fun ProStudioMultiTrackTimeline(
                         color = if (snapEnabled) ObsidianColors.OrangeBright else ObsidianColors.TextSecondary
                     )
                 }
-                IconButton(onClick = onZoomOut, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out timeline", tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onZoomOut, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Outlined.ZoomOut, contentDescription = "Zoom out timeline", tint = ObsidianColors.IconPrimary, modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = onZoomIn, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in timeline", tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onZoomIn, modifier = Modifier.size(48.dp)) {
+                    Icon(Icons.Outlined.ZoomIn, contentDescription = "Zoom in timeline", tint = ObsidianColors.IconPrimary, modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -149,7 +156,7 @@ fun ProStudioMultiTrackTimeline(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(modifier = Modifier.height(46.dp), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.height(48.dp), contentAlignment = Alignment.Center) {
                     Icon(Icons.Outlined.Videocam, contentDescription = "Video track", tint = ObsidianColors.IconMuted, modifier = Modifier.size(18.dp))
                 }
                 Box(modifier = Modifier.height(36.dp), contentAlignment = Alignment.Center) {
@@ -209,7 +216,6 @@ fun ProStudioMultiTrackTimeline(
                             )
                             s += stepSec
                         }
-                        // Beat Markers in Orange
                         doc.beatMarkers.forEach { marker ->
                             val mx = (marker.timeUs / 1_000_000f) * pxPerSec
                             drawCircle(
@@ -220,18 +226,22 @@ fun ProStudioMultiTrackTimeline(
                         }
                     }
 
-                    // 1. Video Track Row
+                    // 1. Video Track Row (viewport-aware drawing skips offscreen bitmap binding on very long timelines — P5)
+                    val viewportLeftPx = (scrollState.value - 600).coerceAtLeast(0).toFloat()
+                    val viewportRightPx = (scrollState.value + 2400).toFloat()
+
                     Row(
-                        modifier = Modifier.height(46.dp),
+                        modifier = Modifier.height(48.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val primaryClips = doc.videoClips.filter { it.trackIndex == 0 }.sortedBy { it.timelineStartUs }
                         primaryClips.forEach { clip ->
-                            val clipWidthDp = with(density) {
-                                ((clip.timelineDurationUs / 1_000_000f) * pxPerSec).toDp().coerceAtLeast(36.dp)
-                            }
+                            val clipStartPx = (clip.timelineStartUs / 1_000_000f) * pxPerSec
+                            val clipWidthPx = ((clip.timelineDurationUs / 1_000_000f) * pxPerSec).coerceAtLeast(with(density) { 48.dp.toPx() })
+                            val clipWidthDp = with(density) { clipWidthPx.toDp() }
+                            val inViewport = (clipStartPx + clipWidthPx) >= viewportLeftPx && clipStartPx <= viewportRightPx
                             val isSelected = clip.id == selectedVideoClipId
-                            val bmp = thumbnails[clip.assetId]
+                            val bmp = if (inViewport) thumbnails[clip.assetId] else null
+
                             Box(
                                 modifier = Modifier
                                     .width(clipWidthDp)
@@ -278,11 +288,11 @@ fun ProStudioMultiTrackTimeline(
                             }
                         }
 
-                        // Inline '+' Add Video Clip button matching 02_auto_and_pro_studios.png
+                        // Inline '+' Add Video Clip button (48dp touch target)
                         Box(
                             modifier = Modifier
                                 .padding(start = 6.dp)
-                                .size(38.dp)
+                                .size(48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(ObsidianColors.SurfaceCardMid)
                                 .border(1.dp, ObsidianColors.BevelMid, RoundedCornerShape(10.dp))
@@ -294,17 +304,16 @@ fun ProStudioMultiTrackTimeline(
                         }
                     }
 
-                    // 2. Audio Track Row (Real PCM Waveforms)
+                    // 2. Audio Track Row (Real PCM Waveforms — never fabricated bars)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(36.dp)
                     ) {
                         if (doc.audioClips.isEmpty()) {
-                            // Show waveform of primary video's embedded audio if available
                             val firstVideo = doc.videoClips.firstOrNull()
-                            val peaks = firstVideo?.let { waveforms[it.assetId] }
-                            if (firstVideo != null && !peaks.isNullOrEmpty()) {
+                            val peaks = firstVideo?.let { waveforms[it.assetId] }.orEmpty()
+                            if (firstVideo != null) {
                                 val wDp = with(density) {
                                     ((doc.totalDurationUs / 1_000_000f) * pxPerSec).toDp().coerceAtLeast(64.dp)
                                 }
@@ -346,7 +355,7 @@ fun ProStudioMultiTrackTimeline(
                     ) {
                         doc.textOverlays.forEach { item ->
                             val offsetDp = with(density) { ((item.startUs / 1_000_000f) * pxPerSec).toDp() }
-                            val wDp = with(density) { ((item.durationUs / 1_000_000f) * pxPerSec).toDp().coerceAtLeast(44.dp) }
+                            val wDp = with(density) { ((item.durationUs / 1_000_000f) * pxPerSec).toDp().coerceAtLeast(48.dp) }
                             val selected = item.id == selectedTextOverlayId
                             Box(
                                 modifier = Modifier
@@ -354,7 +363,7 @@ fun ProStudioMultiTrackTimeline(
                                     .width(wDp)
                                     .fillMaxHeight()
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (selected) Color(0xFF3A2312) else Color(0xFF1F222B))
+                                    .background(if (selected) Color(0xFF2B2016) else Color(0xFF1F222B))
                                     .border(
                                         1.dp,
                                         if (selected) ObsidianColors.OrangeCore else ObsidianColors.BevelMid,
@@ -375,7 +384,7 @@ fun ProStudioMultiTrackTimeline(
                         }
                         doc.imageOverlays.forEach { img ->
                             val offsetDp = with(density) { ((img.startUs / 1_000_000f) * pxPerSec).toDp() }
-                            val wDp = with(density) { ((img.durationUs / 1_000_000f) * pxPerSec).toDp().coerceAtLeast(44.dp) }
+                            val wDp = with(density) { ((img.durationUs / 1_000_000f) * pxPerSec).toDp().coerceAtLeast(48.dp) }
                             Box(
                                 modifier = Modifier
                                     .offset(x = offsetDp)
@@ -405,7 +414,7 @@ fun ProStudioMultiTrackTimeline(
                     modifier = Modifier
                         .offset(x = playheadX)
                         .width(2.dp)
-                        .height(142.dp)
+                        .height(146.dp)
                         .background(ObsidianColors.OrangeBright)
                 )
             }
@@ -424,31 +433,37 @@ private fun WaveformBarBox(
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(7.dp))
-            .background(Color(0xFF1E1A30))
+            .background(Color(0xFF1A1828))
             .border(
                 width = if (selected) 1.5.dp else 1.dp,
                 color = if (selected) ObsidianColors.OrangeCore else Color(0x557C68C8),
                 shape = RoundedCornerShape(7.dp)
             )
     ) {
-        Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 4.dp)) {
-            val count = peaks.size.coerceAtLeast(1)
-            val barStep = size.width / count
-            val midY = size.height / 2f
-            val color = if (muted) ObsidianColors.TextMuted else Color(0xFF9C8CE8)
-            peaks.forEachIndexed { i, amp ->
-                val halfH = (amp.coerceIn(0.08f, 1f) * midY)
-                val x = i * barStep + barStep / 2f
-                drawLine(
-                    color = color,
-                    start = Offset(x, midY - halfH),
-                    end = Offset(x, midY + halfH),
-                    strokeWidth = (barStep * 0.55f).coerceIn(1.5f, 4f)
-                )
+        if (peaks.isNotEmpty()) {
+            Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 4.dp)) {
+                val count = peaks.size
+                val barStep = size.width / count
+                val midY = size.height / 2f
+                val color = if (muted) ObsidianColors.TextMuted else Color(0xFF9C8CE8)
+                peaks.forEachIndexed { i, amp ->
+                    val halfH = (amp.coerceIn(0.06f, 1f) * midY)
+                    val x = i * barStep + barStep / 2f
+                    drawLine(
+                        color = color,
+                        start = Offset(x, midY - halfH),
+                        end = Offset(x, midY + halfH),
+                        strokeWidth = (barStep * 0.55f).coerceIn(1.5f, 4f)
+                    )
+                }
             }
         }
         Text(
-            text = if (muted) "$label (Muted)" else label,
+            text = when {
+                muted -> "$label (Muted)"
+                peaks.isEmpty() -> "$label (No waveform)"
+                else -> label
+            },
             style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp, fontSize = 9.sp),
             color = ObsidianColors.TextPrimary.copy(alpha = 0.85f),
             maxLines = 1,

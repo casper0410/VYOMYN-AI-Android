@@ -39,14 +39,22 @@ android {
         buildConfig = true
     }
 
+    sourceSets {
+        getByName("test").assets.srcDir("$projectDir/schemas")
+    }
+
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
             all { test ->
-                val localM2 = file("/home/appuser/.m2/repository")
-                if (localM2.exists()) {
-                    test.systemProperty("robolectric.dependency.repo.url", localM2.toURI().toString())
-                    test.systemProperty("robolectric.dependency.repo.id", "local-m2")
+                val explicitM2 = (findProperty("robolectric.localM2") as? String)
+                    ?: System.getenv("ROBOLECTRIC_LOCAL_M2")
+                if (!explicitM2.isNullOrBlank()) {
+                    val m2Dir = file(explicitM2)
+                    if (m2Dir.exists()) {
+                        test.systemProperty("robolectric.dependency.repo.url", m2Dir.toURI().toString())
+                        test.systemProperty("robolectric.dependency.repo.id", "local-m2")
+                    }
                 }
             }
         }

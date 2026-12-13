@@ -9,6 +9,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
     <uses-feature
         android:name="android.hardware.microphone"
@@ -17,9 +18,10 @@
         android:glEsVersion="0x00030000"
         android:required="false" />
 
+    <!-- Offline privacy (G1): disable cloud backup so local projects, Room DB, and private media never leave device. -->
     <application
         android:name=".VyomynApplication"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
@@ -40,10 +42,11 @@
             </intent-filter>
         </activity>
 
+        <!-- D5: mediaProcessing on API 35+, dataSync fallback on API 34 -->
         <service
             android:name=".processing.service.ExportForegroundService"
             android:exported="false"
-            android:foregroundServiceType="mediaProcessing" />
+            android:foregroundServiceType="mediaProcessing|dataSync" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

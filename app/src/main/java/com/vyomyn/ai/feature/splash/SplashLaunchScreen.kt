@@ -49,13 +49,14 @@ import com.vyomyn.ai.core.designsystem.GhostHoodEmblem
 import com.vyomyn.ai.core.designsystem.LocalObsidianInteraction
 import com.vyomyn.ai.core.designsystem.ObsidianColors
 import com.vyomyn.ai.core.designsystem.VyomynVEmblem
+import com.vyomyn.ai.core.designsystem.VyomynWordmarkLogo
 import kotlinx.coroutines.delay
 
 /**
  * Approved Launch Visual Sequence matching 05_splash_icon_launch.png:
  * 1. Metallic V emblem -> 2. Orange eclipse arc + obsidian ridge ->
- * 3. VYOMYN AI identity -> 4. Powered by GHOST -> 5. Truthful readiness indicator.
- * Uses real startup readiness with zero artificial forced startup lockups and respects reduced motion.
+ * 3. Geometric VYOMYN ΛI wordmark -> 4. Powered by GHOST -> 5. Truthful readiness indicator.
+ * Zero artificial forced startup lockups: completes promptly once isAppReady is true and honors reduced motion (V5).
  */
 @Composable
 fun SplashLaunchScreen(
@@ -71,17 +72,17 @@ fun SplashLaunchScreen(
             revealStage = 4
             return@LaunchedEffect
         }
-        arcProgress.animateTo(1f, tween(durationMillis = 550))
+        arcProgress.animateTo(1f, tween(durationMillis = 360))
         revealStage = 2
-        delay(240L)
+        delay(140L)
         revealStage = 3
-        delay(260L)
+        delay(140L)
         revealStage = 4
     }
 
     LaunchedEffect(isAppReady, revealStage) {
-        if (isAppReady && revealStage >= 4) {
-            delay(if (reducedMotion) 120L else 380L)
+        if (isAppReady && (reducedMotion || revealStage >= 4)) {
+            if (!reducedMotion) delay(120L)
             onLaunchComplete()
         }
     }
@@ -93,12 +94,10 @@ fun SplashLaunchScreen(
             .testTag("splash_screen")
             .clickable(enabled = isAppReady) { onLaunchComplete() }
     ) {
-        // Obsidian volcanic ridge silhouette & glowing orange eclipse arc (matching 05_splash_icon_launch.png)
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
 
-            // Eclipse arc around upper V emblem
             val arcDiameter = w * 0.72f
             val arcTop = h * 0.12f
             val sweep = 250f * arcProgress.value
@@ -122,7 +121,6 @@ fun SplashLaunchScreen(
                 )
             }
 
-            // Subtle dark volcanic mountain ridge silhouette at bottom with ember rim
             val ridge = Path().apply {
                 moveTo(0f, h)
                 lineTo(0f, h * 0.90f)
@@ -136,12 +134,11 @@ fun SplashLaunchScreen(
             drawPath(
                 path = ridge,
                 brush = Brush.verticalGradient(
-                    colors = listOf(Color(0xFF1D1B1A), Color(0xFF0A0909), ObsidianColors.VoidBlack),
+                    colors = listOf(Color(0xFF1A1B1F), Color(0xFF0A0B0D), ObsidianColors.VoidBlack),
                     startY = h * 0.74f,
                     endY = h
                 )
             )
-            // Warm ember rim highlight along ridge crest
             val ridgeCrest = Path().apply {
                 moveTo(0f, h * 0.90f)
                 lineTo(w * 0.24f, h * 0.87f)
@@ -181,30 +178,11 @@ fun SplashLaunchScreen(
 
             AnimatedVisibility(
                 visible = revealStage >= 2,
-                enter = fadeIn(tween(260))
+                enter = fadeIn(tween(200))
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "VYOMYN ",
-                            style = MaterialTheme.typography.displaySmall.copy(
-                                fontSize = 28.sp,
-                                letterSpacing = 3.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = ObsidianColors.MetallicWhite
-                            )
-                        )
-                        Text(
-                            text = "AI",
-                            style = MaterialTheme.typography.displaySmall.copy(
-                                fontSize = 28.sp,
-                                letterSpacing = 2.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = ObsidianColors.OrangeCore
-                            )
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
+                    VyomynWordmarkLogo(height = 24.dp)
+                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = "ON-DEVICE AI VIDEO STUDIO",
                         style = MaterialTheme.typography.labelSmall.copy(
@@ -223,11 +201,11 @@ fun SplashLaunchScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(30.dp))
 
             AnimatedVisibility(
                 visible = revealStage >= 3,
-                enter = fadeIn(tween(260))
+                enter = fadeIn(tween(200))
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
@@ -278,18 +256,17 @@ fun SplashLaunchScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(26.dp))
 
-            // Truthful readiness indicator (only shows checkmark once AppContainer reports ready)
             AnimatedVisibility(
                 visible = revealStage >= 4 && isAppReady,
-                enter = fadeIn(tween(220))
+                enter = fadeIn(tween(150))
             ) {
                 Box(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFF1A120C))
+                        .background(Color(0xFF1F1915))
                         .border(1.6.dp, ObsidianColors.OrangeCore, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {

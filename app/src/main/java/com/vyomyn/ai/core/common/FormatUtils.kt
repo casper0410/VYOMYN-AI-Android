@@ -47,9 +47,15 @@ object FormatUtils {
         }
     }
 
-    fun shareExportedVideo(context: Context, filePath: String, title: String): Boolean {
+    /**
+     * Shares an exported video via FileProvider and returns a typed Result so UI can display
+     * a truthful error notice if no share target or file exists (Audit X5).
+     */
+    fun shareExportedVideo(context: Context, filePath: String, title: String): Result<Unit> {
         val file = File(filePath)
-        if (!file.exists() || !file.canRead()) return false
+        if (!file.exists() || !file.canRead() || file.length() <= 0L) {
+            return Result.failure(IllegalStateException("Exported file is missing or unreadable."))
+        }
         return runCatching {
             val uri = FileProvider.getUriForFile(
                 context,
@@ -62,8 +68,12 @@ object FormatUtils {
                 putExtra(Intent.EXTRA_TITLE, title)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, "Share $title"))
-            true
-        }.getOrDefault(false)
+            val chooser = Intent.createChooser(intent, "Share $title").apply {
+                if (context !is android.app.Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(chooser)
+        }
     }
 }

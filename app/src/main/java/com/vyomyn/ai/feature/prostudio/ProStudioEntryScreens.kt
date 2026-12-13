@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -38,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,7 +96,7 @@ fun ProStudioLandingScreen(
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = "Pro Studio",
-                    style = MaterialTheme.typography.headlineMedium.copy(fontSize = 26.sp),
+                    style = MaterialTheme.typography.headlineMedium.copy(fontSize = 26.sp, fontWeight = FontWeight.Bold),
                     color = ObsidianColors.TextPrimary
                 )
                 Spacer(modifier = Modifier.height(6.dp))
@@ -146,16 +148,25 @@ fun ProStudioLandingScreen(
 
 /**
  * Pro Studio New Project Setup matching 02_auto_and_pro_studios.png Bottom Row Panel 2.
+ * Honors the user's configured defaultAspectRatio from Settings (G4).
  */
 @Composable
 fun ProStudioNewProjectScreen(
     isCreating: Boolean,
+    defaultAspectRatio: AspectRatio = AspectRatio.RATIO_16_9,
     onBack: () -> Unit,
     onCreateProject: (name: String, aspectRatio: AspectRatio, uris: List<Uri>) -> Unit
 ) {
     var projectName by remember { mutableStateOf("") }
-    var selectedAspect by remember { mutableStateOf(AspectRatio.RATIO_16_9) }
+    var selectedAspect by remember { mutableStateOf(defaultAspectRatio) }
+    var userTouchedAspect by remember { mutableStateOf(false) }
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+
+    LaunchedEffect(defaultAspectRatio) {
+        if (!userTouchedAspect) {
+            selectedAspect = defaultAspectRatio
+        }
+    }
 
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 12)
@@ -225,7 +236,7 @@ fun ProStudioNewProjectScreen(
 
                 if (selectedUris.isNotEmpty()) {
                     items(selectedUris) { uri ->
-                        ObsidianCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
+                        ObsidianCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
@@ -238,7 +249,10 @@ fun ProStudioNewProjectScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
                                 )
-                                IconButton(onClick = { selectedUris = selectedUris.filterNot { it == uri } }) {
+                                IconButton(
+                                    onClick = { selectedUris = selectedUris.filterNot { it == uri } },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
                                     Icon(Icons.Outlined.Close, contentDescription = "Remove media", tint = ObsidianColors.IconMuted)
                                 }
                             }
@@ -252,6 +266,7 @@ fun ProStudioNewProjectScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .defaultMinSize(minHeight = 52.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(ObsidianColors.SurfaceInput)
                             .border(1.dp, ObsidianColors.BevelMid, RoundedCornerShape(14.dp))
@@ -301,7 +316,10 @@ fun ProStudioNewProjectScreen(
                             AspectRatioTile(
                                 ratio = ratio,
                                 selected = selectedAspect == ratio,
-                                onClick = { selectedAspect = ratio },
+                                onClick = {
+                                    userTouchedAspect = true
+                                    selectedAspect = ratio
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -315,7 +333,10 @@ fun ProStudioNewProjectScreen(
                             AspectRatioTile(
                                 ratio = ratio,
                                 selected = selectedAspect == ratio,
-                                onClick = { selectedAspect = ratio },
+                                onClick = {
+                                    userTouchedAspect = true
+                                    selectedAspect = ratio
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -368,6 +389,7 @@ private fun AspectRatioTile(
     val shape = RoundedCornerShape(14.dp)
     Box(
         modifier = modifier
+            .defaultMinSize(minHeight = 64.dp)
             .clip(shape)
             .background(if (selected) ObsidianColors.SurfaceElevated else ObsidianColors.SurfaceCardMid)
             .border(

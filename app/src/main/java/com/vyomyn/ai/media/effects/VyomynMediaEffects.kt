@@ -1,13 +1,19 @@
 package com.vyomyn.ai.media.effects
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
-import android.text.SpannableString
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import android.text.style.RelativeSizeSpan
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
+import android.graphics.Typeface
 import androidx.annotation.OptIn
+import androidx.core.content.res.ResourcesCompat
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
@@ -16,17 +22,21 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.OverlaySettings
 import androidx.media3.effect.RgbMatrix
 import androidx.media3.effect.SingleColorLut
-import androidx.media3.effect.OverlaySettings
-import androidx.media3.effect.TextOverlay
 import androidx.media3.effect.TextureOverlay
+import com.vyomyn.ai.R
 import com.vyomyn.ai.domain.editing.TimelineEditorEngine
+import com.vyomyn.ai.domain.editing.TimelineTimeMap
 import com.vyomyn.ai.domain.model.ColorGradeSettings
 import com.vyomyn.ai.domain.model.ImageOverlayItem
+import com.vyomyn.ai.domain.model.MaskConfig
+import com.vyomyn.ai.domain.model.MaskShape
 import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.domain.model.MotionEffectType
 import com.vyomyn.ai.domain.model.SpeedRampPoint
+import com.vyomyn.ai.domain.model.TextAnimationType
 import com.vyomyn.ai.domain.model.TextOverlayItem
 import com.vyomyn.ai.domain.model.TransitionType
 import com.vyomyn.ai.domain.model.VideoClip
@@ -38,7 +48,8 @@ import kotlin.math.sin
 
 /**
  * GPU-accelerated 4x4 RGBA color grading matrix implementing Brightness, Exposure, Contrast,
- * Saturation, Temperature, Tint, Highlights/Shadows lift, and HSL saturation/lightness.
+ * Saturation, Temperature, and Tint. Non-linear Highlights/Shadows, HSL, and Sharpness are
+ * executed in [VyomynUnifiedVideoEffect] (Audit E22).
  */
 @OptIn(UnstableApi::class)
 class VyomynColorMatrixEffect(private val grade: ColorGradeSettings) : RgbMatrix {
@@ -50,9 +61,8 @@ class VyomynColorMatrixEffect(private val grade: ColorGradeSettings) : RgbMatrix
         fun buildColorMatrix4x4(grade: ColorGradeSettings): FloatArray {
             val expFactor = 2.0.pow(grade.exposure.toDouble() * 0.9).toFloat()
             val contrast = (1f + grade.contrast * 0.85f).coerceIn(0.2f, 2.5f)
-            val sat = (1f + grade.saturation + grade.hslSaturation * 0.6f).coerceIn(0f, 2.5f)
-            val brightOffset = (grade.brightness * 0.35f) + (grade.hslLightness * 0.25f) +
-                (grade.shadows * 0.12f) + (grade.highlights * 0.08f)
+            val sat = (1f + grade.saturation).coerceIn(0f, 2.5f)
+            val brightOffset = grade.brightness * 0.35f
 
             val tempR = 1f + grade.temperature * 0.22f
             val tempB = 1f - grade.temperature * 0.22f
@@ -70,7 +80,6 @@ class VyomynColorMatrixEffect(private val grade: ColorGradeSettings) : RgbMatrix
             val scale = expFactor * contrast
             val translate = brightOffset + 0.5f * (1f - contrast)
 
-            // Column-major 4x4 matrix expected by OpenGL / Media3 RgbMatrix
             return floatArrayOf(
                 (sr + sat) * scale * tempR, sr * scale * tintG, sr * scale * tempB, 0f,
                 sg * scale * tempR, (sg + sat) * scale * tintG, sg * scale * tempB, 0f,
@@ -114,7 +123,7 @@ class VyomynTransitionFadeEffect(
 
 /**
  * Dynamic GPU MatrixTransformation handling Keyframe interpolation, Position/Scale/Rotation,
- * Zoom/Slide/Wipe transition motion, and Camera Shake / Zoom Pulse motion FX per frame timestamp.
+ * Zoom/Slide/Wipe transition motion (incoming & outgoing), and Shake/Zoom Pulse motion FX.
  */
 @OptIn(UnstableApi::class)
 class VyomynKeyframeAndMotionMatrixEffect(
@@ -131,9 +140,8 @@ class VyomynKeyframeAndMotionMatrixEffect(
         var ty = tf.positionY
         var rot = tf.rotationDegrees
 
-        // Incoming geometric transition (Zoom / Slide / Wipe approximation)
         val inDur = clip.transitionIn.durationUs.coerceAtLeast(1L)
-        if (presentationTimeUs < inDur) {
+        if (clip.transitionIn.type != TransitionType.NONE && presentationTimeUs < inDur) {
             val t = (presentationTimeUs.toFloat() / inDur.toFloat()).coerceIn(0f, 1f)
             val easeOut = 1f - (1f - t) * (1f - t)
             when (clip.transitionIn.type) {
@@ -152,7 +160,27 @@ class VyomynKeyframeAndMotionMatrixEffect(
             }
         }
 
-        // Motion FX (Shake, Zoom Pulse)
+        val outDur = clip.transitionOut.durationUs.coerceAtLeast(1L)
+        val remainingUs = clip.timelineDurationUs - presentationTimeUs
+        if (clip.transitionOut.type != TransitionType.NONE && remainingUs in 0L..outDur) {
+            val t = (1f - (remainingUs.toFloat() / outDur.toFloat())).coerceIn(0f, 1f)
+            val easeIn = t * t
+            when (clip.transitionOut.type) {
+                TransitionType.ZOOM -> {
+                    val z = 1f + 0.35f * easeIn
+                    scaleX *= z
+                    scaleY *= z
+                }
+                TransitionType.SLIDE -> {
+                    tx -= easeIn * 1.4f
+                }
+                TransitionType.WIPE -> {
+                    scaleX *= (1f - 0.85f * easeIn)
+                }
+                else -> Unit
+            }
+        }
+
         val fx = clip.motionEffect
         if (fx.type != MotionEffectType.NONE && presentationTimeUs <= fx.durationUs) {
             val sec = presentationTimeUs / 1_000_000.0
@@ -180,34 +208,29 @@ class VyomynKeyframeAndMotionMatrixEffect(
 }
 
 /**
- * Supports constant playback speed and piecewise-linear Speed Ramp curves in Media3 Transformer.
+ * Supports constant playback speed and piecewise Speed Ramp curves using the canonical [TimelineTimeMap]
+ * so preview, split, and export timing match identically (Audit E09).
  */
 @OptIn(UnstableApi::class)
 class VyomynSpeedProvider(
-    private val clipDurationUs: Long,
+    private val clipSourceDurationUs: Long,
     private val constantSpeed: Float,
-    private val rampPoints: List<SpeedRampPoint>
+    rampPoints: List<SpeedRampPoint>
 ) : SpeedProvider {
 
-    override fun getSpeed(timeUs: Long): Float {
-        if (rampPoints.size < 2) return constantSpeed.coerceIn(0.25f, 4.0f)
-        val norm = (timeUs.toFloat() / clipDurationUs.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
-        if (norm <= rampPoints.first().normalizedPosition) return rampPoints.first().speed
-        if (norm >= rampPoints.last().normalizedPosition) return rampPoints.last().speed
+    private val normalizedRamp = TimelineTimeMap.normalizeRamp(rampPoints)
 
-        val idx = rampPoints.indexOfFirst { it.normalizedPosition >= norm }.coerceAtLeast(1)
-        val a = rampPoints[idx - 1]
-        val b = rampPoints[idx]
-        val span = (b.normalizedPosition - a.normalizedPosition).coerceAtLeast(0.0001f)
-        val t = ((norm - a.normalizedPosition) / span).coerceIn(0f, 1f)
-        return (a.speed + (b.speed - a.speed) * t).coerceIn(0.25f, 4.0f)
+    override fun getSpeed(timeUs: Long): Float {
+        if (normalizedRamp.size < 2) return constantSpeed.coerceIn(0.25f, 4.0f)
+        val u = (timeUs.toDouble() / clipSourceDurationUs.coerceAtLeast(1L).toDouble()).coerceIn(0.0, 1.0)
+        return TimelineTimeMap.speedAtNormalizedSource(u, constantSpeed, normalizedRamp).toFloat()
     }
 
     override fun getNextSpeedChangeTimeUs(timeUs: Long): Long {
-        if (rampPoints.size < 2) return C.TIME_UNSET
-        val stepUs = (clipDurationUs / 24L).coerceAtLeast(50_000L)
+        if (normalizedRamp.size < 2) return C.TIME_UNSET
+        val stepUs = (clipSourceDurationUs / 32L).coerceAtLeast(33_333L)
         val next = timeUs + stepUs
-        return if (next >= clipDurationUs) C.TIME_UNSET else next
+        return if (next >= clipSourceDurationUs) C.TIME_UNSET else next
     }
 }
 
@@ -279,11 +302,17 @@ class VyomynGainFadeAudioProcessor(
 }
 
 /**
- * Real .cube 3D LUT parser + built-in Obsidian/Esports 3D LUT generator producing Media3 SingleColorLut.
+ * Bounded, validated .cube 3D LUT parser + built-in Obsidian/Esports 3D LUT generator
+ * supporting intensity blending and rejecting malformed or oversized LUT files (Audit E23).
  */
 object VyomynLutFactory {
 
+    private const val MAX_CUBE_FILE_BYTES = 12L * 1024L * 1024L
+    private const val MIN_CUBE_SIZE = 2
+    private const val MAX_CUBE_SIZE = 65
+
     data class LutPreset(val id: String, val name: String)
+    data class CubeLutInfo(val size: Int, val entryCount: Int)
 
     val builtInPresets = listOf(
         LutPreset("obsidian_cinema", "Obsidian Cinema"),
@@ -293,53 +322,124 @@ object VyomynLutFactory {
     )
 
     @OptIn(UnstableApi::class)
-    fun createSingleColorLut(presetId: String?, customCubeFilePath: String?): SingleColorLut? {
+    fun createSingleColorLut(
+        presetId: String?,
+        customCubeFilePath: String?,
+        intensity: Float = 1f
+    ): SingleColorLut? {
+        val clampedIntensity = intensity.coerceIn(0f, 1f)
         if (!customCubeFilePath.isNullOrBlank()) {
-            parseCubeFile(File(customCubeFilePath))?.let { cube ->
+            parseCubeFile(File(customCubeFilePath), clampedIntensity)?.let { cube ->
                 return runCatching { SingleColorLut.createFromCube(cube) }.getOrNull()
             }
+            return null
         }
         if (presetId != null) {
-            val cube = generatePresetCube(presetId, size = 17)
+            val cube = generatePresetCube(presetId, size = 17, intensity = clampedIntensity)
             return runCatching { SingleColorLut.createFromCube(cube) }.getOrNull()
         }
         return null
     }
 
     /**
-     * Parses standard Adobe/Resolve .cube 3D LUT files into Media3's [R][G][B] int ARGB cube array.
+     * Validates a .cube 3D LUT file strictly at import and preflight time (Audit E23):
+     * verifies size bounds (2..65), finite RGB values, DOMAIN_MIN/DOMAIN_MAX sanity,
+     * and exact `size^3` entry count.
      */
-    fun parseCubeFile(file: File): Array<Array<IntArray>>? {
-        if (!file.exists() || !file.canRead()) return null
-        return runCatching {
-            var size = 0
-            val triples = ArrayList<Triple<Float, Float, Float>>()
-            file.forEachLine { raw ->
+    fun validateCubeFile(file: File): Result<CubeLutInfo> = runCatching {
+        require(file.exists() && file.canRead()) { "LUT file does not exist or cannot be read." }
+        require(file.length() in 1L..MAX_CUBE_FILE_BYTES) { "LUT file exceeds safe 12 MB limit or is empty." }
+
+        var size = 0
+        var domainMin = floatArrayOf(0f, 0f, 0f)
+        var domainMax = floatArrayOf(1f, 1f, 1f)
+        var count = 0
+
+        file.bufferedReader().useLines { lines ->
+            for (raw in lines) {
                 val line = raw.trim()
-                if (line.isEmpty() || line.startsWith("#")) return@forEachLine
-                if (line.startsWith("LUT_3D_SIZE")) {
-                    size = line.split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: 0
-                    return@forEachLine
-                }
-                val parts = line.split(Regex("\\s+"))
-                if (parts.size == 3) {
-                    val r = parts[0].toFloatOrNull()
-                    val g = parts[1].toFloatOrNull()
-                    val b = parts[2].toFloatOrNull()
-                    if (r != null && g != null && b != null) {
-                        triples.add(Triple(r.coerceIn(0f, 1f), g.coerceIn(0f, 1f), b.coerceIn(0f, 1f)))
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("TITLE")) continue
+                when {
+                    line.startsWith("LUT_3D_SIZE") -> {
+                        size = line.split(Regex("\\s+")).getOrNull(1)?.toIntOrNull()
+                            ?: throw IllegalArgumentException("Invalid LUT_3D_SIZE header.")
+                        require(size in MIN_CUBE_SIZE..MAX_CUBE_SIZE) {
+                            "LUT_3D_SIZE ($size) must be between $MIN_CUBE_SIZE and $MAX_CUBE_SIZE."
+                        }
+                    }
+                    line.startsWith("DOMAIN_MIN") -> {
+                        val p = line.split(Regex("\\s+"))
+                        require(p.size >= 4) { "Invalid DOMAIN_MIN header." }
+                        domainMin = floatArrayOf(p[1].toFloat(), p[2].toFloat(), p[3].toFloat())
+                    }
+                    line.startsWith("DOMAIN_MAX") -> {
+                        val p = line.split(Regex("\\s+"))
+                        require(p.size >= 4) { "Invalid DOMAIN_MAX header." }
+                        domainMax = floatArrayOf(p[1].toFloat(), p[2].toFloat(), p[3].toFloat())
+                    }
+                    else -> {
+                        val parts = line.split(Regex("\\s+"))
+                        if (parts.size == 3) {
+                            val r = parts[0].toFloatOrNull()
+                            val g = parts[1].toFloatOrNull()
+                            val b = parts[2].toFloatOrNull()
+                            if (r == null || g == null || b == null || !r.isFinite() || !g.isFinite() || !b.isFinite()) {
+                                throw IllegalArgumentException("LUT contains non-finite numeric entry.")
+                            }
+                            count++
+                            val limit = if (size > 0) size * size * size else MAX_CUBE_SIZE * MAX_CUBE_SIZE * MAX_CUBE_SIZE
+                            require(count <= limit) { "LUT contains more RGB entries than LUT_3D_SIZE^3." }
+                        }
                     }
                 }
             }
-            if (size < 2 || triples.size < size * size * size) return null
+        }
+        require(size in MIN_CUBE_SIZE..MAX_CUBE_SIZE) { "Missing LUT_3D_SIZE header in .cube file." }
+        for (i in 0..2) {
+            require(domainMin[i].isFinite() && domainMax[i].isFinite() && domainMax[i] > domainMin[i]) {
+                "Invalid DOMAIN_MIN / DOMAIN_MAX bounds in .cube file."
+            }
+        }
+        val expected = size * size * size
+        require(count == expected) { "Expected $expected RGB entries for size $size, found $count." }
+        CubeLutInfo(size = size, entryCount = count)
+    }
+
+    fun parseCubeFile(file: File, intensity: Float = 1f): Array<Array<IntArray>>? {
+        val info = validateCubeFile(file).getOrNull() ?: return null
+        return runCatching {
+            val size = info.size
+            val maxIdx = (size - 1).toFloat()
+            val blend = intensity.coerceIn(0f, 1f)
+            val triples = ArrayList<Triple<Float, Float, Float>>(info.entryCount)
+            file.forEachLine { raw ->
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("TITLE") ||
+                    line.startsWith("LUT_") || line.startsWith("DOMAIN_")
+                ) return@forEachLine
+                val parts = line.split(Regex("\\s+"))
+                if (parts.size == 3) {
+                    val r = parts[0].toFloat().coerceIn(0f, 1f)
+                    val g = parts[1].toFloat().coerceIn(0f, 1f)
+                    val b = parts[2].toFloat().coerceIn(0f, 1f)
+                    triples.add(Triple(r, g, b))
+                }
+            }
+            if (triples.size != size * size * size) return null
             val cube = Array(size) { Array(size) { IntArray(size) } }
             var idx = 0
-            // .cube iterates R fastest, then G, then B
             for (b in 0 until size) {
                 for (g in 0 until size) {
                     for (r in 0 until size) {
                         val (rr, gg, bb) = triples[idx++]
-                        cube[r][g][b] = packRgb(rr, gg, bb)
+                        val idR = r / maxIdx
+                        val idG = g / maxIdx
+                        val idB = b / maxIdx
+                        cube[r][g][b] = packRgb(
+                            idR + (rr - idR) * blend,
+                            idG + (gg - idG) * blend,
+                            idB + (bb - idB) * blend
+                        )
                     }
                 }
             }
@@ -347,9 +447,10 @@ object VyomynLutFactory {
         }.getOrNull()
     }
 
-    private fun generatePresetCube(presetId: String, size: Int): Array<Array<IntArray>> {
+    private fun generatePresetCube(presetId: String, size: Int, intensity: Float): Array<Array<IntArray>> {
         val cube = Array(size) { Array(size) { IntArray(size) } }
         val maxIdx = (size - 1).toFloat()
+        val blend = intensity.coerceIn(0f, 1f)
         for (r in 0 until size) {
             for (g in 0 until size) {
                 for (b in 0 until size) {
@@ -378,7 +479,11 @@ object VyomynLutFactory {
                             (bf.pow(1.10f) * 0.95f).coerceIn(0f, 1f)
                         )
                     }
-                    cube[r][g][b] = packRgb(or, og, ob)
+                    cube[r][g][b] = packRgb(
+                        rf + (or - rf) * blend,
+                        gf + (og - gf) * blend,
+                        bf + (ob - bf) * blend
+                    )
                 }
             }
         }
@@ -394,52 +499,225 @@ object VyomynLutFactory {
 }
 
 /**
- * Builds Media3 OverlayEffect for Titles, Manual Captions, Watermarks, and Image / PiP overlays.
+ * Timed & animated Canvas-backed TextOverlay supporting exact [startUs..endUs] intervals,
+ * custom imported TTF/OTF fonts, and Fade / Slide Up / Pop / Typewriter animations (Audit E24).
+ */
+@OptIn(UnstableApi::class)
+class VyomynTimedTextOverlay(
+    private val context: Context?,
+    private val item: TextOverlayItem
+) : BitmapOverlay() {
+
+    private val emptyBitmap: Bitmap by lazy {
+        Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.TRANSPARENT) }
+    }
+
+    private val typeface: Typeface by lazy { resolveTypeface(context, item) }
+    private var cachedCharCount: Int = -1
+    private var cachedBitmap: Bitmap? = null
+
+    override fun getBitmap(presentationTimeUs: Long): Bitmap {
+        if (presentationTimeUs < item.startUs || presentationTimeUs > item.endUs) {
+            return emptyBitmap
+        }
+        val visibleChars = if (item.animation == TextAnimationType.TYPEWRITER) {
+            val animSpan = (item.durationUs * 0.65).toLong().coerceAtLeast(300_000L)
+            val progress = ((presentationTimeUs - item.startUs).toFloat() / animSpan.toFloat()).coerceIn(0f, 1f)
+            (item.text.length * progress).toInt().coerceIn(1, item.text.length.coerceAtLeast(1))
+        } else {
+            item.text.length
+        }
+
+        val existing = cachedBitmap
+        if (existing != null && !existing.isRecycled && cachedCharCount == visibleChars) {
+            return existing
+        }
+
+        val visibleText = item.text.take(visibleChars).ifEmpty { " " }
+        val bmp = renderTextBitmap(visibleText, item, typeface)
+        cachedBitmap = bmp
+        cachedCharCount = visibleChars
+        return bmp
+    }
+
+    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+        val inWindow = presentationTimeUs in item.startUs..item.endUs
+        if (!inWindow) {
+            return OverlaySettings.Builder().setAlphaScale(0f).build()
+        }
+
+        val elapsed = (presentationTimeUs - item.startUs).coerceAtLeast(0L)
+        val remaining = (item.endUs - presentationTimeUs).coerceAtLeast(0L)
+        val animDur = minOf(400_000L, item.durationUs / 3L).coerceAtLeast(100_000L)
+
+        var alpha = item.transform.opacity.coerceIn(0f, 1f)
+        var anchorX = item.transform.positionX.coerceIn(-0.92f, 0.92f)
+        var anchorY = (-item.transform.positionY).coerceIn(-0.92f, 0.92f)
+        var scale = item.transform.scale.coerceIn(0.2f, 3.0f)
+
+        when (item.animation) {
+            TextAnimationType.FADE -> {
+                val fadeIn = (elapsed.toFloat() / animDur.toFloat()).coerceIn(0f, 1f)
+                val fadeOut = (remaining.toFloat() / animDur.toFloat()).coerceIn(0f, 1f)
+                alpha *= minOf(fadeIn, fadeOut)
+            }
+            TextAnimationType.SLIDE_UP -> {
+                val t = (elapsed.toFloat() / animDur.toFloat()).coerceIn(0f, 1f)
+                val ease = 1f - (1f - t) * (1f - t)
+                anchorY -= (1f - ease) * 0.25f
+                alpha *= t
+            }
+            TextAnimationType.POP -> {
+                val t = (elapsed.toFloat() / animDur.toFloat()).coerceIn(0f, 1f)
+                val popScale = if (t < 0.7f) {
+                    0.55f + (t / 0.7f) * 0.55f
+                } else {
+                    1.10f - ((t - 0.7f) / 0.3f) * 0.10f
+                }
+                scale *= popScale
+            }
+            TextAnimationType.TYPEWRITER, TextAnimationType.NONE -> Unit
+        }
+
+        return OverlaySettings.Builder()
+            .setAlphaScale(alpha.coerceIn(0f, 1f))
+            .setBackgroundFrameAnchor(anchorX, anchorY)
+            .setScale(scale, scale)
+            .setRotationDegrees(item.transform.rotationDegrees)
+            .build()
+    }
+
+    companion object {
+        private fun resolveTypeface(context: Context?, item: TextOverlayItem): Typeface {
+            if (!item.customFontPath.isNullOrBlank()) {
+                val f = File(item.customFontPath)
+                if (f.exists() && f.canRead()) {
+                    runCatching { Typeface.createFromFile(f) }.getOrNull()?.let { return it }
+                }
+            }
+            return when (item.fontFamilyId) {
+                "serif" -> Typeface.SERIF
+                "monospace" -> Typeface.MONOSPACE
+                "sans_bold" -> Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                else -> {
+                    context?.let {
+                        runCatching { ResourcesCompat.getFont(it, R.font.space_grotesk) }.getOrNull()
+                    } ?: Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                }
+            }
+        }
+
+        private fun renderTextBitmap(text: String, item: TextOverlayItem, tf: Typeface): Bitmap {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = tf
+                textSize = (item.fontSizeSp * 2.4f).coerceIn(28f, 180f)
+                color = item.colorArgb.toInt()
+                setShadowLayer(6f, 0f, 2f, Color.argb(180, 0, 0, 0))
+            }
+            val lines = text.split('\n').ifEmpty { listOf(" ") }
+            val fm = paint.fontMetrics
+            val lineHeight = (fm.descent - fm.ascent + 12f).coerceAtLeast(36f)
+            val maxLineWidth = lines.maxOfOrNull { paint.measureText(it) }?.coerceAtLeast(32f) ?: 64f
+            val padX = 28
+            val padY = 18
+            val bmpW = (maxLineWidth + padX * 2).toInt().coerceIn(64, 1920)
+            val bmpH = (lineHeight * lines.size + padY * 2).toInt().coerceIn(48, 1080)
+
+            val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            if (item.backgroundArgb != 0L) {
+                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = item.backgroundArgb.toInt()
+                    style = Paint.Style.FILL
+                }
+                canvas.drawRoundRect(RectF(0f, 0f, bmpW.toFloat(), bmpH.toFloat()), 16f, 16f, bgPaint)
+            }
+            var y = padY - fm.ascent
+            for (line in lines) {
+                val x = (bmpW - paint.measureText(line)) * 0.5f
+                canvas.drawText(line, x, y, paint)
+                y += lineHeight
+            }
+            return bmp
+        }
+    }
+}
+
+/**
+ * Timed Image / PiP Overlay supporting exact [startUs..endUs] visibility windows,
+ * optional shape masking, and full-HD bounded decoding (Audit E25).
+ */
+@OptIn(UnstableApi::class)
+class VyomynTimedBitmapOverlay(
+    private val bitmap: Bitmap,
+    private val item: ImageOverlayItem
+) : BitmapOverlay() {
+
+    private val emptyBitmap: Bitmap by lazy {
+        Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.TRANSPARENT) }
+    }
+
+    override fun getBitmap(presentationTimeUs: Long): Bitmap {
+        return if (presentationTimeUs in item.startUs..item.endUs) bitmap else emptyBitmap
+    }
+
+    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+        if (presentationTimeUs !in item.startUs..item.endUs) {
+            return OverlaySettings.Builder().setAlphaScale(0f).build()
+        }
+        return OverlaySettings.Builder()
+            .setAlphaScale(item.transform.opacity.coerceIn(0f, 1f))
+            .setBackgroundFrameAnchor(
+                item.transform.positionX.coerceIn(-0.92f, 0.92f),
+                (-item.transform.positionY).coerceIn(-0.92f, 0.92f)
+            )
+            .setScale(
+                item.transform.scale.coerceIn(0.1f, 2.5f),
+                item.transform.scale.coerceIn(0.1f, 2.5f)
+            )
+            .setRotationDegrees(item.transform.rotationDegrees)
+            .build()
+    }
+}
+
+/**
+ * Builds Media3 OverlayEffect for Titles, Manual Captions, Watermarks, and Image/PiP overlays
+ * with unified z-order sorting across text and image layers (Audit E24, E25).
  */
 @OptIn(UnstableApi::class)
 object VyomynOverlayFactory {
 
+    private sealed class OrderedLayer(val zOrder: Int) {
+        class TextLayer(val item: TextOverlayItem) : OrderedLayer(item.zOrder)
+        class ImageLayer(val item: ImageOverlayItem) : OrderedLayer(item.zOrder)
+    }
+
     fun buildOverlayEffect(
+        context: Context? = null,
         textOverlays: List<TextOverlayItem>,
         imageOverlays: List<ImageOverlayItem>,
         assetsById: Map<String, MediaAssetRef>
     ): OverlayEffect? {
+        val combined = buildList {
+            textOverlays.forEach { add(OrderedLayer.TextLayer(it)) }
+            imageOverlays.forEach { add(OrderedLayer.ImageLayer(it)) }
+        }.sortedBy { it.zOrder }
+
         val overlays = ArrayList<TextureOverlay>()
-
-        textOverlays.sortedBy { it.zOrder }.forEach { item ->
-            val spannable = SpannableString(item.text).apply {
-                setSpan(ForegroundColorSpan(item.colorArgb.toInt()), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                val rel = (item.fontSizeSp / 24f).coerceIn(0.6f, 2.8f)
-                setSpan(RelativeSizeSpan(rel), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        for (layer in combined) {
+            when (layer) {
+                is OrderedLayer.TextLayer -> {
+                    overlays.add(VyomynTimedTextOverlay(context, layer.item))
+                }
+                is OrderedLayer.ImageLayer -> {
+                    val asset = assetsById[layer.item.assetId] ?: continue
+                    val path = asset.managedCopyPath ?: continue
+                    val rawBmp = decodeBoundedOverlayBitmap(path, maxEdge = 1280) ?: continue
+                    val finalBmp = applyMaskToOverlayBitmap(rawBmp, layer.item.mask)
+                    overlays.add(VyomynTimedBitmapOverlay(finalBmp, layer.item))
+                }
             }
-            val settings = OverlaySettings.Builder()
-                .setAlphaScale(item.transform.opacity.coerceIn(0f, 1f))
-                .setBackgroundFrameAnchor(
-                    item.transform.positionX.coerceIn(-0.9f, 0.9f),
-                    (-item.transform.positionY).coerceIn(-0.9f, 0.9f)
-                )
-                .setScale(item.transform.scale.coerceIn(0.2f, 3.0f), item.transform.scale.coerceIn(0.2f, 3.0f))
-                .setRotationDegrees(item.transform.rotationDegrees)
-                .build()
-            overlays.add(TextOverlay.createStaticTextOverlay(spannable, settings))
         }
-
-        imageOverlays.sortedBy { it.zOrder }.forEach { item ->
-            val asset = assetsById[item.assetId] ?: return@forEach
-            val path = asset.managedCopyPath ?: return@forEach
-            val bmp = decodeBoundedOverlayBitmap(path, maxEdge = 640) ?: return@forEach
-            val settings = OverlaySettings.Builder()
-                .setAlphaScale(item.transform.opacity.coerceIn(0f, 1f))
-                .setBackgroundFrameAnchor(
-                    item.transform.positionX.coerceIn(-0.9f, 0.9f),
-                    (-item.transform.positionY).coerceIn(-0.9f, 0.9f)
-                )
-                .setScale(item.transform.scale.coerceIn(0.1f, 2.5f), item.transform.scale.coerceIn(0.1f, 2.5f))
-                .setRotationDegrees(item.transform.rotationDegrees)
-                .build()
-            overlays.add(BitmapOverlay.createStaticBitmapOverlay(bmp, settings))
-        }
-
         return if (overlays.isEmpty()) null else OverlayEffect(overlays)
     }
 
@@ -447,11 +725,44 @@ object VyomynOverlayFactory {
         return runCatching {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, opts)
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
             var sample = 1
             while ((opts.outWidth / sample) > maxEdge || (opts.outHeight / sample) > maxEdge) {
                 sample *= 2
             }
             BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
         }.getOrNull()
+    }
+
+    private fun applyMaskToOverlayBitmap(src: Bitmap, mask: MaskConfig): Bitmap {
+        if (mask.shape == MaskShape.NONE) return src
+        val w = src.width
+        val h = src.height
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val path = Path()
+        val cx = mask.centerX * w
+        val cy = mask.centerY * h
+        val rw = (mask.width * w) * 0.5f
+        val rh = (mask.height * h) * 0.5f
+        when (mask.shape) {
+            MaskShape.RECTANGLE -> path.addRect(cx - rw, cy - rh, cx + rw, cy + rh, Path.Direction.CW)
+            MaskShape.CIRCLE -> path.addOval(RectF(cx - rw, cy - rh, cx + rw, cy + rh), Path.Direction.CW)
+            MaskShape.LINEAR_SPLIT -> path.addRect(0f, 0f, cx, h.toFloat(), Path.Direction.CW)
+            MaskShape.NONE -> Unit
+        }
+        if (mask.inverted) {
+            val inv = Path().apply {
+                addRect(0f, 0f, w.toFloat(), h.toFloat(), Path.Direction.CW)
+                op(path, Path.Op.DIFFERENCE)
+            }
+            canvas.clipPath(inv)
+        } else {
+            canvas.clipPath(path)
+        }
+        canvas.drawBitmap(src, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_OVER)
+        })
+        return out
     }
 }

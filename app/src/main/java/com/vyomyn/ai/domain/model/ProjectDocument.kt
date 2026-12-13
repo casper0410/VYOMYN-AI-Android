@@ -44,8 +44,11 @@ enum class AspectRatio(
             rawW = base
             rawH = ((base.toLong() * ratioHeight) / ratioWidth).toInt()
         }
-        // Align to 16-pixel macroblock boundary for hardware MediaCodec compatibility
-        return ((rawW + 8) / 16 * 16) to ((rawH + 8) / 16 * 16)
+        // Align only to even pixels (YUV420 requirement) so exact visible dimensions
+        // like 1920x1080, 1080x1920, 1080x1080, 1080x1350, and 2520x1080 are never distorted.
+        val evenW = if (rawW % 2 == 0) rawW else rawW + 1
+        val evenH = if (rawH % 2 == 0) rawH else rawH + 1
+        return evenW to evenH
     }
 }
 
@@ -115,7 +118,8 @@ enum class MotionEffectType(val label: String) {
     SHAKE("Shake"),
     ZOOM_PULSE("Zoom Pulse"),
     VIGNETTE("Vignette"),
-    CHROMATIC("Chromatic")
+    CHROMATIC("Chromatic"),
+    GLITCH("Glitch")
 }
 
 @Serializable
@@ -235,11 +239,12 @@ data class VideoClip(
         }
 
     val timelineDurationUs: Long
-        get() = if (isFreezeFrame) {
-            sourceDurationUs
-        } else {
-            (sourceDurationUs / effectiveSpeed).toLong().coerceAtLeast(100_000L)
-        }
+        get() = com.vyomyn.ai.domain.editing.TimelineTimeMap.computeTimelineDurationUs(
+            sourceDurationUs = sourceDurationUs,
+            constantSpeed = speed,
+            rampPoints = speedRampPoints,
+            isFreezeFrame = isFreezeFrame
+        )
 
     val timelineEndUs: Long get() = timelineStartUs + timelineDurationUs
 }
@@ -404,6 +409,7 @@ data class ProjectDocument(
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
     val revision: Long = 1L,
+    val commitSeq: Long = 1L,
     val aspectRatio: AspectRatio = AspectRatio.RATIO_16_9,
     val assets: List<MediaAssetRef> = emptyList(),
     val videoClips: List<VideoClip> = emptyList(),
@@ -415,6 +421,7 @@ data class ProjectDocument(
     val exportSettings: ExportSettings = ExportSettings(),
     val lastExportedPath: String? = null,
     val lastExportedSizeBytes: Long = 0L,
+    val lastExportedRevision: Long? = null,
     val thumbnailPath: String? = null
 ) {
     val totalDurationUs: Long

@@ -9,6 +9,8 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class StorageUsageSnapshot(
     val availableDeviceBytes: Long,
@@ -27,12 +29,14 @@ data class StorageUsageSnapshot(
 
 data class SavedSnapshotInfo(
     val filePath: String,
+    val primaryDocPath: String,
     val checksumSha256: String
 )
 
 /**
- * Manages app-private local storage, atomic project snapshot writes, checksum verification,
- * low-storage preflight, and bounded caches. Never modifies or deletes original user media.
+ * Manages app-private local storage, atomic project snapshot writes, SHA-256 verification,
+ * temp/project leases, isolated deep-copy duplication (C2), low-storage preflight, and bounded caches.
+ * Never modifies or deletes original user media.
  */
 class ProjectStorageManager(private val context: Context) {
 
@@ -51,10 +55,44 @@ class ProjectStorageManager(private val context: Context) {
     val waveformCacheDir: File get() = File(context.cacheDir, "waveforms").apply { mkdirs() }
     val proxyCacheDir: File get() = File(context.cacheDir, "proxies").apply { mkdirs() }
 
+    /** Active file/directory paths leased by running exports/proxies so cache clears never delete in-use files (D6). */
+    private val activeTempLeases = ConcurrentHashMap.newKeySet<String>()
+    private val activeProjectLeases = ConcurrentHashMap<String, MutableSet<String>>()
+
     companion object {
         const val MIN_SAFE_SNAPSHOT_BYTES = 20L * 1024L * 1024L // 20 MB minimum headroom
         const val MIN_RECOVERY_SNAPSHOTS = 3
     }
+
+    fun acquireTempLease(path: String) {
+        activeTempLeases.add(File(path).canonicalPathOrAbs())
+    }
+
+    fun releaseTempLease(path: String) {
+        activeTempLeases.remove(File(path).canonicalPathOrAbs())
+    }
+
+    fun isTempLeased(file: File): Boolean {
+        val target = file.canonicalPathOrAbs()
+        return activeTempLeases.any { leased -> target == leased || target.startsWith("$leased/") || leased.startsWith("$target/") }
+    }
+
+    fun acquireProjectLease(projectId: String, jobId: String) {
+        activeProjectLeases.computeIfAbsent(projectId) { ConcurrentHashMap.newKeySet() }.add(jobId)
+    }
+
+    fun releaseProjectLease(projectId: String, jobId: String): Boolean {
+        val set = activeProjectLeases[projectId] ?: return false
+        set.remove(jobId)
+        if (set.isEmpty()) {
+            activeProjectLeases.remove(projectId)
+            return true
+        }
+        return false
+    }
+
+    fun hasActiveProjectLease(projectId: String): Boolean =
+        activeProjectLeases[projectId]?.isNotEmpty() == true
 
     fun availableBytes(): Long {
         val statBytes = try {
@@ -76,12 +114,11 @@ class ProjectStorageManager(private val context: Context) {
     fun currentDocFile(projectId: String): File = File(projectDir(projectId), "document.json")
 
     /**
-     * Atomically writes and verifies a project document snapshot:
+     * Atomically writes and verifies a project document snapshot (Audit D1):
      * 1. Checks available storage headroom so low storage can never corrupt the last valid snapshot.
      * 2. Serializes JSON and computes SHA-256 checksum.
-     * 3. Writes to temporary file, flushes & fsyncs to disk.
-     * 4. Re-reads & parses temporary file to validate integrity before committing.
-     * 5. Atomically replaces current document and writes a revisioned recovery snapshot.
+     * 3. Writes to an immutable snapshot tmp file, flushes & fsyncs, reads back & verifies parsed doc + checksum.
+     * 4. Promotes immutable snapshot file, then atomically writes & fsyncs primary `document.json`.
      */
     fun writeVerifiedDocumentSnapshot(doc: ProjectDocument): Result<SavedSnapshotInfo> {
         return runCatching {
@@ -92,37 +129,50 @@ class ProjectStorageManager(private val context: Context) {
             }
 
             val dir = projectDir(doc.id)
-            val tmpFile = File(dir, "document_rev_${doc.revision}.tmp")
-            FileOutputStream(tmpFile).use { fos ->
-                fos.write(bytes)
-                fos.flush()
-                fos.fd.sync()
+            val token = UUID.randomUUID().toString().take(8)
+            val snapshotTmp = File(dir, "snapshot_seq_${doc.commitSeq}_rev_${doc.revision}_$token.tmp")
+            val snapshotFile = File(dir, "snapshot_seq_${doc.commitSeq}_rev_${doc.revision}_$token.json")
+
+            try {
+                FileOutputStream(snapshotTmp).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    fos.fd.sync()
+                }
+
+                // Re-read & deserialize from disk to verify byte integrity before promoting
+                val readBackBytes = snapshotTmp.readBytes()
+                val sha256 = sha256Hex(readBackBytes)
+                require(sha256 == sha256Hex(bytes)) { "Snapshot write checksum mismatch for project ${doc.id}" }
+
+                val verifiedDoc = json.decodeFromString<ProjectDocument>(readBackBytes.toString(Charsets.UTF_8))
+                require(verifiedDoc.id == doc.id && verifiedDoc.revision == doc.revision && verifiedDoc.commitSeq == doc.commitSeq) {
+                    "Snapshot verification mismatch for project ${doc.id}"
+                }
+
+                promoteAtomically(snapshotTmp, snapshotFile)
+
+                // Atomically write & fsync primary document.json from the verified bytes
+                val primaryTmp = File(dir, "document_$token.tmp")
+                try {
+                    FileOutputStream(primaryTmp).use { fos ->
+                        fos.write(readBackBytes)
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                    promoteAtomically(primaryTmp, currentDocFile(doc.id))
+                } finally {
+                    if (primaryTmp.exists()) primaryTmp.delete()
+                }
+
+                SavedSnapshotInfo(
+                    filePath = snapshotFile.absolutePath,
+                    primaryDocPath = currentDocFile(doc.id).absolutePath,
+                    checksumSha256 = sha256
+                )
+            } finally {
+                if (snapshotTmp.exists()) snapshotTmp.delete()
             }
-
-            // Re-read & deserialize to guarantee snapshot is valid before accepting
-            val readBack = tmpFile.readText(Charsets.UTF_8)
-            val verifiedDoc = json.decodeFromString<ProjectDocument>(readBack)
-            require(verifiedDoc.id == doc.id && verifiedDoc.revision == doc.revision) {
-                "Snapshot verification mismatch for project ${doc.id}"
-            }
-
-            val sha256 = sha256Hex(bytes)
-
-            // Write revisioned snapshot copy
-            val snapshotFile = File(dir, "snapshot_rev_${doc.revision}_${System.currentTimeMillis()}.json")
-            tmpFile.copyTo(snapshotFile, overwrite = true)
-
-            // Atomically promote tmpFile -> document.json
-            val activeFile = currentDocFile(doc.id)
-            if (!tmpFile.renameTo(activeFile)) {
-                tmpFile.copyTo(activeFile, overwrite = true)
-                tmpFile.delete()
-            }
-
-            SavedSnapshotInfo(
-                filePath = snapshotFile.absolutePath,
-                checksumSha256 = sha256
-            )
         }
     }
 
@@ -131,52 +181,163 @@ class ProjectStorageManager(private val context: Context) {
             val file = File(filePath)
             if (!file.exists() || !file.canRead() || file.length() == 0L) return null
             val bytes = file.readBytes()
-            if (expectedChecksum != null && sha256Hex(bytes) != expectedChecksum) {
+            if (!expectedChecksum.isNullOrBlank() && sha256Hex(bytes) != expectedChecksum) {
                 return null
             }
             json.decodeFromString<ProjectDocument>(bytes.toString(Charsets.UTF_8))
         }.getOrNull()
     }
 
+    /**
+     * Deep-copies every project-owned managed media, voice-over, freeze frame, custom LUT,
+     * custom font, and thumbnail into [targetProjectId]'s isolated private folder and returns
+     * a fully remapped [ProjectDocument] (Audit C2). Deleting the source project afterward
+     * leaves the duplicate 100% intact.
+     */
+    fun deepCopyProjectManagedFilesAndRemap(
+        sourceDoc: ProjectDocument,
+        targetProjectId: String
+    ): Result<ProjectDocument> {
+        val targetMediaDir = File(managedMediaDir, targetProjectId).apply { mkdirs() }
+        val copiedPaths = mutableMapOf<String, String>()
+
+        fun copyManagedIfExists(originalPath: String?, prefix: String): String? {
+            if (originalPath.isNullOrBlank()) return null
+            val src = File(originalPath)
+            if (!src.exists() || !src.isFile || !src.canRead()) return originalPath
+            val canonical = src.canonicalPathOrAbs()
+            copiedPaths[canonical]?.let { return it }
+
+            val ext = src.extension.ifBlank { "bin" }.replace(Regex("[^a-zA-Z0-9]"), "")
+            val dest = File(targetMediaDir, "${prefix}_${UUID.randomUUID().toString().take(10)}.$ext")
+            if (!hasEnoughStorage(src.length(), MIN_SAFE_SNAPSHOT_BYTES)) {
+                throw IllegalStateException("Insufficient storage to duplicate project media (${src.name}).")
+            }
+            src.inputStream().use { input ->
+                FileOutputStream(dest).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                    output.flush()
+                    output.fd.sync()
+                }
+            }
+            copiedPaths[canonical] = dest.absolutePath
+            return dest.absolutePath
+        }
+
+        val sourcePrivateRoot = File(managedMediaDir, sourceDoc.id).canonicalPathOrAbs()
+
+        return runCatching {
+            val remappedAssets = sourceDoc.assets.map { asset ->
+                val newManaged = copyManagedIfExists(asset.managedCopyPath, "asset")
+                val uriParsed = runCatching { Uri.parse(asset.uriString) }.getOrNull()
+                val newUriString = if (uriParsed?.scheme == "file" && uriParsed.path != null) {
+                    val f = File(uriParsed.path!!)
+                    val fCanon = f.canonicalPathOrAbs()
+                    if (fCanon.startsWith(sourcePrivateRoot)) {
+                        val copied = newManaged ?: copyManagedIfExists(f.absolutePath, "asset")
+                        if (copied != null) Uri.fromFile(File(copied)).toString() else asset.uriString
+                    } else {
+                        asset.uriString
+                    }
+                } else {
+                    asset.uriString
+                }
+                asset.copy(
+                    uriString = newUriString,
+                    managedCopyPath = newManaged
+                )
+            }
+
+            val remappedVideoClips = sourceDoc.videoClips.map { clip ->
+                val newFreeze = copyManagedIfExists(clip.freezeFrameImagePath, "freeze")
+                val newLut = copyManagedIfExists(clip.colorGrade.customLutPath, "lut")
+                clip.copy(
+                    freezeFrameImagePath = newFreeze,
+                    colorGrade = clip.colorGrade.copy(customLutPath = newLut)
+                )
+            }
+
+            val remappedTextOverlays = sourceDoc.textOverlays.map { item ->
+                val newFont = copyManagedIfExists(item.customFontPath, "font")
+                item.copy(customFontPath = newFont)
+            }
+
+            val newThumb = copyManagedIfExists(sourceDoc.thumbnailPath, "thumb")
+
+            sourceDoc.copy(
+                id = targetProjectId,
+                assets = remappedAssets,
+                videoClips = remappedVideoClips,
+                textOverlays = remappedTextOverlays,
+                thumbnailPath = newThumb
+            )
+        }.onFailure {
+            runCatching { targetMediaDir.deleteRecursively() }
+        }
+    }
+
     fun copyUriToManagedStorage(projectId: String, uri: Uri, extension: String): Result<File> {
         return runCatching {
             val projMediaDir = File(managedMediaDir, projectId).apply { mkdirs() }
             val safeExt = extension.ifBlank { "bin" }.replace(Regex("[^a-zA-Z0-9]"), "")
-            val dest = File(projMediaDir, "media_${System.currentTimeMillis()}.$safeExt")
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(dest).use { output ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
-                    output.flush()
+            val dest = File(projMediaDir, "media_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$safeExt")
+            try {
+                var totalBytes = 0L
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dest).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            totalBytes += read
+                        }
+                        output.flush()
+                        output.fd.sync()
+                    }
+                } ?: throw IllegalStateException("Cannot open input stream for selected media.")
+                if (totalBytes <= 0L) {
+                    throw IllegalStateException("Selected media stream is empty.")
                 }
-            } ?: throw IllegalStateException("Cannot open input stream for selected media.")
-            dest
+                dest
+            } catch (t: Throwable) {
+                runCatching { dest.delete() }
+                throw t
+            }
         }
     }
 
     fun createTempExportFile(jobId: String): File =
         File(tempExportsDir, "export_tmp_$jobId.mp4")
 
+    fun createTempWorkDir(jobId: String): File =
+        File(tempExportsDir, "work_$jobId").apply { mkdirs() }
+
+    /**
+     * Uses the full sanitized job UUID so concurrent or rapid exports can never collide (Audit X5).
+     */
     fun createFinalExportFile(projectName: String, jobId: String): File {
         val safeName = projectName
             .replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
             .take(32)
             .ifBlank { "vyomyn_export" }
-        return File(exportsDir, "${safeName}_${jobId.take(6)}.mp4")
+        val safeJob = jobId.replace(Regex("[^a-zA-Z0-9_\\-]"), "")
+        return File(exportsDir, "${safeName}_$safeJob.mp4")
     }
 
     fun createVoiceOverFile(projectId: String): File {
         val dir = File(managedMediaDir, projectId).apply { mkdirs() }
-        return File(dir, "voiceover_${System.currentTimeMillis()}.m4a")
+        return File(dir, "voiceover_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.m4a")
     }
 
     fun createExtractedAudioFile(projectId: String): File {
         val dir = File(managedMediaDir, projectId).apply { mkdirs() }
-        return File(dir, "extracted_audio_${System.currentTimeMillis()}.m4a")
+        return File(dir, "extracted_audio_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.m4a")
     }
 
     fun createFreezeFrameFile(projectId: String): File {
         val dir = File(managedMediaDir, projectId).apply { mkdirs() }
-        return File(dir, "freeze_${System.currentTimeMillis()}.png")
+        return File(dir, "freeze_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.png")
     }
 
     fun isUriOrFileAccessible(uriString: String, managedPath: String?): Boolean {
@@ -205,16 +366,33 @@ class ProjectStorageManager(private val context: Context) {
     }
 
     fun cleanupTempExports() {
-        tempExportsDir.listFiles()?.forEach { it.delete() }
+        tempExportsDir.listFiles()?.forEach { file ->
+            if (!isTempLeased(file)) {
+                file.deleteRecursively()
+            }
+        }
     }
 
+    /**
+     * Clears regenerable caches while protecting any active leased export/proxy temp files (Audit D6).
+     */
     fun clearRegenerableCaches(): Long {
-        val before = dirSize(thumbnailCacheDir) + dirSize(waveformCacheDir) + dirSize(proxyCacheDir) + dirSize(tempExportsDir)
-        thumbnailCacheDir.listFiles()?.forEach { it.deleteRecursively() }
-        waveformCacheDir.listFiles()?.forEach { it.deleteRecursively() }
-        proxyCacheDir.listFiles()?.forEach { it.deleteRecursively() }
-        tempExportsDir.listFiles()?.forEach { it.deleteRecursively() }
-        return before
+        var freed = 0L
+        fun deleteIfNotLeased(dir: File) {
+            dir.listFiles()?.forEach { child ->
+                if (!isTempLeased(child)) {
+                    val size = dirSize(child)
+                    if (child.deleteRecursively()) {
+                        freed += size
+                    }
+                }
+            }
+        }
+        deleteIfNotLeased(thumbnailCacheDir)
+        deleteIfNotLeased(waveformCacheDir)
+        deleteIfNotLeased(proxyCacheDir)
+        deleteIfNotLeased(tempExportsDir)
+        return freed
     }
 
     fun inspectStorageUsage(): StorageUsageSnapshot = StorageUsageSnapshot(
@@ -228,12 +406,23 @@ class ProjectStorageManager(private val context: Context) {
         ghostAssetsBytes = dirSize(ghostDir)
     )
 
+    private fun promoteAtomically(src: File, dest: File) {
+        if (!src.renameTo(dest)) {
+            src.copyTo(dest, overwrite = true)
+            src.delete()
+        }
+    }
+
+    private fun File.canonicalPathOrAbs(): String =
+        runCatching { canonicalPath }.getOrElse { absolutePath }
+
     private fun dirSize(dir: File): Long {
         if (!dir.exists()) return 0L
+        if (dir.isFile) return dir.length()
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
-    private fun sha256Hex(bytes: ByteArray): String {
+    fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
     }

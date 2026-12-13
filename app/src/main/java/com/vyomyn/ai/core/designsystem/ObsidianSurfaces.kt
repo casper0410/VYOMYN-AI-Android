@@ -41,12 +41,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -58,8 +61,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
- * Full-screen matte obsidian background with subtle diagonal carbon contour sheen
- * matching 01_home_authoritative.png without expensive blur or static raster mockups.
+ * Full-screen matte obsidian background with subtle architectural charcoal panel seams
+ * matching 01_home_authoritative.png (zero brown tint, zero heavy blur).
  */
 @Composable
 fun ObsidianScreenBackground(
@@ -71,35 +74,71 @@ fun ObsidianScreenBackground(
             .fillMaxSize()
             .background(ObsidianColors.VoidBlack)
             .drawBehind {
-                // Subtle top-left metallic obsidian lighting gradient
+                // Layered matte obsidian ambient lighting: soft cool charcoal top, deep obsidian base
                 drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            Color(0xFF17191E),
-                            Color(0xFF0A0B0E),
-                            ObsidianColors.VoidBlack
-                        ),
-                        center = Offset(size.width * 0.22f, size.height * 0.08f),
-                        radius = size.maxDimension * 0.72f
+                    brush = Brush.verticalGradient(
+                        0.0f to Color(0xFF141518),
+                        0.28f to Color(0xFF0C0D10),
+                        0.68f to Color(0xFF07080A),
+                        1.0f to ObsidianColors.VoidBlack
                     )
                 )
-                // Restrained subtle geometric obsidian contour arc
-                drawCircle(
-                    color = Color(0x09FFFFFF),
-                    radius = size.width * 0.85f,
-                    center = Offset(size.width * 0.12f, size.height * 0.42f),
-                    style = Stroke(width = 1.dp.toPx())
-                )
-                // Warm obsidian ground reflection near dock
+                // Soft overhead directional studio sheen centered behind wordmark
                 drawRect(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            Color(0x16FF6E1A),
+                            Color(0xFF212328),
+                            Color(0x66121317),
                             Color.Transparent
                         ),
-                        center = Offset(size.width * 0.5f, size.height * 0.98f),
-                        radius = size.width * 0.75f
+                        center = Offset(size.width * 0.42f, size.height * 0.09f),
+                        radius = size.width * 0.88f
                     )
+                )
+                // Architectural curved obsidian panel seam on left/mid-upper canvas matching reference
+                val leftSeam = Path().apply {
+                    moveTo(0f, size.height * 0.255f)
+                    quadraticTo(
+                        size.width * 0.08f, size.height * 0.185f,
+                        size.width * 0.28f, size.height * 0.185f
+                    )
+                    lineTo(size.width * 0.72f, size.height * 0.185f)
+                }
+                drawPath(
+                    path = leftSeam,
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color(0x20FFFFFF),
+                            Color(0x10FFFFFF),
+                            Color.Transparent
+                        )
+                    ),
+                    style = Stroke(width = 1.dp.toPx())
+                )
+                // Subtle diagonal obsidian bevel facet in upper-right corner
+                val rightFacet = Path().apply {
+                    moveTo(size.width * 0.78f, 0f)
+                    lineTo(size.width, size.height * 0.16f)
+                    lineTo(size.width, 0f)
+                    close()
+                }
+                drawPath(
+                    path = rightFacet,
+                    brush = Brush.linearGradient(
+                        colors = listOf(Color(0x10FFFFFF), Color.Transparent),
+                        start = Offset(size.width * 0.85f, 0f),
+                        end = Offset(size.width, size.height * 0.16f)
+                    )
+                )
+                drawLine(
+                    brush = Brush.linearGradient(
+                        colors = listOf(Color.Transparent, Color(0x18FFFFFF), Color.Transparent),
+                        start = Offset(size.width * 0.82f, 0f),
+                        end = Offset(size.width, size.height * 0.14f)
+                    ),
+                    start = Offset(size.width * 0.82f, 0f),
+                    end = Offset(size.width, size.height * 0.14f),
+                    strokeWidth = 0.9.dp.toPx()
                 )
             },
         content = content
@@ -152,7 +191,13 @@ fun Modifier.obsidianPressable(
 }
 
 /**
- * Core Obsidian 3D beveled matte card with metallic top rim and restrained orange edge accent.
+ * Core Obsidian 3D Raised Matte-Black Beveled Plate matching 01_home_authoritative.png & 04_settings_ghost.png:
+ * - Pure matte obsidian charcoal interior (ZERO brown wash across the body)
+ * - Raised 3D stacked lower plate step + cast shadow
+ * - Crisp metallic silver-grey top/outer rim
+ * - When accentGlow = true: localized warm amber rim glint STRICTLY along edge bevels (top-right & bottom-right),
+ *   never washing out the dark card surface.
+ * - When warmHighlight = true (e.g. GHOST Engine hero card on Settings): crisp golden-orange outer frame + localized rim accent.
  */
 @Composable
 fun ObsidianCard(
@@ -165,51 +210,51 @@ fun ObsidianCard(
     content: @Composable BoxScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(cornerRadius)
-    val surfaceBrush = remember(warmHighlight) {
+    val surfaceBrush = remember(warmHighlight, accentGlow) {
         if (warmHighlight) {
+            // Settings GHOST hero card: matte obsidian dark core with restrained warm edge luminance
             Brush.verticalGradient(
-                colors = listOf(
-                    Color(0xFF281A10),
-                    Color(0xFF17120E),
-                    Color(0xFF0E0D0D)
-                )
+                0.0f to Color(0xFF211B16),
+                0.38f to Color(0xFF131316),
+                1.0f to Color(0xFF0A0B0D)
+            )
+        } else if (accentGlow) {
+            // Home Auto/Pro Studio raised 3D matte obsidian slab — strictly cool charcoal, zero brown tint!
+            Brush.verticalGradient(
+                0.0f to Color(0xFF212328),
+                0.36f to Color(0xFF141519),
+                0.82f to Color(0xFF0D0E11),
+                1.0f to Color(0xFF0A0B0E)
             )
         } else {
+            // Standard obsidian card (Recent Projects, Settings rows, list panels)
             Brush.verticalGradient(
-                colors = listOf(
-                    ObsidianColors.SurfaceCardTop,
-                    ObsidianColors.SurfaceCardMid,
-                    ObsidianColors.SurfaceCardBottom
-                )
+                0.0f to Color(0xFF1B1D22),
+                0.45f to Color(0xFF111216),
+                1.0f to Color(0xFF0B0C0F)
             )
         }
     }
 
-    val borderBrush = remember(accentGlow, warmHighlight) {
+    val outerBorderBrush = remember(accentGlow, warmHighlight) {
         when {
             warmHighlight -> Brush.linearGradient(
                 colors = listOf(
-                    ObsidianColors.OrangeBright.copy(alpha = 0.85f),
-                    ObsidianColors.OrangeCore.copy(alpha = 0.55f),
-                    ObsidianColors.OrangeDeep.copy(alpha = 0.78f)
+                    ObsidianColors.OrangeBright.copy(alpha = 0.90f),
+                    ObsidianColors.OrangeCore.copy(alpha = 0.52f),
+                    ObsidianColors.OrangeBright.copy(alpha = 0.78f)
                 )
             )
-            accentGlow -> Brush.linearGradient(
-                colors = listOf(
-                    ObsidianColors.BevelLight,
-                    ObsidianColors.BevelSubtle,
-                    ObsidianColors.OrangeBorderSoft,
-                    ObsidianColors.OrangeCore.copy(alpha = 0.65f)
-                ),
-                start = Offset(0f, 0f),
-                end = Offset(700f, 320f)
+            accentGlow -> Brush.verticalGradient(
+                0.0f to Color(0xFF565A64),
+                0.45f to Color(0xFF2C2F36),
+                0.85f to Color(0xFF3A3028),
+                1.0f to Color(0xFF5A4331)
             )
             else -> Brush.verticalGradient(
-                colors = listOf(
-                    ObsidianColors.BevelLight,
-                    ObsidianColors.BevelSubtle,
-                    Color(0x10FFFFFF)
-                )
+                0.0f to Color(0xFF3A3D45),
+                0.5f to Color(0xFF22242A),
+                1.0f to Color(0xFF181A1F)
             )
         }
     }
@@ -220,44 +265,121 @@ fun ObsidianCard(
         Modifier
     }
 
+    // Outer 3D elevation wrapper provides the stacked lower obsidian lip + soft drop shadow matching the reference
     Box(
         modifier = modifier
-            .clip(shape)
-            .background(surfaceBrush, shape)
             .drawBehind {
+                val radiusPx = cornerRadius.toPx()
+                val stepPx = if (accentGlow || warmHighlight) 4.dp.toPx() else 2.dp.toPx()
+
+                // 1. Soft dark drop shadow beneath the raised 3D slab
+                drawRoundRect(
+                    color = Color(0xB8000000),
+                    topLeft = Offset(0f, stepPx + 2.dp.toPx()),
+                    size = Size(size.width, size.height),
+                    cornerRadius = CornerRadius(radiusPx, radiusPx)
+                )
+
+                // 2. Sculpted 3D lower bevel base plate visible beneath bottom edge
                 if (accentGlow || warmHighlight) {
-                    val glowAlpha = if (warmHighlight) 0.24f else 0.16f
                     drawRoundRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                ObsidianColors.OrangeCore.copy(alpha = glowAlpha),
-                                Color.Transparent
-                            ),
-                            center = Offset(size.width * 0.78f, size.height * 0.92f),
-                            radius = size.width * 0.65f
-                        ),
-                        cornerRadius = CornerRadius(cornerRadius.toPx(), cornerRadius.toPx())
+                        color = Color(0xFF090A0C),
+                        topLeft = Offset(1.dp.toPx(), stepPx),
+                        size = Size(size.width - 2.dp.toPx(), size.height),
+                        cornerRadius = CornerRadius(radiusPx, radiusPx)
                     )
-                    // Subtle lower-right orange metallic edge line
-                    drawLine(
+                    drawRoundRect(
                         brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                ObsidianColors.OrangeCore.copy(alpha = if (warmHighlight) 0.8f else 0.55f),
-                                Color.Transparent
-                            )
+                            0.0f to Color(0x28FFFFFF),
+                            0.45f to Color(0x36FFFFFF),
+                            0.74f to ObsidianColors.OrangeCore.copy(alpha = 0.58f),
+                            1.0f to Color(0x24FFFFFF)
                         ),
-                        start = Offset(size.width * 0.22f, size.height - 1.dp.toPx()),
-                        end = Offset(size.width * 0.92f, size.height - 1.dp.toPx()),
-                        strokeWidth = 1.5.dp.toPx()
+                        topLeft = Offset(1.dp.toPx(), stepPx),
+                        size = Size(size.width - 2.dp.toPx(), size.height),
+                        cornerRadius = CornerRadius(radiusPx, radiusPx),
+                        style = Stroke(width = 1.dp.toPx())
                     )
                 }
             }
-            .border(width = 1.dp, brush = borderBrush, shape = shape)
-            .then(clickModifier)
-            .padding(contentPadding),
-        content = content
-    )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(surfaceBrush, shape)
+                .drawWithContent {
+                    drawContent()
+                    val r = cornerRadius.toPx()
+                    val strokeW = 1.dp.toPx()
+
+                    // Inner subtle dark chamfer groove just inside top bevel for true 3D thickness
+                    drawRoundRect(
+                        color = Color(0x16FFFFFF),
+                        topLeft = Offset(strokeW * 1.5f, strokeW * 1.5f),
+                        size = Size(size.width - strokeW * 3f, size.height - strokeW * 3f),
+                        cornerRadius = CornerRadius((r - strokeW).coerceAtLeast(0f)),
+                        style = Stroke(width = 0.6.dp.toPx())
+                    )
+
+                    if (accentGlow || warmHighlight) {
+                        // Top-right crisp specular metallic glint on upper rim (matches 01_home_authoritative.png)
+                        drawLine(
+                            brush = Brush.horizontalGradient(
+                                0.0f to Color.Transparent,
+                                0.58f to Color(0x38FFFFFF),
+                                0.78f to ObsidianColors.OrangeSpecGlint.copy(alpha = if (warmHighlight) 0.92f else 0.78f),
+                                0.94f to Color(0x45FFFFFF),
+                                1.0f to Color.Transparent
+                            ),
+                            start = Offset(size.width * 0.12f, 0.7.dp.toPx()),
+                            end = Offset(size.width * 0.94f, 0.7.dp.toPx()),
+                            strokeWidth = 1.3.dp.toPx()
+                        )
+
+                        // Bottom-right tight localized warm orange rim reflection ONLY on the bottom edge (<= 6dp bleed)
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    ObsidianColors.OrangeCore.copy(alpha = if (warmHighlight) 0.24f else 0.14f)
+                                ),
+                                startY = size.height - 8.dp.toPx(),
+                                endY = size.height
+                            ),
+                            topLeft = Offset(size.width * 0.45f, size.height - 8.dp.toPx()),
+                            size = Size(size.width * 0.46f, 8.dp.toPx())
+                        )
+                        drawLine(
+                            brush = Brush.horizontalGradient(
+                                0.0f to Color.Transparent,
+                                0.42f to Color.Transparent,
+                                0.72f to ObsidianColors.OrangeBright.copy(alpha = if (warmHighlight) 0.95f else 0.85f),
+                                0.88f to ObsidianColors.OrangeCore.copy(alpha = 0.72f),
+                                1.0f to Color.Transparent
+                            ),
+                            start = Offset(size.width * 0.08f, size.height - 0.8.dp.toPx()),
+                            end = Offset(size.width * 0.94f, size.height - 0.8.dp.toPx()),
+                            strokeWidth = 1.6.dp.toPx()
+                        )
+                    } else {
+                        // Subtle silver top specular sheen on standard cards
+                        drawLine(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, Color(0x30FFFFFF), Color.Transparent)
+                            ),
+                            start = Offset(size.width * 0.08f, 0.7.dp.toPx()),
+                            end = Offset(size.width * 0.92f, 0.7.dp.toPx()),
+                            strokeWidth = 0.9.dp.toPx()
+                        )
+                    }
+                }
+                .border(width = 1.dp, brush = outerBorderBrush, shape = shape)
+                .then(clickModifier)
+                .padding(contentPadding),
+            content = content
+        )
+    }
 }
 
 /**
@@ -282,7 +404,7 @@ fun ObsidianPrimaryButton(
                 colors = listOf(
                     Color(0xFF23252C),
                     Color(0xFF15171C),
-                    Color(0xFF0E0F12)
+                    Color(0xFF0D0E12)
                 )
             )
         } else {
@@ -321,20 +443,20 @@ fun ObsidianPrimaryButton(
             .drawBehind {
                 if (enabled) {
                     drawRect(
-                        brush = Brush.radialGradient(
+                        brush = Brush.verticalGradient(
                             colors = listOf(
-                                ObsidianColors.OrangeCore.copy(alpha = 0.28f),
-                                Color.Transparent
+                                Color.Transparent,
+                                ObsidianColors.OrangeCore.copy(alpha = 0.18f)
                             ),
-                            center = Offset(size.width * 0.5f, size.height * 1.05f),
-                            radius = size.width * 0.52f
+                            startY = size.height - 12.dp.toPx(),
+                            endY = size.height
                         )
                     )
                     drawLine(
                         brush = Brush.horizontalGradient(
                             colors = listOf(
                                 Color.Transparent,
-                                ObsidianColors.OrangeBright.copy(alpha = 0.85f),
+                                ObsidianColors.OrangeBright.copy(alpha = 0.88f),
                                 Color.Transparent
                             )
                         ),
@@ -383,7 +505,7 @@ fun ObsidianSecondaryButton(
     val shape = RoundedCornerShape(ObsidianDimensions.ButtonCorner)
     val borderColor = when {
         !enabled -> ObsidianColors.BevelSubtle
-        destructive -> ObsidianColors.StatusError.copy(alpha = 0.5f)
+        destructive -> ObsidianColors.StatusError.copy(alpha = 0.55f)
         else -> ObsidianColors.BevelMid
     }
     val tagMod = if (testTag != null) Modifier.testTag(testTag) else Modifier
@@ -436,12 +558,12 @@ fun ObsidianFilterPill(
     Box(
         modifier = modifier
             .then(tagMod)
-            .defaultMinSize(minHeight = 40.dp)
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .clip(shape)
             .background(
                 if (selected) {
                     Brush.verticalGradient(
-                        colors = listOf(Color(0xFF332012), Color(0xFF1A120C))
+                        colors = listOf(Color(0xFF231D18), Color(0xFF131110))
                     )
                 } else {
                     Brush.verticalGradient(
@@ -456,7 +578,7 @@ fun ObsidianFilterPill(
                 shape = shape
             )
             .obsidianPressable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -519,30 +641,32 @@ fun ObsidianTopBar(
 @Composable
 fun ObsidianCircularChevron(
     modifier: Modifier = Modifier,
-    size: Dp = 38.dp
+    size: Dp = 36.dp
 ) {
     Box(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
-            .background(Color(0xFF141210))
-            .border(1.2.dp, ObsidianColors.OrangeBorder, CircleShape),
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFF191B20), Color(0xFF0C0D10))
+                )
+            )
+            .border(1.4.dp, ObsidianColors.OrangeCore, CircleShape),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.size(12.dp)) {
             val w = this.size.width
             val h = this.size.height
-            drawLine(
-                color = ObsidianColors.OrangeCore,
-                start = Offset(w * 0.30f, h * 0.18f),
-                end = Offset(w * 0.72f, h * 0.50f),
-                strokeWidth = 2.dp.toPx()
-            )
-            drawLine(
-                color = ObsidianColors.OrangeCore,
-                start = Offset(w * 0.72f, h * 0.50f),
-                end = Offset(w * 0.30f, h * 0.82f),
-                strokeWidth = 2.dp.toPx()
+            val p = Path().apply {
+                moveTo(w * 0.30f, h * 0.16f)
+                lineTo(w * 0.72f, h * 0.50f)
+                lineTo(w * 0.30f, h * 0.84f)
+            }
+            drawPath(
+                path = p,
+                color = ObsidianColors.OrangeBright,
+                style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
             )
         }
     }
@@ -561,7 +685,7 @@ fun ObsidianSlider(
         onValueChange = onValueChange,
         onValueChangeFinished = onValueChangeFinished,
         valueRange = valueRange,
-        modifier = modifier.height(36.dp),
+        modifier = modifier.defaultMinSize(minHeight = 48.dp),
         colors = SliderDefaults.colors(
             thumbColor = ObsidianColors.OrangeBright,
             activeTrackColor = ObsidianColors.OrangeCore,

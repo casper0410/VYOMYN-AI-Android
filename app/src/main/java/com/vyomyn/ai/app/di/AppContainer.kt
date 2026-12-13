@@ -1,6 +1,8 @@
 package com.vyomyn.ai.app.di
 
 import android.content.Context
+import android.os.Build
+import com.vyomyn.ai.core.performance.CodecCapabilityReport
 import com.vyomyn.ai.core.performance.DeviceMediaCapabilities
 import com.vyomyn.ai.core.performance.HardwareCapabilityInspector
 import com.vyomyn.ai.core.performance.ResourcePolicyManager
@@ -16,6 +18,7 @@ import com.vyomyn.ai.media.export.MediaExportBackend
 import com.vyomyn.ai.media.importer.MediaImportManager
 import com.vyomyn.ai.media.playback.ExoPlayerPreviewController
 import com.vyomyn.ai.media.playback.MediaPreviewController
+import com.vyomyn.ai.media.proxy.ProxyMediaManager
 import com.vyomyn.ai.processing.jobs.ExportCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,11 +26,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
  * Simple constructor-injected application dependency container per Astro Section 4.
- * Avoids heavy DI frameworks while maintaining strict package-level modular boundaries.
+ * Performs zero synchronous MediaCodec/disk IPC on the main thread during construction (Audit P5).
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -43,6 +48,7 @@ class AppContainer(context: Context) {
         storage = storageManager
     )
     val mediaImportManager: MediaImportManager = MediaImportManager(appContext, storageManager)
+    val proxyMediaManager: ProxyMediaManager = ProxyMediaManager(appContext, storageManager, resourcePolicyManager)
     val voiceOverRecorder: VoiceOverRecorder = VoiceOverRecorder(appContext, storageManager)
     val exportBackend: MediaExportBackend = Media3ExportBackend(appContext)
     val exportCoordinator: ExportCoordinator = ExportCoordinator(
@@ -51,13 +57,14 @@ class AppContainer(context: Context) {
         jobDao = database.processingJobDao(),
         storage = storageManager,
         exportBackend = exportBackend,
-        resourcePolicyManager = resourcePolicyManager
+        resourcePolicyManager = resourcePolicyManager,
+        preferencesRepository = preferencesRepository
     )
     val ghostGateway: GhostEngineGateway = LocalGhostEngineGateway(storageManager)
 
-    @Volatile
-    var deviceCapabilities: DeviceMediaCapabilities = HardwareCapabilityInspector.inspect()
-        private set
+    private val _deviceCapabilities = MutableStateFlow(unprobedCapabilities())
+    val deviceCapabilitiesFlow: StateFlow<DeviceMediaCapabilities> = _deviceCapabilities.asStateFlow()
+    val deviceCapabilities: DeviceMediaCapabilities get() = _deviceCapabilities.value
 
     private val _startupReady = MutableStateFlow(false)
     val startupReady: StateFlow<Boolean> = _startupReady.asStateFlow()
@@ -70,7 +77,23 @@ class AppContainer(context: Context) {
     fun initializeStartupAsync() {
         appScope.launch {
             resourcePolicyManager.startMonitoring()
-            deviceCapabilities = HardwareCapabilityInspector.inspect()
+
+            // Dynamically wire ResourcePolicyManager cache budgets & thermal proxy guard (Audit P1, P2)
+            launch {
+                resourcePolicyManager.policy
+                    .map { it.thumbnailMemoryCacheBytes.toLong() to it.allowOptionalProxyGeneration }
+                    .distinctUntilChanged()
+                    .collect { (budgetBytes, allowProxy) ->
+                        mediaImportManager.updateCacheBudget(budgetBytes)
+                        if (!allowProxy) {
+                            proxyMediaManager.cancelActiveProxyGeneration()
+                        }
+                    }
+            }
+
+            // Probe hardware codecs strictly off the main thread (Audit P5)
+            _deviceCapabilities.value = HardwareCapabilityInspector.inspect()
+
             val interrupted = runCatching { projectRepository.reconcileInterruptedJobsOnStartup() }.getOrDefault(0)
             _reconciledInterruptedCount.value = interrupted
             ghostGateway.lifecycleManager.initializeIfAvailable()
@@ -82,6 +105,7 @@ class AppContainer(context: Context) {
         resourcePolicyManager.onTrimMemory(level)
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             mediaImportManager.clearMemoryCaches()
+            proxyMediaManager.cancelActiveProxyGeneration()
         }
     }
 
@@ -89,5 +113,29 @@ class AppContainer(context: Context) {
         appScope.launch {
             projectRepository.flushAllPendingSaves()
         }
+    }
+
+    private fun unprobedCapabilities(): DeviceMediaCapabilities {
+        fun empty(mime: String) = CodecCapabilityReport(
+            mimeType = mime,
+            hasHardwareEncoder = false,
+            hasHardwareDecoder = false,
+            hasAnyEncoder = false,
+            encoderName = null,
+            maxWidth = 0,
+            maxHeight = 0,
+            maxBitrateBps = 0,
+            supports1080p60 = false,
+            supports1440p60 = false,
+            supports4k30 = false,
+            supports4k60 = false,
+            probedRuntime = false
+        )
+        return DeviceMediaCapabilities(
+            h264 = empty("video/avc"),
+            hevc = empty("video/hevc"),
+            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            sdkInt = Build.VERSION.SDK_INT
+        )
     }
 }

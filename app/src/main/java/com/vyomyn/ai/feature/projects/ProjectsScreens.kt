@@ -1,6 +1,8 @@
 package com.vyomyn.ai.feature.projects
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,7 +45,9 @@ import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
@@ -59,9 +63,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -79,7 +85,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import com.vyomyn.ai.app.di.AppContainer
 import com.vyomyn.ai.core.common.FormatUtils
 import com.vyomyn.ai.core.designsystem.ObsidianBottomNavBar
@@ -89,6 +99,7 @@ import com.vyomyn.ai.core.designsystem.ObsidianDimensions
 import com.vyomyn.ai.core.designsystem.ObsidianFilterPill
 import com.vyomyn.ai.core.designsystem.ObsidianNavTab
 import com.vyomyn.ai.core.designsystem.ObsidianScreenBackground
+import com.vyomyn.ai.core.designsystem.ObsidianSecondaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianTopBar
 import com.vyomyn.ai.core.designsystem.obsidianPressable
 import com.vyomyn.ai.data.database.ProjectEntity
@@ -96,7 +107,9 @@ import com.vyomyn.ai.domain.model.ProjectDocument
 import com.vyomyn.ai.domain.model.ProjectStatus
 import com.vyomyn.ai.domain.model.ProjectType
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private enum class ProjectFilterTab(val label: String) {
@@ -107,7 +120,10 @@ private enum class ProjectFilterTab(val label: String) {
 }
 
 /**
- * Projects Library matching 03_projects.png Panel 2 + Action Bottom Sheet Panel 4.
+ * Projects Library matching 03_projects.png Panel 2 + Action Bottom Sheet Panel 4:
+ * - Zero main-thread thumbnail decoding (P5)
+ * - Direct Export action routing to ProStudioExportRoute (V3)
+ * - Truthful duplicateProject / shareExportedVideo Result handling (C2, X5)
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -115,6 +131,7 @@ fun ProjectsListScreen(
     container: AppContainer,
     onOpenProjectDetails: (String) -> Unit,
     onOpenInProStudio: (String) -> Unit,
+    onOpenExport: (String) -> Unit,
     onCreateNewProject: () -> Unit,
     onSelectNavTab: (ObsidianNavTab) -> Unit
 ) {
@@ -159,7 +176,6 @@ fun ProjectsListScreen(
                 )
             },
             floatingActionButton = {
-                // Signature Obsidian 3D square-rounded '+' FAB matching 03_projects.png
                 Box(
                     modifier = Modifier
                         .size(56.dp)
@@ -200,7 +216,9 @@ fun ProjectsListScreen(
                                     searchOpen = !searchOpen
                                     if (!searchOpen) searchQuery = ""
                                 },
-                                modifier = Modifier.testTag("projects_search_toggle")
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("projects_search_toggle")
                             ) {
                                 Icon(
                                     imageVector = if (searchOpen) Icons.Outlined.Close else Icons.Outlined.Search,
@@ -216,6 +234,7 @@ fun ProjectsListScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 10.dp)
+                                .defaultMinSize(minHeight = 48.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(ObsidianColors.SurfaceInput)
                                 .border(1.dp, ObsidianColors.BevelMid, RoundedCornerShape(12.dp))
@@ -235,7 +254,6 @@ fun ProjectsListScreen(
                         }
                     }
 
-                    // Filter Pills matching 03_projects.png: All | Montage | Edit | Drafts
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -314,7 +332,6 @@ fun ProjectsListScreen(
         }
     }
 
-    // Action Bottom Sheet matching 03_projects.png Panel 4
     sheetProject?.let { target ->
         ModalBottomSheet(
             onDismissRequest = { sheetProject = null },
@@ -358,22 +375,29 @@ fun ProjectsListScreen(
                 SheetActionRow(Icons.Outlined.ContentCopy, "Duplicate") {
                     sheetProject = null
                     scope.launch {
-                        container.projectRepository.duplicateProject(target.id)
-                        infoBanner = "Duplicated '${target.name}'"
+                        val res = container.projectRepository.duplicateProject(target.id)
+                        infoBanner = if (res.isSuccess) {
+                            "Duplicated '${target.name}' with isolated local copies."
+                        } else {
+                            "Duplicate failed: ${res.exceptionOrNull()?.message ?: "Unknown error"}"
+                        }
                     }
                 }
                 SheetActionRow(Icons.Outlined.Share, "Share") {
                     sheetProject = null
                     val path = target.lastExportedPath
                     if (path != null && File(path).exists()) {
-                        FormatUtils.shareExportedVideo(context, path, target.name)
+                        val res = FormatUtils.shareExportedVideo(context, path, target.name)
+                        if (res.isFailure) {
+                            infoBanner = res.exceptionOrNull()?.message ?: "Unable to share exported video."
+                        }
                     } else {
                         infoBanner = "Export this project first before sharing."
                     }
                 }
                 SheetActionRow(Icons.Outlined.Download, "Export") {
                     sheetProject = null
-                    onOpenProjectDetails(target.id)
+                    onOpenExport(target.id)
                 }
                 SheetActionRow(Icons.Outlined.Folder, "Move to Folder") {
                     sheetProject = null
@@ -421,14 +445,23 @@ fun ProjectsListScreen(
             onDismiss = { deleteTarget = null },
             onConfirm = {
                 deleteTarget = null
-                scope.launch { container.projectRepository.deleteProject(target.id) }
+                scope.launch {
+                    val res = runCatching { container.projectRepository.deleteProject(target.id) }
+                    if (res.isFailure) {
+                        infoBanner = "Delete failed: ${res.exceptionOrNull()?.message}"
+                    }
+                }
             }
         )
     }
 }
 
 /**
- * Project Details Screen matching 03_projects.png Panel 3.
+ * Project Details Screen matching 03_projects.png Panel 3:
+ * - In-place playable ExoPlayer video preview (V3)
+ * - Direct Change Output / Export navigation (V3)
+ * - Interrupted export recovery restart button (D3)
+ * - Revision-labeled export history (C1, D6)
  */
 @Composable
 fun ProjectDetailsScreen(
@@ -436,20 +469,55 @@ fun ProjectDetailsScreen(
     container: AppContainer,
     onBack: () -> Unit,
     onOpenInProStudio: (String) -> Unit,
+    onOpenExport: (String) -> Unit,
     onOpenGhostManagement: () -> Unit
 ) {
     val entity by container.projectRepository.observeProject(projectId).collectAsStateWithLifecycle(initialValue = null)
     val folders by container.projectRepository.folders.collectAsStateWithLifecycle(initialValue = emptyList())
+    val exportHistory by container.projectRepository.observeExportsForProject(projectId).collectAsStateWithLifecycle(initialValue = emptyList())
     val ghostAvailability by container.ghostGateway.availabilityProvider.availability.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     var loadedDoc by remember { mutableStateOf<ProjectDocument?>(null) }
     var showRename by remember { mutableStateOf(false) }
     var showFolder by remember { mutableStateOf(false) }
     var showDelete by remember { mutableStateOf(false) }
+    var isInlinePlaying by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(projectId, entity?.revision) {
         loadedDoc = container.projectRepository.loadProjectDocument(projectId)
+    }
+
+    val playableUri = remember(entity?.lastExportedPath, loadedDoc) {
+        val exported = entity?.lastExportedPath?.takeIf { File(it).exists() }
+        if (exported != null) {
+            Uri.fromFile(File(exported))
+        } else {
+            val firstAsset = loadedDoc?.videoClips?.firstOrNull()?.let { clip ->
+                loadedDoc?.assets?.find { it.id == clip.assetId }
+            }
+            val managed = firstAsset?.managedCopyPath?.takeIf { File(it).exists() }
+            if (managed != null) Uri.fromFile(File(managed)) else firstAsset?.uriString?.let(Uri::parse)
+        }
+    }
+
+    val inlinePlayer = remember(context, isInlinePlaying, playableUri) {
+        if (isInlinePlaying && playableUri != null) {
+            runCatching {
+                ExoPlayer.Builder(context).build().apply {
+                    setMediaItem(MediaItem.fromUri(playableUri))
+                    prepare()
+                    playWhenReady = true
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    DisposableEffect(inlinePlayer) {
+        onDispose { inlinePlayer?.release() }
     }
 
     ObsidianScreenBackground {
@@ -478,49 +546,75 @@ fun ProjectDetailsScreen(
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {
                 item {
-                    // Video cover preview card
+                    // Playable Video Cover Preview Card (V3)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f)
                             .clip(RoundedCornerShape(18.dp))
-                            .background(ObsidianColors.SurfaceCardMid)
+                            .background(Color.Black)
                             .border(1.dp, ObsidianColors.BevelMid, RoundedCornerShape(18.dp))
-                            .obsidianPressable(onClick = { onOpenInProStudio(project.id) }),
+                            .obsidianPressable(onClick = {
+                                if (playableUri != null) {
+                                    isInlinePlaying = !isInlinePlaying
+                                } else {
+                                    onOpenInProStudio(project.id)
+                                }
+                            }),
                         contentAlignment = Alignment.Center
                     ) {
-                        val bmp = remember(project.thumbnailPath) {
-                            project.thumbnailPath?.takeIf { File(it).exists() }?.let { BitmapFactory.decodeFile(it) }
-                        }
-                        if (bmp != null) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = "Project preview thumbnail",
-                                contentScale = ContentScale.Crop,
+                        if (isInlinePlaying && inlinePlayer != null) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    PlayerView(ctx).apply {
+                                        useController = true
+                                        player = inlinePlayer
+                                    }
+                                },
+                                update = { pv -> pv.player = inlinePlayer },
                                 modifier = Modifier.fillMaxSize()
                             )
+                        } else {
+                            val bmp by produceState<Bitmap?>(initialValue = null, key1 = project.thumbnailPath) {
+                                value = withContext(Dispatchers.IO) {
+                                    project.thumbnailPath?.takeIf { File(it).exists() }?.let { BitmapFactory.decodeFile(it) }
+                                }
+                            }
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp!!.asImageBitmap(),
+                                    contentDescription = "Project preview thumbnail",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(58.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x990B0B0D))
+                                    .border(1.5.dp, ObsidianColors.BevelLight, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isInlinePlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                    contentDescription = "Play preview",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
+                            Text(
+                                text = FormatUtils.formatDurationUs(project.durationUs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(12.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xAA000000))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
                         }
-                        Box(
-                            modifier = Modifier
-                                .size(58.dp)
-                                .clip(CircleShape)
-                                .background(Color(0x990B0B0D))
-                                .border(1.5.dp, ObsidianColors.BevelLight, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Outlined.PlayArrow, contentDescription = "Play in Pro Studio", tint = Color.White, modifier = Modifier.size(30.dp))
-                        }
-                        Text(
-                            text = FormatUtils.formatDurationUs(project.durationUs),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White,
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(12.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color(0xAA000000))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
                     }
                 }
 
@@ -535,7 +629,7 @@ fun ProjectDetailsScreen(
                             style = MaterialTheme.typography.headlineSmall,
                             modifier = Modifier.weight(1f)
                         )
-                        IconButton(onClick = { showRename = true }) {
+                        IconButton(onClick = { showRename = true }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Outlined.DriveFileRenameOutline, contentDescription = "Rename project", tint = ObsidianColors.IconPrimary)
                         }
                     }
@@ -562,7 +656,31 @@ fun ProjectDetailsScreen(
                     }
                 }
 
-                // Action rows matching 03_projects.png Panel 3
+                if (project.status == ProjectStatus.INTERRUPTED.name) {
+                    item {
+                        ObsidianCard(modifier = Modifier.fillMaxWidth(), accentGlow = true) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Previous Export Interrupted",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ObsidianColors.StatusWarning
+                                )
+                                Text(
+                                    text = "The prior export was safely reconciled after interruption. Your project data is intact.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ObsidianColors.TextSecondary
+                                )
+                                ObsidianSecondaryButton(
+                                    text = "Open Export to Retry",
+                                    onClick = { onOpenExport(project.id) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    leadingContent = { Icon(Icons.Outlined.Refresh, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(16.dp)) }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 item {
                     DetailsActionRowCard(
                         icon = Icons.Outlined.ContentCut,
@@ -587,12 +705,12 @@ fun ProjectDetailsScreen(
                 }
                 item {
                     val exp = loadedDoc?.exportSettings
-                    val outputSub = if (exp != null) "${exp.resolution.label}${exp.frameRate} • ${exp.codec.label}" else project.aspectRatio
+                    val outputSub = if (exp != null) "${exp.resolution.label} ${exp.frameRate}fps • ${exp.codec.label}" else project.aspectRatio
                     DetailsActionRowCard(
                         icon = Icons.Outlined.Settings,
-                        title = "Change Output",
+                        title = "Change Output & Export",
                         subtitle = outputSub,
-                        onClick = { onOpenInProStudio(project.id) }
+                        onClick = { onOpenExport(project.id) }
                     )
                 }
                 item {
@@ -617,6 +735,43 @@ fun ProjectDetailsScreen(
                         destructive = true,
                         onClick = { showDelete = true }
                     )
+                }
+
+                if (exportHistory.isNotEmpty()) {
+                    item {
+                        Text("Exported Revisions", style = MaterialTheme.typography.titleMedium)
+                    }
+                    items(exportHistory.take(5), key = { it.exportId }) { record ->
+                        ObsidianCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Rev ${record.pinnedRevision} • ${record.width}×${record.height} • ${record.fps}fps",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = ObsidianColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = "${FormatUtils.formatDateMs(record.createdAtMs)} • ${FormatUtils.formatFileSize(record.fileSizeBytes)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ObsidianColors.TextSecondary
+                                    )
+                                }
+                                ObsidianSecondaryButton(
+                                    text = "Share",
+                                    onClick = {
+                                        val res = FormatUtils.shareExportedVideo(context, record.outputPath, "${project.name}_rev${record.pinnedRevision}")
+                                        if (res.isFailure) {
+                                            notice = res.exceptionOrNull()?.message
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -700,7 +855,7 @@ private fun ProjectLibraryRowCard(
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onMoreClick) {
+            IconButton(onClick = onMoreClick, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Outlined.MoreVert, contentDescription = "Project options", tint = ObsidianColors.IconMuted)
             }
         }
@@ -709,8 +864,11 @@ private fun ProjectLibraryRowCard(
 
 @Composable
 private fun ProjectThumbBox(thumbPath: String?, durationUs: Long, widthDp: Int) {
-    val bmp = remember(thumbPath) {
-        thumbPath?.takeIf { File(it).exists() }?.let { BitmapFactory.decodeFile(it) }
+    // Async thumbnail decoding strictly off the UI thread (P5)
+    val bmp by produceState<Bitmap?>(initialValue = null, key1 = thumbPath) {
+        value = withContext(Dispatchers.IO) {
+            thumbPath?.takeIf { File(it).exists() }?.let { BitmapFactory.decodeFile(it) }
+        }
     }
     Box(
         modifier = Modifier
@@ -723,7 +881,7 @@ private fun ProjectThumbBox(thumbPath: String?, durationUs: Long, widthDp: Int) 
     ) {
         if (bmp != null) {
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = bmp!!.asImageBitmap(),
                 contentDescription = "Project thumbnail",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

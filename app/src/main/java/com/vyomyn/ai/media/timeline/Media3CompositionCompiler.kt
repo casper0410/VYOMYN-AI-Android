@@ -1,5 +1,6 @@
 package com.vyomyn.ai.media.timeline
 
+import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.Effect
@@ -7,6 +8,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Crop
+import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Composition
@@ -22,11 +24,19 @@ import com.vyomyn.ai.media.effects.VyomynLutFactory
 import com.vyomyn.ai.media.effects.VyomynOverlayFactory
 import com.vyomyn.ai.media.effects.VyomynSpeedProvider
 import com.vyomyn.ai.media.effects.VyomynTransitionFadeEffect
+import com.vyomyn.ai.media.effects.VyomynUnifiedVideoEffect
 import java.io.File
 
 /**
- * Isolated compiler translating a non-destructive [ProjectDocument] into a Media3 [Composition].
- * Never modifies original source files; always compiles from original media references for export.
+ * Isolated compiler translating a preflight-verified [ProjectDocument] into a Media3 [Composition].
+ *
+ * - Always compiles from original media references (never preview proxies) (P1).
+ * - Uses pre-rendered reversed clip files from [reversedClipFiles] when `clip.isReversed == true` (E07).
+ * - Attaches [VyomynUnifiedVideoEffect] for GPU Highlights/Shadows, HSL, Sharpness, Blur, Vignette,
+ *   Chromatic Aberration, Glitch, Masks, and Keyframed Opacity (E21, E22, E26, E27).
+ * - Uses a synchronized mixed multi-track PCM WAV track ([mixedAudioTrackFile]) when secondary
+ *   audio clips exist so exact [timelineStartUs] offsets, silence gaps, and overlaps are preserved (E17, E18).
+ * - Applies explicit target frame-rate cadence via [FrameDropEffect] (X2).
  */
 @OptIn(UnstableApi::class)
 object Media3CompositionCompiler {
@@ -35,10 +45,17 @@ object Media3CompositionCompiler {
         val composition: Composition,
         val outputWidth: Int,
         val outputHeight: Int,
+        val expectedDurationUs: Long,
+        val expectAudioTrack: Boolean,
         val warnings: List<String>
     )
 
-    fun compileForExport(doc: ProjectDocument): Result<CompilationResult> {
+    fun compileForExport(
+        doc: ProjectDocument,
+        context: Context? = null,
+        reversedClipFiles: Map<String, File> = emptyMap(),
+        mixedAudioTrackFile: File? = null
+    ): Result<CompilationResult> {
         return runCatching {
             require(doc.videoClips.isNotEmpty()) { "Project contains no video clips to export." }
             require(!doc.hasMissingAssets) { "One or more source media files are missing. Relink missing media before exporting." }
@@ -46,6 +63,7 @@ object Media3CompositionCompiler {
             val warnings = ArrayList<String>()
             val assetsById = doc.assets.associateBy { it.id }
             val (outW, outH) = doc.exportSettings.aspectRatio.resolveDimensions(doc.exportSettings.resolution.shortEdge)
+            val targetFps = doc.exportSettings.frameRate.coerceIn(24, 60)
 
             val primaryClips = doc.videoClips
                 .filter { it.trackIndex == 0 }
@@ -55,20 +73,25 @@ object Media3CompositionCompiler {
                 val asset = assetsById[clip.assetId]
                     ?: throw IllegalStateException("Missing media reference for clip ${clip.id}")
 
-                if (clip.isReversed) {
-                    warnings.add("Clip '${asset.displayName}' has Reverse enabled; Media3 Transformer exports forward-decoded GOPs (full hardware video reversal requires a native GOP-reversing backend).")
+                val reversedFile = if (clip.isReversed && !clip.isFreezeFrame) reversedClipFiles[clip.id] else null
+                if (clip.isReversed && !clip.isFreezeFrame && reversedFile == null) {
+                    throw IllegalStateException("Reversed clip '${asset.displayName}' was not pre-reversed before compilation.")
                 }
 
-                val mediaUri = if (clip.isFreezeFrame && !clip.freezeFrameImagePath.isNullOrBlank()) {
-                    Uri.fromFile(File(clip.freezeFrameImagePath))
-                } else if (!asset.managedCopyPath.isNullOrBlank()) {
-                    Uri.fromFile(File(asset.managedCopyPath))
-                } else {
-                    Uri.parse(asset.uriString)
+                val mediaUri = when {
+                    clip.isFreezeFrame && !clip.freezeFrameImagePath.isNullOrBlank() ->
+                        Uri.fromFile(File(clip.freezeFrameImagePath))
+                    reversedFile != null ->
+                        Uri.fromFile(reversedFile)
+                    !asset.managedCopyPath.isNullOrBlank() ->
+                        Uri.fromFile(File(asset.managedCopyPath))
+                    else ->
+                        Uri.parse(asset.uriString)
                 }
 
                 val mediaItemBuilder = MediaItem.Builder().setUri(mediaUri)
-                if (!clip.isFreezeFrame) {
+                // Reversed temp MP4 is already trimmed to [sourceStartUs, sourceEndUs]
+                if (!clip.isFreezeFrame && reversedFile == null) {
                     mediaItemBuilder.setClippingConfiguration(
                         MediaItem.ClippingConfiguration.Builder()
                             .setStartPositionUs(clip.sourceStartUs)
@@ -80,7 +103,7 @@ object Media3CompositionCompiler {
                 val videoEffects = ArrayList<Effect>()
                 val audioProcessors = ArrayList<AudioProcessor>()
 
-                // Crop (Media3 normalized device coordinates: left [-1,1], right [-1,1], bottom [-1,1], top [-1,1])
+                // 1. Crop (Media3 NDC)
                 if (!clip.crop.isDefault) {
                     val ndcLeft = clip.crop.left * 2f - 1f
                     val ndcRight = clip.crop.right * 2f - 1f
@@ -91,7 +114,7 @@ object Media3CompositionCompiler {
                     }
                 }
 
-                // Rotate & Flip
+                // 2. Rotate & Flip
                 if (clip.rotationDegrees != 0 || clip.flipHorizontal || clip.flipVertical) {
                     videoEffects.add(
                         ScaleAndRotateTransformation.Builder()
@@ -104,10 +127,10 @@ object Media3CompositionCompiler {
                     )
                 }
 
-                // Keyframes, Position/Scale/Rotation, Zoom/Slide/Wipe transitions, and Shake/Pulse Motion FX
+                // 3. Keyframes, Position/Scale/Rotation, Zoom/Slide/Wipe transitions, Shake/Zoom Pulse
                 videoEffects.add(VyomynKeyframeAndMotionMatrixEffect(clip))
 
-                // Fade / Dissolve transition boundaries
+                // 4. Fade / Dissolve transition boundaries
                 val fadeInUs = if (clip.transitionIn.type == TransitionType.FADE || clip.transitionIn.type == TransitionType.DISSOLVE) {
                     clip.transitionIn.durationUs
                 } else 0L
@@ -118,22 +141,28 @@ object Media3CompositionCompiler {
                     videoEffects.add(VyomynTransitionFadeEffect(clip.timelineDurationUs, fadeInUs, fadeOutUs))
                 }
 
-                // Colour grading GPU matrix
+                // 5. Linear 4x4 RGBA color matrix + 3D LUT with intensity
                 if (!clip.colorGrade.isNeutral) {
                     videoEffects.add(VyomynColorMatrixEffect(clip.colorGrade))
                     VyomynLutFactory.createSingleColorLut(
                         presetId = clip.colorGrade.lutPresetId,
-                        customCubeFilePath = clip.colorGrade.customLutPath
+                        customCubeFilePath = clip.colorGrade.customLutPath,
+                        intensity = clip.colorGrade.lutIntensity
                     )?.let { lutEffect ->
                         videoEffects.add(lutEffect)
                     }
                 }
 
-                // Constant Speed or Variable Speed Ramp via Media3 SpeedProvider
+                // 6. Unified GPU Shader: Highlights/Shadows, HSL, Sharpness, Blur, Vignette, Chromatic, Glitch, SDF Masks, Opacity
+                if (VyomynUnifiedVideoEffect.needsShaderPass(clip)) {
+                    videoEffects.add(VyomynUnifiedVideoEffect(clip))
+                }
+
+                // 7. Constant Speed or Piecewise Speed Ramp via canonical TimelineTimeMap
                 val hasSpeedRamp = clip.speedRampPoints.size >= 2
                 if (!clip.isFreezeFrame && (hasSpeedRamp || kotlin.math.abs(clip.speed - 1f) > 0.01f)) {
                     val speedProvider = VyomynSpeedProvider(
-                        clipDurationUs = clip.sourceDurationUs,
+                        clipSourceDurationUs = clip.sourceDurationUs,
                         constantSpeed = clip.speed,
                         rampPoints = clip.speedRampPoints
                     )
@@ -142,8 +171,10 @@ object Media3CompositionCompiler {
                     videoEffects.add(speedPair.second)
                 }
 
-                // Audio gain / mute / fade envelopes
-                if (!clip.isFreezeFrame && (!clip.muted && (kotlin.math.abs(clip.volume - 1f) > 0.01f || clip.fadeInUs > 0L || clip.fadeOutUs > 0L))) {
+                // 8. Embedded clip audio gain / mute / fade envelopes
+                if (!clip.isFreezeFrame && reversedFile == null && !clip.muted &&
+                    (kotlin.math.abs(clip.volume - 1f) > 0.01f || clip.fadeInUs > 0L || clip.fadeOutUs > 0L)
+                ) {
                     audioProcessors.add(
                         VyomynGainFadeAudioProcessor(
                             volume = clip.volume,
@@ -156,12 +187,12 @@ object Media3CompositionCompiler {
                 }
 
                 val itemBuilder = EditedMediaItem.Builder(mediaItemBuilder.build())
-                    .setRemoveAudio(clip.muted || clip.isFreezeFrame)
+                    .setRemoveAudio(clip.muted || clip.isFreezeFrame || reversedFile != null)
                     .setEffects(Effects(audioProcessors, videoEffects))
 
                 if (clip.isFreezeFrame) {
                     itemBuilder.setDurationUs(clip.timelineDurationUs)
-                    itemBuilder.setFrameRate(doc.exportSettings.frameRate.coerceIn(24, 60))
+                    itemBuilder.setFrameRate(targetFps)
                 }
                 itemBuilder.build()
             }
@@ -169,49 +200,62 @@ object Media3CompositionCompiler {
             val sequences = ArrayList<EditedMediaItemSequence>()
             sequences.add(EditedMediaItemSequence.Builder(editedVideoItems).build())
 
-            // Secondary Audio Tracks (Local music, extracted audio, voice-over)
-            val activeAudioClips = doc.audioClips
-                .filterNot { it.muted }
-                .sortedBy { it.timelineStartUs }
-            if (activeAudioClips.isNotEmpty()) {
-                val editedAudioItems = activeAudioClips.mapNotNull { aClip ->
-                    val asset = assetsById[aClip.assetId] ?: return@mapNotNull null
-                    val uri = if (!asset.managedCopyPath.isNullOrBlank()) {
-                        Uri.fromFile(File(asset.managedCopyPath))
-                    } else {
-                        Uri.parse(asset.uriString)
+            // Synchronized multi-track PCM mixed audio sequence (Audit E17, E18)
+            if (mixedAudioTrackFile != null && mixedAudioTrackFile.exists() && mixedAudioTrackFile.length() > 44L) {
+                val mixedItem = MediaItem.Builder()
+                    .setUri(Uri.fromFile(mixedAudioTrackFile))
+                    .build()
+                val editedAudio = EditedMediaItem.Builder(mixedItem)
+                    .setRemoveVideo(true)
+                    .build()
+                sequences.add(
+                    EditedMediaItemSequence.Builder(listOf(editedAudio))
+                        .setIsLooping(false)
+                        .build()
+                )
+            } else {
+                // Direct fallback when caller didn't pre-mix (e.g. unit test compiling directly)
+                val activeAudioClips = doc.audioClips.filterNot { it.muted }.sortedBy { it.timelineStartUs }
+                if (activeAudioClips.isNotEmpty()) {
+                    val editedAudioItems = activeAudioClips.mapNotNull { aClip ->
+                        val asset = assetsById[aClip.assetId] ?: return@mapNotNull null
+                        val uri = if (!asset.managedCopyPath.isNullOrBlank()) {
+                            Uri.fromFile(File(asset.managedCopyPath))
+                        } else {
+                            Uri.parse(asset.uriString)
+                        }
+                        val item = MediaItem.Builder()
+                            .setUri(uri)
+                            .setClippingConfiguration(
+                                MediaItem.ClippingConfiguration.Builder()
+                                    .setStartPositionUs(aClip.sourceStartUs)
+                                    .setEndPositionUs(aClip.sourceEndUs)
+                                    .build()
+                            )
+                            .build()
+                        val processor = VyomynGainFadeAudioProcessor(
+                            volume = aClip.volume,
+                            muted = aClip.muted,
+                            totalDurationUs = aClip.timelineDurationUs,
+                            fadeInUs = aClip.fadeInUs,
+                            fadeOutUs = aClip.fadeOutUs
+                        )
+                        EditedMediaItem.Builder(item)
+                            .setRemoveVideo(true)
+                            .setEffects(Effects(listOf(processor), emptyList()))
+                            .build()
                     }
-                    val item = MediaItem.Builder()
-                        .setUri(uri)
-                        .setClippingConfiguration(
-                            MediaItem.ClippingConfiguration.Builder()
-                                .setStartPositionUs(aClip.sourceStartUs)
-                                .setEndPositionUs(aClip.sourceEndUs)
+                    if (editedAudioItems.isNotEmpty()) {
+                        sequences.add(
+                            EditedMediaItemSequence.Builder(editedAudioItems)
+                                .setIsLooping(false)
                                 .build()
                         )
-                        .build()
-                    val processor = VyomynGainFadeAudioProcessor(
-                        volume = aClip.volume,
-                        muted = aClip.muted,
-                        totalDurationUs = aClip.timelineDurationUs,
-                        fadeInUs = aClip.fadeInUs,
-                        fadeOutUs = aClip.fadeOutUs
-                    )
-                    EditedMediaItem.Builder(item)
-                        .setRemoveVideo(true)
-                        .setEffects(Effects(listOf(processor), emptyList()))
-                        .build()
-                }
-                if (editedAudioItems.isNotEmpty()) {
-                    sequences.add(
-                        EditedMediaItemSequence.Builder(editedAudioItems)
-                            .setIsLooping(false)
-                            .build()
-                    )
+                    }
                 }
             }
 
-            // Global Composition-level Presentation (exact requested aspect ratio & resolution) + Overlays
+            // Global Composition-level Presentation (exact aspect ratio & resolution), Frame-rate cadence, & Timed Overlays
             val globalVideoEffects = ArrayList<Effect>()
             globalVideoEffects.add(
                 Presentation.createForWidthAndHeight(
@@ -220,7 +264,11 @@ object Media3CompositionCompiler {
                     Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
                 )
             )
+            globalVideoEffects.add(
+                FrameDropEffect.createDefaultFrameDropEffect(targetFps.toFloat())
+            )
             VyomynOverlayFactory.buildOverlayEffect(
+                context = context,
                 textOverlays = doc.textOverlays,
                 imageOverlays = doc.imageOverlays,
                 assetsById = assetsById
@@ -232,10 +280,15 @@ object Media3CompositionCompiler {
                 .setEffects(Effects(emptyList(), globalVideoEffects))
                 .build()
 
+            val hasVideoAudio = primaryClips.any { !it.muted && !it.isFreezeFrame && (assetsById[it.assetId]?.hasAudio == true) }
+            val hasMixedAudio = mixedAudioTrackFile != null || doc.audioClips.any { !it.muted }
+
             CompilationResult(
                 composition = composition,
                 outputWidth = outW,
                 outputHeight = outH,
+                expectedDurationUs = doc.totalDurationUs,
+                expectAudioTrack = hasVideoAudio || hasMixedAudio,
                 warnings = warnings
             )
         }

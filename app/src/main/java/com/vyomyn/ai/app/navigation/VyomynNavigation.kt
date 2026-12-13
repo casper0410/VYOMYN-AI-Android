@@ -5,9 +5,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavController
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -16,6 +19,7 @@ import androidx.navigation.toRoute
 import com.vyomyn.ai.app.di.AppContainer
 import com.vyomyn.ai.core.designsystem.ObsidianMotion
 import com.vyomyn.ai.core.designsystem.ObsidianNavTab
+import com.vyomyn.ai.core.performance.UiWorkloadMode
 import com.vyomyn.ai.feature.autostudio.AutoStudioLandingScreen
 import com.vyomyn.ai.feature.autostudio.AutoStudioViewModel
 import com.vyomyn.ai.feature.autostudio.AutoStudioWorkflowScreen
@@ -33,6 +37,7 @@ import com.vyomyn.ai.feature.prostudio.ProStudioWorkspaceScreen
 import com.vyomyn.ai.feature.settings.SettingsScreen
 import com.vyomyn.ai.feature.splash.SplashLaunchScreen
 import com.vyomyn.ai.ghost.api.GhostModuleCategory
+import kotlinx.coroutines.delay
 import kotlinx.serialization.Serializable
 
 // Type-safe @Serializable navigation keys passing ONLY lightweight IDs (never timelines or buffers)
@@ -56,8 +61,21 @@ fun VyomynNavHost(
     container: AppContainer,
     navController: NavHostController = rememberNavController()
 ) {
-    val autoViewModel = remember(container) { AutoStudioViewModel(container) }
-    val proViewModel = remember(container) { ProStudioViewModel(container) }
+    // Acquire a short 120/144 Hz refresh lease during route transitions (Audit P4)
+    DisposableEffect(navController) {
+        val listener = NavController.OnDestinationChangedListener { _, _, _ ->
+            container.resourcePolicyManager.acquireTimedRefreshLease(
+                leaseId = "nav_transition",
+                mode = UiWorkloadMode.NAVIGATION_TRANSITION,
+                durationMs = ObsidianMotion.SCREEN_TRANSITION_MS.toLong() + 120L
+            )
+        }
+        navController.addOnDestinationChangedListener(listener)
+        onDispose {
+            navController.removeOnDestinationChangedListener(listener)
+            container.resourcePolicyManager.releaseRefreshLease("nav_transition")
+        }
+    }
 
     val navigateTab: (ObsidianNavTab) -> Unit = { tab ->
         val dest: Any = when (tab) {
@@ -122,14 +140,17 @@ fun VyomynNavHost(
                 ghostAvailability = ghostAvail,
                 onBack = { navController.popBackStack() },
                 onStartMontage = {
-                    autoViewModel.resetFlow()
                     navController.navigate(AutoStudioWorkflowRoute)
                 },
                 onOpenGhostManagement = { navController.navigate(GhostEngineRoute) }
             )
         }
 
-        composable<AutoStudioWorkflowRoute> {
+        composable<AutoStudioWorkflowRoute> { backStackEntry ->
+            val autoViewModel: AutoStudioViewModel = viewModel(
+                viewModelStoreOwner = backStackEntry,
+                factory = AutoStudioViewModel.factory(container)
+            )
             AutoStudioWorkflowScreen(
                 viewModel = autoViewModel,
                 onBack = { navController.popBackStack() },
@@ -148,13 +169,21 @@ fun VyomynNavHost(
             )
         }
 
-        composable<ProStudioNewProjectRoute> {
-            val proState by proViewModel.uiState.collectAsStateWithLifecycle()
+        composable<ProStudioNewProjectRoute> { backStackEntry ->
+            val newProjectVm: ProStudioViewModel = viewModel(
+                viewModelStoreOwner = backStackEntry,
+                factory = ProStudioViewModel.factory(container)
+            )
+            val proState by newProjectVm.uiState.collectAsStateWithLifecycle()
+            val prefs by container.preferencesRepository.preferences.collectAsStateWithLifecycle(
+                initialValue = com.vyomyn.ai.data.preferences.UserPreferences()
+            )
             ProStudioNewProjectScreen(
+                defaultAspectRatio = prefs.defaultAspectRatio,
                 isCreating = proState.isBusyMediaOp,
                 onBack = { navController.popBackStack() },
                 onCreateProject = { name, aspect, uris ->
-                    proViewModel.createNewProject(name, aspect, uris) { createdId ->
+                    newProjectVm.createNewProject(name, aspect, uris) { createdId ->
                         navController.navigate(ProStudioWorkspaceRoute(createdId)) {
                             popUpTo(ProStudioLandingRoute) { inclusive = false }
                         }
@@ -165,6 +194,11 @@ fun VyomynNavHost(
 
         composable<ProStudioWorkspaceRoute> { backStackEntry ->
             val route = backStackEntry.toRoute<ProStudioWorkspaceRoute>()
+            val proViewModel: ProStudioViewModel = viewModel(
+                viewModelStoreOwner = backStackEntry,
+                key = "pro_workspace_${route.projectId}",
+                factory = ProStudioViewModel.factory(container)
+            )
             ProStudioWorkspaceScreen(
                 projectId = route.projectId,
                 viewModel = proViewModel,
@@ -174,9 +208,19 @@ fun VyomynNavHost(
             )
         }
 
-        composable<ProStudioExportRoute> {
+        composable<ProStudioExportRoute> { backStackEntry ->
+            val route = backStackEntry.toRoute<ProStudioExportRoute>()
+            val exportViewModel: ProStudioViewModel = viewModel(
+                viewModelStoreOwner = backStackEntry,
+                key = "pro_export_${route.projectId}",
+                factory = ProStudioViewModel.factory(container)
+            )
+            LaunchedEffect(route.projectId) {
+                exportViewModel.openProjectIfNeeded(route.projectId)
+            }
             ProStudioExportScreen(
-                viewModel = proViewModel,
+                projectId = route.projectId,
+                viewModel = exportViewModel,
                 onBack = { navController.popBackStack() }
             )
         }
@@ -186,6 +230,7 @@ fun VyomynNavHost(
                 container = container,
                 onOpenProjectDetails = { id -> navController.navigate(ProjectDetailsRoute(id)) },
                 onOpenInProStudio = { id -> navController.navigate(ProStudioWorkspaceRoute(id)) },
+                onOpenExport = { id -> navController.navigate(ProStudioExportRoute(id)) },
                 onCreateNewProject = { navController.navigate(ProStudioNewProjectRoute) },
                 onSelectNavTab = navigateTab
             )
@@ -198,6 +243,7 @@ fun VyomynNavHost(
                 container = container,
                 onBack = { navController.popBackStack() },
                 onOpenInProStudio = { id -> navController.navigate(ProStudioWorkspaceRoute(id)) },
+                onOpenExport = { id -> navController.navigate(ProStudioExportRoute(id)) },
                 onOpenGhostManagement = { navController.navigate(GhostEngineRoute) }
             )
         }

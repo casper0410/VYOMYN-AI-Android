@@ -1,10 +1,14 @@
 package com.vyomyn.ai.feature.prostudio
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -28,10 +32,13 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Animation
@@ -54,9 +61,11 @@ import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.RotateRight
+import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.SkipPrevious
 import androidx.compose.material.icons.outlined.Speed
-import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -70,6 +79,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,8 +88,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -87,6 +99,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.ui.PlayerView
 import com.vyomyn.ai.core.common.FormatUtils
@@ -100,6 +113,7 @@ import com.vyomyn.ai.core.designsystem.ObsidianSecondaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianSlider
 import com.vyomyn.ai.core.designsystem.ObsidianTopBar
 import com.vyomyn.ai.core.designsystem.obsidianPressable
+import com.vyomyn.ai.core.performance.CodecSupportVerdict
 import com.vyomyn.ai.data.repository.SaveState
 import com.vyomyn.ai.domain.model.AspectRatio
 import com.vyomyn.ai.domain.model.BitratePreset
@@ -108,6 +122,7 @@ import com.vyomyn.ai.domain.model.ExportResolution
 import com.vyomyn.ai.media.export.ExportOutputValidator
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * Responsive Portrait & Landscape Pro Studio Workspace matching 02_auto_and_pro_studios.png.
@@ -124,9 +139,10 @@ fun ProStudioWorkspaceScreen(
     val saveState by viewModel.saveState.collectAsStateWithLifecycle()
     val ghostAvailability by viewModel.ghostAvailability.collectAsStateWithLifecycle()
     val voiceOverState by viewModel.voiceOverState.collectAsStateWithLifecycle()
+    var colourAudioSubTab by remember { mutableIntStateOf(0) } // 0 = Colour, 1 = Audio
 
     LaunchedEffect(projectId) {
-        viewModel.openProject(projectId)
+        viewModel.openProjectIfNeeded(projectId)
     }
 
     DisposableEffect(projectId) {
@@ -188,11 +204,26 @@ fun ProStudioWorkspaceScreen(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(16.dp)
+                        .size(48.dp)
                 ) {
                     Icon(Icons.Outlined.FullscreenExit, contentDescription = "Exit fullscreen", tint = Color.White)
                 }
             }
             return@ObsidianScreenBackground
+        }
+
+        val handleSelectCategory: (ProToolCategory) -> Unit = { cat ->
+            viewModel.selectCategory(cat)
+            when (cat) {
+                ProToolCategory.EFFECTS -> viewModel.openPanel(ProActivePanel.EFFECTS)
+                ProToolCategory.AUDIO -> {
+                    colourAudioSubTab = 1 // Audio tab opens directly on Audio controls (V2)
+                    viewModel.openPanel(ProActivePanel.COLOUR_AUDIO)
+                }
+                ProToolCategory.TEXT -> viewModel.openPanel(ProActivePanel.TEXT_EDITOR)
+                ProToolCategory.GHOST -> viewModel.openPanel(ProActivePanel.GHOST_ASSIST)
+                ProToolCategory.EDIT -> viewModel.openPanel(ProActivePanel.NONE)
+            }
         }
 
         BoxWithConstraints(
@@ -204,17 +235,20 @@ fun ProStudioWorkspaceScreen(
             val isLandscape = maxWidth > maxHeight && maxWidth >= 600.dp
 
             Column(modifier = Modifier.fillMaxSize()) {
-                // Top Workspace Bar matching 02_auto_and_pro_studios.png: Back, Title + Autosave indicator, Undo, Redo, Export
+                // Top Workspace Bar matching 02_auto_and_pro_studios.png: Back, Title + Save indicator, Undo, Redo, Export
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = {
-                        viewModel.flushOnExit()
-                        onBack()
-                    }) {
+                    IconButton(
+                        onClick = {
+                            viewModel.flushOnExit()
+                            onBack()
+                        },
+                        modifier = Modifier.size(48.dp)
+                    ) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back", tint = ObsidianColors.IconPrimary)
                     }
                     Column(modifier = Modifier.weight(1f)) {
@@ -228,7 +262,11 @@ fun ProStudioWorkspaceScreen(
                             is SaveState.Saving -> "Saving..."
                             is SaveState.Saved -> "Saved • Rev ${(saveState as SaveState.Saved).revision}"
                             is SaveState.Failed -> "Save failed: ${(saveState as SaveState.Failed).message}"
-                            SaveState.Idle -> "Rev ${doc.revision} • ${doc.aspectRatio.label}"
+                            SaveState.Idle -> if (!state.autosaveEnabled) {
+                                "Manual Save • Rev ${doc.revision} • ${doc.aspectRatio.label}"
+                            } else {
+                                "Rev ${doc.revision} • ${doc.aspectRatio.label}"
+                            }
                         }
                         Text(
                             text = saveText,
@@ -238,10 +276,22 @@ fun ProStudioWorkspaceScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    if (!state.autosaveEnabled) {
+                        IconButton(
+                            onClick = viewModel::saveNow,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("pro_manual_save_button")
+                        ) {
+                            Icon(Icons.Outlined.Save, contentDescription = "Save project", tint = ObsidianColors.OrangeBright)
+                        }
+                    }
                     IconButton(
                         onClick = viewModel::undo,
                         enabled = state.canUndo,
-                        modifier = Modifier.testTag("pro_undo_button")
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("pro_undo_button")
                     ) {
                         Icon(
                             Icons.AutoMirrored.Outlined.Undo,
@@ -252,7 +302,9 @@ fun ProStudioWorkspaceScreen(
                     IconButton(
                         onClick = viewModel::redo,
                         enabled = state.canRedo,
-                        modifier = Modifier.testTag("pro_redo_button")
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("pro_redo_button")
                     ) {
                         Icon(
                             Icons.AutoMirrored.Outlined.Redo,
@@ -263,18 +315,20 @@ fun ProStudioWorkspaceScreen(
                     Box(
                         modifier = Modifier
                             .padding(end = 6.dp)
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(Color(0xFF28190E))
+                            .background(Color(0xFF1F1915))
                             .border(1.2.dp, ObsidianColors.OrangeBorder, RoundedCornerShape(10.dp))
                             .testTag("pro_export_button")
                             .obsidianPressable(onClick = onOpenExport)
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             Icons.Outlined.IosShare,
                             contentDescription = "Export project",
                             tint = ObsidianColors.OrangeBright,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -323,17 +377,19 @@ fun ProStudioWorkspaceScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(msg, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.OrangeBright, modifier = Modifier.weight(1f))
-                        Text(
-                            "Dismiss",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ObsidianColors.TextMuted,
-                            modifier = Modifier.obsidianPressable(onClick = viewModel::clearNotice).padding(4.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 40.dp)
+                                .obsidianPressable(onClick = viewModel::clearNotice)
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Dismiss", style = MaterialTheme.typography.labelSmall, color = ObsidianColors.TextMuted)
+                        }
                     }
                 }
 
                 if (isLandscape) {
-                    // Responsive Landscape Split Workspace
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -358,16 +414,7 @@ fun ProStudioWorkspaceScreen(
                         ) {
                             ProCategoryTabsRow(
                                 activeCategory = state.activeCategory,
-                                onSelectCategory = { cat ->
-                                    viewModel.selectCategory(cat)
-                                    when (cat) {
-                                        ProToolCategory.EFFECTS -> viewModel.openPanel(ProActivePanel.EFFECTS)
-                                        ProToolCategory.AUDIO -> viewModel.openPanel(ProActivePanel.COLOUR_AUDIO)
-                                        ProToolCategory.TEXT -> viewModel.openPanel(ProActivePanel.TEXT_EDITOR)
-                                        ProToolCategory.GHOST -> viewModel.openPanel(ProActivePanel.GHOST_ASSIST)
-                                        ProToolCategory.EDIT -> viewModel.openPanel(ProActivePanel.NONE)
-                                    }
-                                }
+                                onSelectCategory = handleSelectCategory
                             )
                             if (state.activePanel != ProActivePanel.NONE) {
                                 ProStudioActiveToolPanel(
@@ -375,6 +422,7 @@ fun ProStudioWorkspaceScreen(
                                     ghostAvailability = ghostAvailability,
                                     voiceOverState = voiceOverState,
                                     viewModel = viewModel,
+                                    initialColourAudioTab = colourAudioSubTab,
                                     onOpenGhostManagement = onOpenGhostManagement,
                                     onDismiss = { viewModel.openPanel(ProActivePanel.NONE) },
                                     modifier = Modifier.weight(1f)
@@ -403,12 +451,17 @@ fun ProStudioWorkspaceScreen(
                                     onToggleSnap = viewModel::toggleSnap,
                                     modifier = Modifier.weight(1f)
                                 )
-                                ProContextualActionDock(viewModel = viewModel, state = state)
+                                ProContextualActionDock(
+                                    viewModel = viewModel,
+                                    onOpenColour = {
+                                        colourAudioSubTab = 0
+                                        viewModel.openPanel(ProActivePanel.COLOUR_AUDIO)
+                                    }
+                                )
                             }
                         }
                     }
                 } else {
-                    // Portrait Workspace matching 02_auto_and_pro_studios.png Panel 3 exactly
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -426,16 +479,7 @@ fun ProStudioWorkspaceScreen(
 
                         ProCategoryTabsRow(
                             activeCategory = state.activeCategory,
-                            onSelectCategory = { cat ->
-                                viewModel.selectCategory(cat)
-                                when (cat) {
-                                    ProToolCategory.EFFECTS -> viewModel.openPanel(ProActivePanel.EFFECTS)
-                                    ProToolCategory.AUDIO -> viewModel.openPanel(ProActivePanel.COLOUR_AUDIO)
-                                    ProToolCategory.TEXT -> viewModel.openPanel(ProActivePanel.TEXT_EDITOR)
-                                    ProToolCategory.GHOST -> viewModel.openPanel(ProActivePanel.GHOST_ASSIST)
-                                    ProToolCategory.EDIT -> viewModel.openPanel(ProActivePanel.NONE)
-                                }
-                            }
+                            onSelectCategory = handleSelectCategory
                         )
 
                         if (state.activePanel != ProActivePanel.NONE) {
@@ -444,6 +488,7 @@ fun ProStudioWorkspaceScreen(
                                 ghostAvailability = ghostAvailability,
                                 voiceOverState = voiceOverState,
                                 viewModel = viewModel,
+                                initialColourAudioTab = colourAudioSubTab,
                                 onOpenGhostManagement = onOpenGhostManagement,
                                 onDismiss = { viewModel.openPanel(ProActivePanel.NONE) },
                                 modifier = Modifier.weight(0.70f)
@@ -472,7 +517,13 @@ fun ProStudioWorkspaceScreen(
                                 onToggleSnap = viewModel::toggleSnap,
                                 modifier = Modifier.weight(0.45f)
                             )
-                            ProContextualActionDock(viewModel = viewModel, state = state)
+                            ProContextualActionDock(
+                                viewModel = viewModel,
+                                onOpenColour = {
+                                    colourAudioSubTab = 0
+                                    viewModel.openPanel(ProActivePanel.COLOUR_AUDIO)
+                                }
+                            )
                         }
                     }
                 }
@@ -532,9 +583,9 @@ private fun ProStudioVideoPreviewSurface(
                     )
                 }
 
-                // Live Text & Watermark Overlay Preview at current playhead
                 doc.textOverlays
                     .filter { state.playheadUs in it.startUs..it.endUs }
+                    .sortedBy { it.zOrder }
                     .forEach { item ->
                         Text(
                             text = item.text,
@@ -546,6 +597,23 @@ private fun ProStudioVideoPreviewSurface(
                                 .padding(10.dp)
                         )
                     }
+            }
+            if (state.activeProxyAssetIds.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xB8000000))
+                        .border(0.8.dp, ObsidianColors.BevelMid, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = "720p Proxy Preview (Full Quality on Export)",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                        color = ObsidianColors.TextSecondary
+                    )
+                }
             }
         }
     }
@@ -565,7 +633,7 @@ private fun PreviewTransportBar(
             IconButton(
                 onClick = viewModel::togglePlayPause,
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .testTag("pro_play_pause_button")
             ) {
                 Icon(
@@ -574,15 +642,31 @@ private fun PreviewTransportBar(
                     tint = ObsidianColors.IconPrimary
                 )
             }
+            IconButton(
+                onClick = { viewModel.stepFrame(-1) },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("pro_step_prev_frame")
+            ) {
+                Icon(Icons.Outlined.SkipPrevious, contentDescription = "Previous frame", tint = ObsidianColors.IconPrimary, modifier = Modifier.size(20.dp))
+            }
+            IconButton(
+                onClick = { viewModel.stepFrame(1) },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("pro_step_next_frame")
+            ) {
+                Icon(Icons.Outlined.SkipNext, contentDescription = "Next frame", tint = ObsidianColors.IconPrimary, modifier = Modifier.size(20.dp))
+            }
             Text(
-                text = "${FormatUtils.formatDurationUs(state.playheadUs)} / ${FormatUtils.formatDurationUs(totalUs)}",
+                text = "${FormatUtils.formatPreciseTimeUs(state.playheadUs)} / ${FormatUtils.formatDurationUs(totalUs)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = ObsidianColors.TextSecondary,
                 modifier = Modifier.weight(1f)
             )
             IconButton(
                 onClick = viewModel::toggleFullscreen,
-                modifier = Modifier.size(44.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(Icons.Outlined.Fullscreen, contentDescription = "Fullscreen preview", tint = ObsidianColors.IconPrimary)
             }
@@ -623,7 +707,7 @@ private fun ProCategoryTabsRow(
                     .weight(1f)
                     .defaultMinSize(minHeight = 52.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(if (selected) Color(0xFF2B1A0D) else Color.Transparent)
+                    .background(if (selected) Color(0xFF231D18) else Color.Transparent)
                     .border(
                         width = if (selected) 1.2.dp else 0.dp,
                         color = if (selected) ObsidianColors.OrangeBorder else Color.Transparent,
@@ -655,7 +739,7 @@ private fun ProCategoryTabsRow(
 @Composable
 private fun ProContextualActionDock(
     viewModel: ProStudioViewModel,
-    state: ProStudioUiState
+    onOpenColour: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -671,7 +755,7 @@ private fun ProContextualActionDock(
         DockToolButton(Icons.Outlined.Tune, "Trim", "tool_trim") { viewModel.openPanel(ProActivePanel.TRIM) }
         DockToolButton(Icons.Outlined.Speed, "Speed", "tool_speed") { viewModel.openPanel(ProActivePanel.SPEED) }
         DockToolButton(Icons.Outlined.Crop, "Crop", "tool_crop") { viewModel.openPanel(ProActivePanel.CROP_TRANSFORM) }
-        DockToolButton(Icons.Outlined.AutoFixHigh, "Colour", "tool_colour") { viewModel.openPanel(ProActivePanel.COLOUR_AUDIO) }
+        DockToolButton(Icons.Outlined.AutoFixHigh, "Colour", "tool_colour", onClick = onOpenColour)
         DockToolButton(Icons.Outlined.Animation, "Keyframes", "tool_keyframes") { viewModel.openPanel(ProActivePanel.KEYFRAMES_MASK) }
         DockToolButton(Icons.Outlined.RotateRight, "Rotate", "tool_rotate") { viewModel.rotateSelectedClip() }
         DockToolButton(Icons.Outlined.Flip, "Flip", "tool_flip") { viewModel.flipSelectedClip(true) }
@@ -679,9 +763,10 @@ private fun ProContextualActionDock(
         DockToolButton(Icons.Outlined.PhotoCamera, "Freeze", "tool_freeze") { viewModel.captureAndInsertFreezeFrame() }
         DockToolButton(Icons.Outlined.Replay, "Reverse", "tool_reverse") { viewModel.toggleReverseSelectedClip() }
         DockToolButton(Icons.Outlined.MergeType, "Merge", "tool_merge") { viewModel.mergeSelectedWithNext() }
-        DockToolButton(Icons.Outlined.SwapHoriz, "Reorder", "tool_reorder") { viewModel.reorderSelectedClip(1) }
+        DockToolButton(Icons.AutoMirrored.Outlined.KeyboardArrowLeft, "Move L", "tool_reorder_left") { viewModel.reorderSelectedClip(-1) }
+        DockToolButton(Icons.AutoMirrored.Outlined.KeyboardArrowRight, "Move R", "tool_reorder_right") { viewModel.reorderSelectedClip(1) }
         DockToolButton(Icons.Outlined.GraphicEq, "Beat", "tool_beat") { viewModel.addManualBeatMarkerAtPlayhead() }
-        DockToolButton(Icons.Outlined.DeleteOutline, "Delete", "tool_delete", isDestructive = true) { viewModel.deleteSelectedClip() }
+        DockToolButton(Icons.Outlined.DeleteOutline, "Delete", "tool_delete", isDestructive = true) { viewModel.deleteActiveSelection() }
     }
 }
 
@@ -719,31 +804,76 @@ private fun DockToolButton(
 }
 
 /**
- * Dedicated Export Screen matching 02_auto_and_pro_studios.png Bottom Row Panel 6.
+ * Dedicated Export Screen matching 02_auto_and_pro_studios.png Bottom Row Panel 6:
+ * - Independently loads project by projectId (M1)
+ * - Project preview thumbnail card at top (V2)
+ * - All 5 aspect ratios, resolutions, FPS, codecs, preset & custom bitrates (X1, X2)
+ * - Live exact MediaCodec hardware capability verdict (X3)
+ * - Low-battery export warning confirmation (P3)
+ * - Project-scoped export progress & separate notice if another project is exporting (C3)
+ * - Revision-labeled export history & truthful Share/Gallery Result handling (C1, X5)
  */
 @Composable
 fun ProStudioExportScreen(
+    projectId: String,
     viewModel: ProStudioViewModel,
     onBack: () -> Unit
 ) {
+    LaunchedEffect(projectId) {
+        viewModel.openProjectIfNeeded(projectId)
+    }
+
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val exportState by viewModel.activeExport.collectAsStateWithLifecycle()
-    val doc = state.document ?: return
-    val settings = doc.exportSettings
-    val caps = viewModel.deviceCapabilities
+    val globalActive by viewModel.globalActiveExport.collectAsStateWithLifecycle()
+    val exportHistory by viewModel.exportHistory.collectAsStateWithLifecycle()
+    val lowBatteryWarning by viewModel.lowBatteryWarning.collectAsStateWithLifecycle()
+    val caps by viewModel.deviceCapabilitiesFlow.collectAsStateWithLifecycle()
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var galleryMessage by remember { mutableStateOf<String?>(null) }
+    var shareMessage by remember { mutableStateOf<String?>(null) }
+    var showLowBatteryConfirm by remember { mutableStateOf(false) }
 
-    val estimatedBytes = settings.estimateOutputBytes(doc.totalDurationUs)
-    val comboSupported = caps.isExportCombinationSupported(
-        settings.codec,
-        settings.resolution,
-        settings.frameRate,
-        settings.aspectRatio
-    )
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.startExport()
+    }
+
+    val triggerExportWithGuards: () -> Unit = {
+        if (lowBatteryWarning && !showLowBatteryConfirm) {
+            showLowBatteryConfirm = true
+        } else {
+            showLowBatteryConfirm = false
+            val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            if (needsNotifPerm) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                viewModel.startExport()
+            }
+        }
+    }
 
     ObsidianScreenBackground {
+        val doc = state.document
+        if (state.isLoading || doc == null) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = ObsidianColors.OrangeCore)
+            }
+            return@ObsidianScreenBackground
+        }
+
+        val settings = doc.exportSettings
+        val (outW, outH) = settings.aspectRatio.resolveDimensions(settings.resolution.shortEdge)
+        val estimatedBytes = settings.estimateOutputBytes(doc.totalDurationUs)
+        val verdict = caps.evaluateExportConfiguration(settings)
+        val isSupported = verdict == CodecSupportVerdict.HARDWARE_SUPPORTED || verdict == CodecSupportVerdict.SOFTWARE_ONLY
+        val previewBmp = doc.videoClips.firstOrNull()?.let { state.thumbnailsByAssetId[it.assetId] }
+        val otherProjectRunning = globalActive != null && globalActive?.projectId != doc.id
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -760,18 +890,66 @@ fun ProStudioExportScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(vertical = 8.dp)
             ) {
+                // Visual Preview Card matching 02_auto_and_pro_studios.png Export panel
                 item {
                     ObsidianCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(152.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.Black),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (previewBmp != null) {
+                                    Image(
+                                        bitmap = previewBmp.asImageBitmap(),
+                                        contentDescription = "Export video preview",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Text(
+                                        text = "$outW × $outH • ${settings.frameRate} fps",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = ObsidianColors.TextMuted
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(8.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xC0000000))
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                ) {
+                                    Text(
+                                        text = "${outW}×${outH} • ${settings.aspectRatio.label}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ObsidianColors.TextPrimary
+                                    )
+                                }
+                            }
                             Text(doc.name, style = MaterialTheme.typography.titleLarge)
                             Text(
                                 text = "Duration: ${FormatUtils.formatDurationUs(doc.totalDurationUs)}  •  Estimated Output: ${FormatUtils.formatFileSize(estimatedBytes)}",
                                 style = MaterialTheme.typography.bodyMedium
                             )
+                            val capColor = when (verdict) {
+                                CodecSupportVerdict.HARDWARE_SUPPORTED -> ObsidianColors.StatusSuccess
+                                CodecSupportVerdict.SOFTWARE_ONLY, CodecSupportVerdict.UNKNOWN_RUNTIME -> ObsidianColors.StatusWarning
+                                CodecSupportVerdict.UNSUPPORTED -> ObsidianColors.StatusError
+                            }
+                            val encoderName = if (settings.codec == ExportCodec.HEVC) {
+                                caps.hevc.encoderName ?: "Unavailable"
+                            } else {
+                                caps.h264.encoderName ?: "Unavailable"
+                            }
                             Text(
-                                text = "Hardware Encoder (${settings.codec.label}): ${if (settings.codec == ExportCodec.HEVC) caps.hevc.encoderName ?: "Unavailable" else caps.h264.encoderName ?: "Default"}",
+                                text = "Encoder (${settings.codec.label}): $encoderName • ${verdict.name.replace('_', ' ')}",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (comboSupported) ObsidianColors.StatusSuccess else ObsidianColors.StatusWarning
+                                color = capColor
                             )
                         }
                     }
@@ -811,11 +989,35 @@ fun ProStudioExportScreen(
                                 BitratePreset.entries.forEach { preset ->
                                     ObsidianFilterPill(
                                         text = preset.label,
-                                        selected = settings.bitratePreset == preset,
-                                        onClick = { viewModel.updateExportSettings(bitratePreset = preset) },
+                                        selected = settings.bitratePreset == preset && settings.customBitrateMbps == null,
+                                        onClick = {
+                                            viewModel.updateExportSettings(
+                                                bitratePreset = preset,
+                                                clearCustomBitrate = true
+                                            )
+                                        },
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
+                            }
+                            val effectiveMbps = (settings.effectiveVideoBitrateBps() / 1_000_000f).coerceIn(2f, 80f)
+                            Column {
+                                Text(
+                                    text = if (settings.customBitrateMbps != null) {
+                                        "Custom Bitrate: ${settings.customBitrateMbps.roundToInt()} Mbps"
+                                    } else {
+                                        "Target Bitrate: ${effectiveMbps.roundToInt()} Mbps (drag to set custom)"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ObsidianColors.TextSecondary
+                                )
+                                ObsidianSlider(
+                                    value = effectiveMbps,
+                                    valueRange = 2f..80f,
+                                    onValueChange = { mbps ->
+                                        viewModel.updateExportSettings(customBitrateMbps = mbps.roundToInt().toFloat())
+                                    }
+                                )
                             }
 
                             Text("Format & Codec", style = MaterialTheme.typography.labelLarge)
@@ -841,17 +1043,70 @@ fun ProStudioExportScreen(
                                     )
                                 }
                             }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(AspectRatio.RATIO_4_5, AspectRatio.RATIO_21_9).forEach { ar ->
+                                    ObsidianFilterPill(
+                                        text = ar.label,
+                                        selected = settings.aspectRatio == ar,
+                                        onClick = { viewModel.updateExportSettings(aspectRatio = ar) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
 
-                if (!comboSupported) {
+                if (!isSupported) {
                     item {
                         Text(
-                            text = "Selected codec/resolution/FPS exceeds this device's reported MediaCodec hardware capability. VYOMYN AI will not silently downgrade your requested output.",
+                            text = "Selected codec/resolution/FPS/bitrate exceeds this device's reported MediaCodec capability (${verdict.name}). VYOMYN AI will not silently downgrade your requested output.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = ObsidianColors.StatusWarning
+                            color = ObsidianColors.StatusError
                         )
+                    }
+                }
+
+                if (otherProjectRunning) {
+                    item {
+                        ObsidianCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "Another project export is currently running (${((globalActive?.progress ?: 0f) * 100).roundToInt()}%). Wait for it to finish or cancel it before starting a new export.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ObsidianColors.StatusWarning
+                            )
+                        }
+                    }
+                }
+
+                if (showLowBatteryConfirm) {
+                    item {
+                        ObsidianCard(modifier = Modifier.fillMaxWidth(), accentGlow = true) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Low Battery Warning (< 15% Unplugged)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ObsidianColors.StatusWarning
+                                )
+                                Text(
+                                    text = "Battery is low and unplugged. Hardware video export may drain remaining power rapidly. Continue anyway?",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ObsidianColors.TextSecondary
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    ObsidianSecondaryButton(
+                                        text = "Cancel",
+                                        onClick = { showLowBatteryConfirm = false },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    ObsidianPrimaryButton(
+                                        text = "Export Anyway",
+                                        onClick = triggerExportWithGuards,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -891,7 +1146,11 @@ fun ProStudioExportScreen(
                                                         File(completedOutputPath),
                                                         doc.name
                                                     )
-                                                    galleryMessage = if (res.isSuccess) "Saved to Movies/VYOMYN AI" else "Save failed: ${res.exceptionOrNull()?.message}"
+                                                    galleryMessage = if (res.isSuccess) {
+                                                        "Saved to Movies/VYOMYN AI"
+                                                    } else {
+                                                        "Save failed: ${res.exceptionOrNull()?.message}"
+                                                    }
                                                 }
                                             },
                                             modifier = Modifier.weight(1f),
@@ -899,15 +1158,62 @@ fun ProStudioExportScreen(
                                         )
                                         ObsidianSecondaryButton(
                                             text = "Share",
-                                            onClick = { FormatUtils.shareExportedVideo(context, completedOutputPath, doc.name) },
+                                            onClick = {
+                                                val res = FormatUtils.shareExportedVideo(context, completedOutputPath, doc.name)
+                                                shareMessage = if (res.isFailure) {
+                                                    res.exceptionOrNull()?.message ?: "Unable to share exported video."
+                                                } else {
+                                                    null
+                                                }
+                                            },
                                             modifier = Modifier.weight(1f),
                                             leadingContent = { Icon(Icons.Outlined.Share, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(16.dp)) }
                                         )
                                     }
-                                    galleryMessage?.let {
-                                        Text(it, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.StatusSuccess)
-                                    }
                                 }
+                                galleryMessage?.let { msg ->
+                                    Text(msg, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.StatusInfo)
+                                }
+                                shareMessage?.let { msg ->
+                                    Text(msg, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.StatusError)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (exportHistory.isNotEmpty()) {
+                    item {
+                        Text("Revision Export History", style = MaterialTheme.typography.titleMedium)
+                    }
+                    items(exportHistory.take(5), key = { it.exportId }) { record ->
+                        ObsidianCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Rev ${record.pinnedRevision} • ${record.width}×${record.height} • ${record.fps}fps",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = ObsidianColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = "${FormatUtils.formatDateMs(record.createdAtMs)} • ${FormatUtils.formatFileSize(record.fileSizeBytes)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ObsidianColors.TextSecondary
+                                    )
+                                }
+                                ObsidianSecondaryButton(
+                                    text = "Share",
+                                    onClick = {
+                                        val res = FormatUtils.shareExportedVideo(context, record.outputPath, "${doc.name}_rev${record.pinnedRevision}")
+                                        if (res.isFailure) {
+                                            shareMessage = res.exceptionOrNull()?.message
+                                        }
+                                    }
+                                )
                             }
                         }
                     }
@@ -927,15 +1233,12 @@ fun ProStudioExportScreen(
             } else {
                 ObsidianPrimaryButton(
                     text = "Export Video",
-                    onClick = viewModel::startExport,
-                    enabled = doc.videoClips.isNotEmpty() && !doc.hasMissingAssets,
+                    onClick = triggerExportWithGuards,
+                    enabled = !otherProjectRunning && doc.videoClips.isNotEmpty(),
                     testTag = "pro_start_export_button",
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 16.dp),
-                    trailingContent = {
-                        Icon(Icons.Outlined.Download, contentDescription = null, tint = ObsidianColors.TextPrimary, modifier = Modifier.size(18.dp))
-                    }
+                        .padding(bottom = 16.dp)
                 )
             }
         }

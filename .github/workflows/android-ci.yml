@@ -14,11 +14,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Policy Checks, Unit Tests, Lint & Debug Build
+  policy:
+    name: Static Policy & Schema Guards
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
+      - name: Verify Gradle wrapper integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x gradlew || chmod +x gradlew
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
+
+      - name: Run syntax-aware policy guard and fixture self-tests
+        shell: bash
+        run: python3 .github/scripts/policy_check.py
+
+  build-and-verify:
+    name: Build, Unit Tests, Lint & Verified Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,52 +51,101 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Policy Guard — Offline-First, No Third-Party AI, No Destructive Room Migrations, No Secrets
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # 1. Reject unauthorized cloud AI / Gemini / Groq / Firebase AI dependencies
-          if grep -rnIE "(firebase-ai|generativeai|com\.google\.ai|groq|openai|anthropic)" app/build.gradle.kts gradle/libs.versions.toml; then
-            echo "ERROR: Unauthorized cloud or third-party AI dependency detected."
-            exit 1
-          fi
-
-          # 2. Reject destructive Room migration fallbacks
-          if grep -rnI "fallbackToDestructiveMigration" app/src/main/; then
-            echo "ERROR: Destructive Room migration fallback is prohibited."
-            exit 1
-          fi
-
-          # 3. Reject committed keystore / credential artifacts
-          if find . -maxdepth 4 \( -name "*.jks" -o -name "*.keystore" -o -name "google-services.json" \) | grep -q .; then
-            echo "ERROR: Signing keystore or cloud credential file must not be committed."
-            exit 1
-          fi
-
-          # 4. Verify source AndroidManifest declares NO INTERNET permission
-          if grep -q "android.permission.INTERNET" app/src/main/AndroidManifest.xml; then
-            echo "ERROR: INTERNET permission is forbidden in offline-first VYOMYN AI."
-            exit 1
-          fi
-
       - name: Run JVM & Robolectric Unit Tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Run Android Lint
-        run: ./gradlew :app:lintDebug --stacktrace
+      - name: Run Android Lint (Debug & Release)
+        run: ./gradlew :app:lintDebug :app:lintRelease --stacktrace
 
-      - name: Build Debug APK
+      - name: Assemble Debug APK
         run: ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Verify Merged Manifest Contains Zero INTERNET Permission
+      - name: Inspect Packaged APK Permissions & Generate SHA-256
         shell: bash
         run: |
           set -euo pipefail
-          MERGED_MANIFEST="app/build/intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml"
-          test -f "$MERGED_MANIFEST"
-          if grep -q "android.permission.INTERNET" "$MERGED_MANIFEST"; then
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+
+          # Prefer packaged APK inspection via apkanalyzer when installed; also verify merged manifest
+          APKANALYZER="$(command -v apkanalyzer || find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/cmdline-tools" -name apkanalyzer 2>/dev/null | head -n 1 || true)"
+          if [ -n "$APKANALYZER" ]; then
+            PERMS="$("$APKANALYZER" manifest permissions "$APK")"
+            echo "$PERMS"
+            if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
+              echo "ERROR: Packaged APK requests android.permission.INTERNET!"
+              exit 1
+            fi
+          fi
+
+          MERGED="app/build/intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml"
+          test -f "$MERGED"
+          if grep -q "android.permission.INTERNET" "$MERGED"; then
             echo "ERROR: Merged manifest contains android.permission.INTERNET!"
             exit 1
           fi
-          echo "Verified: Merged manifest contains zero android.permission.INTERNET entries."
+
+          (cd app/build/outputs/apk/debug && sha256sum app-debug.apk > app-debug.apk.sha256)
+          cat app/build/outputs/apk/debug/app-debug.apk.sha256
+
+      - name: Upload Sanitized Diagnostics (Always on Failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vyomyn-diagnostics-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-*.html
+            app/build/reports/lint-results-*.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload Verified Test & Lint Reports
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vyomyn-reports-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            app/build/reports/lint-results-debug.xml
+            app/build/reports/lint-results-release.xml
+            app/build/outputs/apk/debug/app-debug.apk.sha256
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish-debug-apk:
+    name: Publish Verified Debug APK
+    needs: [ policy, build-and-verify ]
+    if: success()
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and Checksum Verified Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleDebug --stacktrace
+          cd app/build/outputs/apk/debug
+          test -s app-debug.apk
+          sha256sum app-debug.apk > app-debug.apk.sha256
+
+      - name: Upload Verified Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VYOMYN-AI-debug-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 14

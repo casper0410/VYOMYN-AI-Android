@@ -19,13 +19,21 @@ import com.vyomyn.ai.domain.model.VideoClip
 import java.util.UUID
 import kotlin.math.abs
 
+sealed interface EditResult {
+    data class Applied(val document: ProjectDocument, val notice: String? = null) : EditResult
+    data class Rejected(val reason: String) : EditResult
+}
+
 /**
  * Pure, deterministic, microsecond-precision non-destructive timeline editor engine.
- * Every operation validates bounds, increments project revision, and never modifies source media.
+ * Every operation validates source & timeline bounds via [TimelineTimeMap], increments project
+ * revision, and never modifies source media (Audit E02, E03, E04, E05, E09, E26).
  */
 object TimelineEditorEngine {
 
-    private const val MIN_CLIP_DURATION_US = 100_000L // 100ms
+    const val MIN_CLIP_DURATION_US = TimelineTimeMap.MIN_CLIP_DURATION_US // 100ms unified across engine & UI
+    private const val MERGE_CONTIGUITY_TOLERANCE_US = 50_000L
+    private const val KEYFRAME_SAME_FRAME_THRESHOLD_US = 8_000L // Half of a 60fps frame (Audit E26)
 
     fun packPrimaryTrack(clips: List<VideoClip>): List<VideoClip> {
         val primary = clips.filter { it.trackIndex == 0 }.sortedBy { it.timelineStartUs }
@@ -44,7 +52,7 @@ object TimelineEditorEngine {
         asset: MediaAssetRef,
         trackIndex: Int = 0
     ): ProjectDocument {
-        val duration = asset.durationUs.coerceAtLeast(3_000_000L)
+        val duration = asset.durationUs.coerceAtLeast(MIN_CLIP_DURATION_US)
         val startUs = doc.videoClips
             .filter { it.trackIndex == trackIndex }
             .maxOfOrNull { it.timelineEndUs } ?: 0L
@@ -62,41 +70,73 @@ object TimelineEditorEngine {
         )
     }
 
-    fun splitClipAt(doc: ProjectDocument, clipId: String, playheadUs: Long): ProjectDocument {
-        val target = doc.videoClips.find { it.id == clipId } ?: return doc
+    /**
+     * Splits a clip at [playheadUs] using canonical [TimelineTimeMap] mapping (Audit E02, E09).
+     * Rejects invalid cuts where either the timeline or source interval would fall below [MIN_CLIP_DURATION_US].
+     */
+    fun splitClipAtResult(doc: ProjectDocument, clipId: String, playheadUs: Long): EditResult {
+        val target = doc.videoClips.find { it.id == clipId }
+            ?: return EditResult.Rejected("No selected clip to split.")
+
         if (playheadUs <= target.timelineStartUs + MIN_CLIP_DURATION_US ||
             playheadUs >= target.timelineEndUs - MIN_CLIP_DURATION_US
         ) {
-            return doc
+            return EditResult.Rejected("Move the playhead inside the selected clip (at least 0.1s from its edges) to split.")
         }
 
         val offsetTimelineUs = playheadUs - target.timelineStartUs
-        val sourceSplitUs = if (target.isFreezeFrame) {
-            target.sourceStartUs + offsetTimelineUs
-        } else {
-            (target.sourceStartUs + (offsetTimelineUs * target.effectiveSpeed).toLong())
-                .coerceIn(target.sourceStartUs + MIN_CLIP_DURATION_US, target.sourceEndUs - MIN_CLIP_DURATION_US)
+        val sourceOffsetUs = TimelineTimeMap.editOffsetToSourceOffsetUs(target, offsetTimelineUs)
+        val sourceSplitUs = target.sourceStartUs + sourceOffsetUs
+
+        if (sourceSplitUs <= target.sourceStartUs + MIN_CLIP_DURATION_US ||
+            sourceSplitUs >= target.sourceEndUs - MIN_CLIP_DURATION_US
+        ) {
+            return EditResult.Rejected("Source media interval is too short to split at this playhead position.")
         }
+
+        val uCut = sourceOffsetUs.toDouble() / target.sourceDurationUs.toDouble()
+        val (leftRamp, rightRamp) = TimelineTimeMap.splitSpeedRamp(
+            rampPoints = target.speedRampPoints,
+            constantSpeed = target.speed,
+            uCut = uCut
+        )
+
+        val leftKeyframes = target.keyframes.filter { it.timeOffsetUs < offsetTimelineUs }
+        val rightKeyframes = target.keyframes
+            .filter { it.timeOffsetUs >= offsetTimelineUs }
+            .map { it.copy(id = UUID.randomUUID().toString(), timeOffsetUs = it.timeOffsetUs - offsetTimelineUs) }
 
         val firstHalf = target.copy(
             sourceEndUs = sourceSplitUs,
-            transitionOut = ClipTransition()
+            speedRampPoints = leftRamp,
+            transitionOut = ClipTransition(),
+            fadeOutUs = 0L,
+            keyframes = leftKeyframes
         )
         val secondHalf = target.copy(
             id = UUID.randomUUID().toString(),
             timelineStartUs = firstHalf.timelineEndUs,
             sourceStartUs = sourceSplitUs,
+            speedRampPoints = rightRamp,
             transitionIn = ClipTransition(),
-            keyframes = target.keyframes
-                .filter { it.timeOffsetUs >= offsetTimelineUs }
-                .map { it.copy(timeOffsetUs = it.timeOffsetUs - offsetTimelineUs) }
+            fadeInUs = 0L,
+            keyframes = rightKeyframes
         )
 
         val updated = doc.videoClips.flatMap { clip ->
             if (clip.id == clipId) listOf(firstHalf, secondHalf) else listOf(clip)
         }
-        return doc.bump(videoClips = packPrimaryTrack(updated))
+        return EditResult.Applied(
+            document = doc.bump(videoClips = packPrimaryTrack(updated)),
+            notice = "Clip split cleanly"
+        )
     }
+
+    fun splitClipAt(doc: ProjectDocument, clipId: String, playheadUs: Long): ProjectDocument =
+        when (val res = splitClipAtResult(doc, clipId, playheadUs)) {
+            is EditResult.Applied -> res.document
+            is EditResult.Rejected -> doc
+        }
 
     fun trimClip(
         doc: ProjectDocument,
@@ -108,10 +148,31 @@ object TimelineEditorEngine {
         val assetMaxUs = doc.assets.find { it.id == target.assetId }?.durationUs?.takeIf { it > 0L }
             ?: maxOf(target.sourceEndUs, newSourceEndUs)
         val clampedStart = newSourceStartUs.coerceIn(0L, (assetMaxUs - MIN_CLIP_DURATION_US).coerceAtLeast(0L))
-        val clampedEnd = newSourceEndUs.coerceIn(clampedStart + MIN_CLIP_DURATION_US, assetMaxUs.coerceAtLeast(clampedStart + MIN_CLIP_DURATION_US))
+        val clampedEnd = newSourceEndUs.coerceIn(
+            clampedStart + MIN_CLIP_DURATION_US,
+            assetMaxUs.coerceAtLeast(clampedStart + MIN_CLIP_DURATION_US)
+        )
+
+        val startShiftSourceUs = clampedStart - target.sourceStartUs
+        val startShiftEditUs = if (startShiftSourceUs >= 0L) {
+            TimelineTimeMap.sourceOffsetToEditOffsetUs(target, startShiftSourceUs)
+        } else {
+            -TimelineTimeMap.sourceOffsetToEditOffsetUs(target, -startShiftSourceUs)
+        }
 
         val updated = doc.videoClips.map { clip ->
-            if (clip.id == clipId) clip.copy(sourceStartUs = clampedStart, sourceEndUs = clampedEnd) else clip
+            if (clip.id != clipId) return@map clip
+            val trimmedBase = clip.copy(sourceStartUs = clampedStart, sourceEndUs = clampedEnd)
+            val newDur = trimmedBase.timelineDurationUs
+            val rebasedKeyframes = clip.keyframes.mapNotNull { kf ->
+                val shifted = kf.timeOffsetUs - startShiftEditUs
+                if (shifted in 0L..newDur) kf.copy(timeOffsetUs = shifted) else null
+            }
+            trimmedBase.copy(
+                keyframes = rebasedKeyframes,
+                fadeInUs = clip.fadeInUs.coerceAtMost(newDur / 2L),
+                fadeOutUs = clip.fadeOutUs.coerceAtMost(newDur / 2L)
+            )
         }
         return doc.bump(videoClips = packPrimaryTrack(updated))
     }
@@ -122,7 +183,8 @@ object TimelineEditorEngine {
         val orig = doc.videoClips[idx]
         val clone = orig.copy(
             id = UUID.randomUUID().toString(),
-            timelineStartUs = orig.timelineEndUs
+            timelineStartUs = orig.timelineEndUs,
+            keyframes = orig.keyframes.map { it.copy(id = UUID.randomUUID().toString()) }
         )
         val mutable = doc.videoClips.toMutableList()
         mutable.add(idx + 1, clone)
@@ -133,6 +195,20 @@ object TimelineEditorEngine {
         if (doc.videoClips.none { it.id == clipId }) return doc
         val remaining = doc.videoClips.filterNot { it.id == clipId }
         return doc.bump(videoClips = packPrimaryTrack(remaining))
+    }
+
+    /**
+     * Prunes assets no longer referenced by any clip, audio clip, image overlay, or autoConfig (Audit E05).
+     */
+    fun pruneUnreferencedAssets(doc: ProjectDocument): ProjectDocument {
+        val referenced = buildSet {
+            doc.videoClips.forEach { add(it.assetId) }
+            doc.audioClips.forEach { add(it.assetId) }
+            doc.imageOverlays.forEach { add(it.assetId) }
+            doc.autoConfig.musicAssetId?.let { add(it) }
+        }
+        val filtered = doc.assets.filter { it.id in referenced }
+        return if (filtered.size == doc.assets.size) doc else doc.copy(assets = filtered)
     }
 
     fun reorderClip(doc: ProjectDocument, clipId: String, moveBy: Int): ProjectDocument {
@@ -153,18 +229,51 @@ object TimelineEditorEngine {
         return doc.bump(videoClips = repacked + secondary)
     }
 
-    fun mergeWithNextClip(doc: ProjectDocument, clipId: String): ProjectDocument {
+    /**
+     * Safe non-destructive merge (Audit E04):
+     * Only merges two adjacent primary clips when they share the same asset, are strictly contiguous
+     * in source time (never restoring deleted middle footage!), and have matching speed, geometry,
+     * reverse, and color settings.
+     */
+    fun mergeWithNextClipResult(doc: ProjectDocument, clipId: String): EditResult {
         val primary = doc.videoClips.filter { it.trackIndex == 0 }.sortedBy { it.timelineStartUs }
         val idx = primary.indexOfFirst { it.id == clipId }
-        if (idx < 0 || idx >= primary.lastIndex) return doc
+        if (idx < 0 || idx >= primary.lastIndex) {
+            return EditResult.Rejected("Select a clip that has another clip immediately after it.")
+        }
         val first = primary[idx]
         val second = primary[idx + 1]
-        // True non-destructive merge when both come from the same asset and are contiguous (or combine range)
-        if (first.assetId != second.assetId || first.isFreezeFrame || second.isFreezeFrame) return doc
+        if (first.assetId != second.assetId || first.isFreezeFrame || second.isFreezeFrame) {
+            return EditResult.Rejected("Merge requires adjacent clips from the same source video.")
+        }
+        if (abs(first.sourceEndUs - second.sourceStartUs) > MERGE_CONTIGUITY_TOLERANCE_US) {
+            return EditResult.Rejected("Cannot merge non-contiguous segments (merging would restore deleted footage).")
+        }
+        val compatible = first.isReversed == second.isReversed &&
+            abs(first.speed - second.speed) < 0.01f &&
+            first.speedRampPoints.isEmpty() && second.speedRampPoints.isEmpty() &&
+            first.rotationDegrees == second.rotationDegrees &&
+            first.flipHorizontal == second.flipHorizontal &&
+            first.flipVertical == second.flipVertical &&
+            first.crop == second.crop &&
+            first.colorGrade == second.colorGrade &&
+            first.mask == second.mask &&
+            first.motionEffect == second.motionEffect
+        if (!compatible) {
+            return EditResult.Rejected("Adjacent clips have different speed, crop, color, or effect settings and cannot be losslessly merged.")
+        }
+
+        val firstDur = first.timelineDurationUs
+        val mergedKeyframes = (first.keyframes + second.keyframes.map {
+            it.copy(timeOffsetUs = it.timeOffsetUs + firstDur)
+        }).sortedBy { it.timeOffsetUs }
+
         val merged = first.copy(
-            sourceStartUs = minOf(first.sourceStartUs, second.sourceStartUs),
-            sourceEndUs = maxOf(first.sourceEndUs, second.sourceEndUs),
-            transitionOut = second.transitionOut
+            sourceStartUs = first.sourceStartUs,
+            sourceEndUs = second.sourceEndUs,
+            transitionOut = second.transitionOut,
+            fadeOutUs = second.fadeOutUs,
+            keyframes = mergedKeyframes
         )
         val remaining = doc.videoClips.mapNotNull { clip ->
             when (clip.id) {
@@ -173,8 +282,17 @@ object TimelineEditorEngine {
                 else -> clip
             }
         }
-        return doc.bump(videoClips = packPrimaryTrack(remaining))
+        return EditResult.Applied(
+            document = doc.bump(videoClips = packPrimaryTrack(remaining)),
+            notice = "Adjacent contiguous clips merged"
+        )
     }
+
+    fun mergeWithNextClip(doc: ProjectDocument, clipId: String): ProjectDocument =
+        when (val res = mergeWithNextClipResult(doc, clipId)) {
+            is EditResult.Applied -> res.document
+            is EditResult.Rejected -> doc
+        }
 
     fun insertFreezeFrame(
         doc: ProjectDocument,
@@ -222,10 +340,8 @@ object TimelineEditorEngine {
         }
 
     fun setSpeedRamp(doc: ProjectDocument, clipId: String, points: List<SpeedRampPoint>): ProjectDocument {
-        val sorted = points
-            .map { it.copy(normalizedPosition = it.normalizedPosition.coerceIn(0f, 1f), speed = it.speed.coerceIn(0.25f, 4.0f)) }
-            .sortedBy { it.normalizedPosition }
-        return updateClip(doc, clipId) { it.copy(speedRampPoints = sorted) }
+        val normalized = TimelineTimeMap.normalizeRamp(points)
+        return updateClip(doc, clipId) { it.copy(speedRampPoints = normalized) }
     }
 
     fun rotateClip90(doc: ProjectDocument, clipId: String): ProjectDocument =
@@ -279,10 +395,16 @@ object TimelineEditorEngine {
     fun setTransform(doc: ProjectDocument, clipId: String, transform: LayerTransform): ProjectDocument =
         updateClip(doc, clipId) { it.copy(transform = transform) }
 
+    /**
+     * Upserts a keyframe by stable [TransformKeyframe.id] or same-frame match (< 8 ms),
+     * preserving adjacent 60 fps keyframes 16.67 ms apart (Audit E26).
+     */
     fun upsertKeyframe(doc: ProjectDocument, clipId: String, keyframe: TransformKeyframe): ProjectDocument =
         updateClip(doc, clipId) { clip ->
             val clampedOffset = keyframe.timeOffsetUs.coerceIn(0L, clip.timelineDurationUs)
-            val cleaned = clip.keyframes.filterNot { abs(it.timeOffsetUs - clampedOffset) < 50_000L }
+            val cleaned = clip.keyframes.filterNot {
+                it.id == keyframe.id || abs(it.timeOffsetUs - clampedOffset) < KEYFRAME_SAME_FRAME_THRESHOLD_US
+            }
             clip.copy(keyframes = (cleaned + keyframe.copy(timeOffsetUs = clampedOffset)).sortedBy { it.timeOffsetUs })
         }
 
@@ -373,15 +495,37 @@ object TimelineEditorEngine {
 
     // --- Missing Asset Relinking ---
 
-    fun relinkAsset(doc: ProjectDocument, assetId: String, newUriString: String, managedPath: String? = null): ProjectDocument {
+    fun relinkAsset(
+        doc: ProjectDocument,
+        assetId: String,
+        newUriString: String,
+        managedPath: String? = null,
+        newDurationUs: Long? = null
+    ): ProjectDocument {
         val updatedAssets = doc.assets.map { asset ->
             if (asset.id == assetId) {
-                asset.copy(uriString = newUriString, managedCopyPath = managedPath, isMissing = false)
+                asset.copy(
+                    uriString = newUriString,
+                    managedCopyPath = managedPath,
+                    durationUs = newDurationUs?.takeIf { it > 0L } ?: asset.durationUs,
+                    isMissing = false
+                )
             } else {
                 asset
             }
         }
-        return doc.bump(assets = updatedAssets)
+        val clampedClips = if (newDurationUs != null && newDurationUs > MIN_CLIP_DURATION_US) {
+            doc.videoClips.map { clip ->
+                if (clip.assetId == assetId && !clip.isFreezeFrame) {
+                    val safeEnd = clip.sourceEndUs.coerceAtMost(newDurationUs)
+                    val safeStart = clip.sourceStartUs.coerceAtMost((safeEnd - MIN_CLIP_DURATION_US).coerceAtLeast(0L))
+                    clip.copy(sourceStartUs = safeStart, sourceEndUs = safeEnd.coerceAtLeast(safeStart + MIN_CLIP_DURATION_US))
+                } else clip
+            }
+        } else {
+            doc.videoClips
+        }
+        return doc.bump(assets = updatedAssets, videoClips = packPrimaryTrack(clampedClips))
     }
 
     // --- Magnetic Timeline Snapping ---

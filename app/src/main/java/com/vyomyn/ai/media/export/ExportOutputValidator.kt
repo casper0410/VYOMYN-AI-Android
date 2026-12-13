@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import kotlin.math.abs
 
 data class ExportValidationResult(
     val isValid: Boolean,
@@ -22,16 +23,25 @@ data class ExportValidationResult(
     val height: Int = 0,
     val hasVideoTrack: Boolean = false,
     val hasAudioTrack: Boolean = false,
+    val decodedFrameCheckCount: Int = 0,
     val errorReason: String? = null
 )
 
 /**
- * Validates exported MP4 files before publishing so partial or corrupted temporary files
- * are never exposed as completed exports. Also publishes safely via MediaStore IS_PENDING.
+ * Validates exported MP4 files before publishing so partial, truncated, dimension-mismatched,
+ * audio-missing, or undecodable outputs are never exposed as completed exports (Audit X4, X5).
+ * Also publishes safely via MediaStore IS_PENDING and verifies update row count == 1.
  */
 object ExportOutputValidator {
 
-    suspend fun validateFile(file: File): ExportValidationResult = withContext(Dispatchers.IO) {
+    suspend fun validateFile(
+        file: File,
+        expectedWidth: Int = 0,
+        expectedHeight: Int = 0,
+        expectedDurationUs: Long = 0L,
+        expectAudioTrack: Boolean = false,
+        verifyDecodedFrames: Boolean = true
+    ): ExportValidationResult = withContext(Dispatchers.IO) {
         if (!file.exists() || !file.canRead() || file.length() <= 1024L) {
             return@withContext ExportValidationResult(
                 isValid = false,
@@ -42,8 +52,9 @@ object ExportOutputValidator {
         var hasVideo = false
         var hasAudio = false
         var durationUs = 0L
-        var width = 0
-        var height = 0
+        var rawWidth = 0
+        var rawHeight = 0
+        var rotation = 0
 
         val extractor = MediaExtractor()
         try {
@@ -53,13 +64,19 @@ object ExportOutputValidator {
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
                 if (mime.startsWith("video/")) {
                     hasVideo = true
-                    width = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                    height = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    rawWidth = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                    rawHeight = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    if (fmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                        rotation = fmt.getInteger(MediaFormat.KEY_ROTATION)
+                    }
                     if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
                         durationUs = maxOf(durationUs, fmt.getLong(MediaFormat.KEY_DURATION))
                     }
                 } else if (mime.startsWith("audio/")) {
                     hasAudio = true
+                    if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                        durationUs = maxOf(durationUs, fmt.getLong(MediaFormat.KEY_DURATION))
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -71,18 +88,42 @@ object ExportOutputValidator {
             runCatching { extractor.release() }
         }
 
-        if (durationUs <= 0L) {
-            val retriever = MediaMetadataRetriever()
-            try {
-                retriever.setDataSource(file.absolutePath)
+        var decodedCount = 0
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            if (durationUs <= 0L) {
                 durationUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
-            } catch (_: Throwable) {
-            } finally {
-                runCatching { retriever.release() }
             }
+            if (rotation == 0) {
+                rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            }
+            if (verifyDecodedFrames && hasVideo && durationUs > 0L) {
+                val samplePoints = listOf(
+                    0L,
+                    (durationUs / 2L).coerceAtLeast(0L),
+                    (durationUs - 100_000L).coerceAtLeast(0L)
+                ).distinct()
+                for (pt in samplePoints) {
+                    val bmp = runCatching {
+                        retriever.getFrameAtTime(pt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    }.getOrNull()
+                    if (bmp != null) {
+                        decodedCount++
+                        bmp.recycle()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Retriever may throw on incomplete streams; caught by duration/frame checks below
+        } finally {
+            runCatching { retriever.release() }
         }
 
-        if (!hasVideo || width <= 0 || height <= 0) {
+        val visibleW = if (rotation == 90 || rotation == 270) rawHeight else rawWidth
+        val visibleH = if (rotation == 90 || rotation == 270) rawWidth else rawHeight
+
+        if (!hasVideo || visibleW <= 0 || visibleH <= 0) {
             return@withContext ExportValidationResult(
                 isValid = false,
                 fileSizeBytes = file.length(),
@@ -90,20 +131,88 @@ object ExportOutputValidator {
             )
         }
 
+        if (durationUs <= 0L) {
+            return@withContext ExportValidationResult(
+                isValid = false,
+                fileSizeBytes = file.length(),
+                width = visibleW,
+                height = visibleH,
+                hasVideoTrack = hasVideo,
+                hasAudioTrack = hasAudio,
+                errorReason = "Validated output has zero or invalid duration."
+            )
+        }
+
+        if (expectedWidth > 0 && expectedHeight > 0 && (visibleW != expectedWidth || visibleH != expectedHeight)) {
+            return@withContext ExportValidationResult(
+                isValid = false,
+                fileSizeBytes = file.length(),
+                durationUs = durationUs,
+                width = visibleW,
+                height = visibleH,
+                hasVideoTrack = hasVideo,
+                hasAudioTrack = hasAudio,
+                errorReason = "Exported dimensions (${visibleW}×${visibleH}) do not match requested ${expectedWidth}×${expectedHeight}."
+            )
+        }
+
+        if (expectedDurationUs > 0L) {
+            val toleranceUs = maxOf(750_000L, (expectedDurationUs * 0.15).toLong())
+            if (abs(durationUs - expectedDurationUs) > toleranceUs) {
+                return@withContext ExportValidationResult(
+                    isValid = false,
+                    fileSizeBytes = file.length(),
+                    durationUs = durationUs,
+                    width = visibleW,
+                    height = visibleH,
+                    hasVideoTrack = hasVideo,
+                    hasAudioTrack = hasAudio,
+                    errorReason = "Exported duration (${durationUs / 1000} ms) deviates from timeline duration (${expectedDurationUs / 1000} ms)."
+                )
+            }
+        }
+
+        if (expectAudioTrack && !hasAudio) {
+            return@withContext ExportValidationResult(
+                isValid = false,
+                fileSizeBytes = file.length(),
+                durationUs = durationUs,
+                width = visibleW,
+                height = visibleH,
+                hasVideoTrack = hasVideo,
+                hasAudioTrack = false,
+                errorReason = "Expected audio track is missing from exported MP4."
+            )
+        }
+
+        if (verifyDecodedFrames && decodedCount == 0) {
+            return@withContext ExportValidationResult(
+                isValid = false,
+                fileSizeBytes = file.length(),
+                durationUs = durationUs,
+                width = visibleW,
+                height = visibleH,
+                hasVideoTrack = hasVideo,
+                hasAudioTrack = hasAudio,
+                errorReason = "Exported video frames could not be decoded during playback verification."
+            )
+        }
+
         ExportValidationResult(
             isValid = true,
             fileSizeBytes = file.length(),
             durationUs = durationUs,
-            width = width,
-            height = height,
+            width = visibleW,
+            height = visibleH,
             hasVideoTrack = hasVideo,
-            hasAudioTrack = hasAudio
+            hasAudioTrack = hasAudio,
+            decodedFrameCheckCount = decodedCount
         )
     }
 
     /**
      * Publishes a validated local export into MediaStore (Movies/VYOMYN AI) using IS_PENDING
-     * so incomplete writes are never visible to gallery apps.
+     * and verifies the final `update` call commits cleanly (Audit X5).
      */
     suspend fun saveToGalleryMediaStore(
         context: Context,
@@ -142,7 +251,10 @@ object ExportOutputValidator {
                     val completeValues = ContentValues().apply {
                         put(MediaStore.Video.Media.IS_PENDING, 0)
                     }
-                    resolver.update(uri, completeValues, null, null)
+                    val updatedRows = resolver.update(uri, completeValues, null, null)
+                    if (updatedRows < 1) {
+                        throw IllegalStateException("MediaStore did not finalize IS_PENDING=0 for gallery video.")
+                    }
                 }
                 uri
             } catch (t: Throwable) {

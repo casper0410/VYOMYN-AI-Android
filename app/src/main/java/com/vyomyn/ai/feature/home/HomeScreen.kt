@@ -51,12 +51,12 @@ import com.vyomyn.ai.core.designsystem.obsidianPressable
 import com.vyomyn.ai.data.database.ProjectEntity
 
 /**
- * AUTHORITATIVE Home Screen matching references/01_home_authoritative.png exactly:
- * - Obsidian VYOMYN ΛI wordmark header
- * - Auto Studio & Pro Studio 3D obsidian cards with left orange bar & circular orange chevron
+ * AUTHORITATIVE Home Screen matching 01_home_authoritative.png:
+ * - Obsidian VYOMYN ΛI custom geometric vector wordmark header
+ * - Raised matte-black 3D beveled Auto Studio & Pro Studio cards (zero brown surface wash)
  * - Recent Projects header + See All link
  * - Individual matte obsidian project cards (real stored projects only; honest empty state)
- * - Sculpted Obsidian bottom navigation bar
+ * - Sculpted Obsidian bottom navigation dock
  */
 @Composable
 fun HomeScreen(
@@ -91,12 +91,12 @@ fun HomeScreen(
                         .statusBarsPadding()
                         .testTag("home_screen_list"),
                     contentPadding = PaddingValues(
-                        start = ObsidianDimensions.ScreenHorizontalPadding,
-                        end = ObsidianDimensions.ScreenHorizontalPadding,
-                        top = 12.dp,
+                        start = 18.dp,
+                        end = 18.dp,
+                        top = 14.dp,
                         bottom = 24.dp
                     ),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                     item(key = "brand_header") {
                         ObsidianBrandHeader()
@@ -146,8 +146,9 @@ fun HomeScreen(
                             Text(
                                 text = "Recent Projects",
                                 style = MaterialTheme.typography.headlineSmall.copy(
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 20.sp
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 21.sp,
+                                    letterSpacing = (-0.2).sp
                                 ),
                                 color = ObsidianColors.TextPrimary
                             )
@@ -162,6 +163,7 @@ fun HomeScreen(
                                 Text(
                                     text = "See All",
                                     style = MaterialTheme.typography.titleSmall.copy(
+                                        fontSize = 15.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = ObsidianColors.OrangeCore
                                     )
@@ -176,7 +178,7 @@ fun HomeScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("home_recent_empty_card"),
-                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 22.dp)
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 20.dp)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -191,7 +193,7 @@ fun HomeScreen(
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Text(
                                             text = "No projects yet",
-                                            style = MaterialTheme.typography.titleMedium,
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                                             color = ObsidianColors.TextPrimary
                                         )
                                         Text(
@@ -228,7 +230,7 @@ private fun StudioEntryCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag(testTag),
-        cornerRadius = ObsidianDimensions.HeroCardCorner,
+        cornerRadius = 22.dp,
         accentGlow = true,
         onClick = onClick,
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 22.dp)
@@ -237,11 +239,11 @@ private fun StudioEntryCard(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Left glowing orange vertical pill bar matching 01_home_authoritative.png
+            // Crisp vertical orange pill bar matching 01_home_authoritative.png
             Box(
                 modifier = Modifier
-                    .width(4.dp)
-                    .height(44.dp)
+                    .width(4.5.dp)
+                    .height(48.dp)
                     .clip(RoundedCornerShape(50))
                     .background(
                         Brush.verticalGradient(
@@ -261,21 +263,25 @@ private fun StudioEntryCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.headlineMedium.copy(
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontSize = 23.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.2).sp
                     ),
                     color = ObsidianColors.TextPrimary
                 )
                 Text(
                     text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
-                    color = ObsidianColors.TextSecondary,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Normal
+                    ),
+                    color = Color(0xFF9EA4AE),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             Spacer(modifier = Modifier.width(12.dp))
-            ObsidianCircularChevron(size = 38.dp)
+            ObsidianCircularChevron(size = 36.dp)
         }
     }
 }
@@ -289,7 +295,7 @@ private fun RecentProjectCard(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("recent_project_${project.id}"),
-        cornerRadius = ObsidianDimensions.CardCorner,
+        cornerRadius = 16.dp,
         accentGlow = false,
         onClick = onClick,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
@@ -301,7 +307,7 @@ private fun RecentProjectCard(
             Icon(
                 imageVector = Icons.Outlined.Description,
                 contentDescription = "Project file",
-                tint = ObsidianColors.IconMuted,
+                tint = Color(0xFFB4B9C3),
                 modifier = Modifier.size(26.dp)
             )
             Spacer(modifier = Modifier.width(16.dp))
@@ -311,7 +317,10 @@ private fun RecentProjectCard(
             ) {
                 Text(
                     text = project.name,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontSize = 16.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    ),
                     color = ObsidianColors.TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -324,7 +333,7 @@ private fun RecentProjectCard(
                 }
                 Text(
                     text = meta,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
                     color = if (project.hasMissingAssets) ObsidianColors.StatusWarning else ObsidianColors.TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

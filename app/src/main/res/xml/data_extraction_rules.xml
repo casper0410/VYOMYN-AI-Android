@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
+    <!-- Strictly offline local-first privacy (G1): exclude all app data from cloud backup -->
     <cloud-backup>
-        <exclude domain="file" path="projects_media/" />
-        <exclude domain="file" path="ghost/" />
-        <exclude domain="file" path="exports_temp/" />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="ghost/" />

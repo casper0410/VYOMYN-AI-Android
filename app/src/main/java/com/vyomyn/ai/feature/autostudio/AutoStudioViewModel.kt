@@ -1,10 +1,13 @@
 package com.vyomyn.ai.feature.autostudio
 
 import android.net.Uri
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.CreationExtras
 import com.vyomyn.ai.app.di.AppContainer
-import com.vyomyn.ai.domain.model.AspectRatio
 import com.vyomyn.ai.domain.model.AudioClip
 import com.vyomyn.ai.domain.model.AudioSourceType
 import com.vyomyn.ai.domain.model.AutoStudioConfig
@@ -19,11 +22,16 @@ import com.vyomyn.ai.domain.model.ProjectType
 import com.vyomyn.ai.domain.model.VideoClip
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
 import com.vyomyn.ai.processing.jobs.ActiveExportUiState
+import com.vyomyn.ai.processing.jobs.GlobalRunningExportInfo
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -40,27 +48,80 @@ data class AutoStudioUiState(
     val isImporting: Boolean = false,
     val importError: String? = null,
     val savedProjectId: String? = null,
-    val gallerySaveMessage: String? = null
+    val gallerySaveMessage: String? = null,
+    val statusNotice: String? = null
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AutoStudioViewModel(
-    private val container: AppContainer
+    private val container: AppContainer,
+    private val savedStateHandle: SavedStateHandle
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(AutoStudioUiState())
+    companion object {
+        private const val KEY_DRAFT_PROJECT_ID = "auto_draft_project_id"
+        private const val KEY_STEP = "auto_step"
+
+        fun factory(container: AppContainer): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
+                    return AutoStudioViewModel(container, extras.createSavedStateHandle()) as T
+                }
+            }
+    }
+
+    private val initialDraftId: String = savedStateHandle.get<String>(KEY_DRAFT_PROJECT_ID)
+        ?: UUID.randomUUID().toString().also { savedStateHandle[KEY_DRAFT_PROJECT_ID] = it }
+
+    private val initialStep: Int = savedStateHandle.get<Int>(KEY_STEP)?.coerceIn(1, 4) ?: 1
+
+    private val _uiState = MutableStateFlow(
+        AutoStudioUiState(
+            step = initialStep,
+            draftProjectId = initialDraftId
+        )
+    )
     val uiState: StateFlow<AutoStudioUiState> = _uiState.asStateFlow()
 
     val ghostAvailability: StateFlow<GhostAvailabilityState> =
         container.ghostGateway.availabilityProvider.availability
 
-    val activeExport: StateFlow<ActiveExportUiState> =
-        container.exportCoordinator.activeExport
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ActiveExportUiState())
+    /** Project-scoped export state so Auto Studio only observes its own draft project (Audit C3). */
+    val activeExport: StateFlow<ActiveExportUiState> = _uiState
+        .map { it.savedProjectId ?: it.draftProjectId }
+        .distinctUntilChanged()
+        .flatMapLatest { projectId -> container.exportCoordinator.observeExportForProject(projectId) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ActiveExportUiState(projectId = initialDraftId))
+
+    val globalActiveExport: StateFlow<GlobalRunningExportInfo?> = container.exportCoordinator.globalActiveJob
+
+    val lowBatteryWarning: StateFlow<Boolean> = container.resourcePolicyManager.policy
+        .map { it.lowBatteryWarningRequired }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     init {
         viewModelScope.launch {
             val prefs = container.preferencesRepository.preferences.first()
-            _uiState.update { it.copy(exportSettings = prefs.toDefaultExportSettings()) }
+            // Restore persisted Auto Studio draft if process death occurred mid-flow (Audit G3, H2)
+            val existing = container.projectRepository.loadProjectDocument(initialDraftId)
+            if (existing != null) {
+                val videos = existing.assets.filter { it.kind == MediaAssetKind.VIDEO }
+                val music = existing.assets.firstOrNull { it.id == existing.autoConfig.musicAssetId }
+                    ?: existing.assets.firstOrNull { it.kind == MediaAssetKind.AUDIO }
+                _uiState.update {
+                    it.copy(
+                        selectedVideos = videos,
+                        selectedMusic = music,
+                        style = existing.autoConfig.style,
+                        targetDurationSec = (existing.autoConfig.targetDurationUs / 1_000_000L).toInt().coerceIn(15, 600),
+                        exportSettings = existing.exportSettings,
+                        savedProjectId = existing.id
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(exportSettings = prefs.toDefaultExportSettings()) }
+            }
         }
     }
 
@@ -87,6 +148,7 @@ class AutoStudioViewModel(
                     importError = lastErr
                 )
             }
+            persistIncrementalDraftIfNonEmpty()
         }
     }
 
@@ -97,6 +159,7 @@ class AutoStudioViewModel(
             container.mediaImportManager.importMediaUri(projectId, uri, MediaAssetKind.AUDIO)
                 .onSuccess { asset ->
                     _uiState.update { it.copy(selectedMusic = asset, isImporting = false) }
+                    persistIncrementalDraftIfNonEmpty()
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isImporting = false, importError = err.message) }
@@ -106,12 +169,14 @@ class AutoStudioViewModel(
 
     fun clearMusic() {
         _uiState.update { it.copy(selectedMusic = null) }
+        viewModelScope.launch { persistIncrementalDraftIfNonEmpty() }
     }
 
     fun removeVideo(assetId: String) {
         _uiState.update { state ->
             state.copy(selectedVideos = state.selectedVideos.filterNot { it.id == assetId })
         }
+        viewModelScope.launch { persistIncrementalDraftIfNonEmpty() }
     }
 
     fun moveVideo(index: Int, delta: Int) {
@@ -123,6 +188,7 @@ class AutoStudioViewModel(
             list.add(target, item)
             state.copy(selectedVideos = list)
         }
+        viewModelScope.launch { persistIncrementalDraftIfNonEmpty() }
     }
 
     fun clearAllVideos() {
@@ -131,10 +197,12 @@ class AutoStudioViewModel(
 
     fun setStyle(style: MontageStyle) {
         _uiState.update { it.copy(style = style) }
+        viewModelScope.launch { persistIncrementalDraftIfNonEmpty() }
     }
 
     fun setTargetDurationSec(seconds: Int) {
         _uiState.update { it.copy(targetDurationSec = seconds) }
+        viewModelScope.launch { persistIncrementalDraftIfNonEmpty() }
     }
 
     fun setExportOutput(resolution: ExportResolution, fps: Int) {
@@ -146,23 +214,30 @@ class AutoStudioViewModel(
                 )
             )
         }
+        viewModelScope.launch { persistIncrementalDraftIfNonEmpty() }
     }
 
     fun goToStep(step: Int) {
-        _uiState.update { it.copy(step = step.coerceIn(1, 4)) }
+        val clamped = step.coerceIn(1, 4)
+        savedStateHandle[KEY_STEP] = clamped
+        _uiState.update { it.copy(step = clamped) }
+        viewModelScope.launch { persistIncrementalDraftIfNonEmpty() }
     }
 
     /**
-     * Builds a real shared ProjectDocument from imported clips and Auto Studio config,
-     * saves it durably to Room + snapshot storage, and returns the projectId so it opens seamlessly in Pro Studio.
+     * Builds or updates a real shared ProjectDocument without overwriting manual Pro Studio
+     * timeline edits if the draft was already opened and customized in Pro Studio (Audit G3).
      */
     fun saveDraftAndOpenInPro(onReady: (String) -> Unit) {
         viewModelScope.launch {
-            val doc = buildSharedProjectDocument()
+            val doc = buildOrMergeSharedProjectDocument()
             container.projectRepository.commitProjectNow(doc)
                 .onSuccess { saved ->
                     _uiState.update { it.copy(savedProjectId = saved.id) }
                     onReady(saved.id)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(statusNotice = err.message ?: "Unable to save project draft.") }
                 }
         }
     }
@@ -172,24 +247,76 @@ class AutoStudioViewModel(
      */
     fun startDirectMedia3Export() {
         viewModelScope.launch {
-            val doc = buildSharedProjectDocument()
-            container.projectRepository.commitProjectNow(doc)
-            _uiState.update { it.copy(savedProjectId = doc.id, step = 4) }
-            container.exportCoordinator.startExport(doc)
+            val doc = buildOrMergeSharedProjectDocument()
+            val commitRes = container.projectRepository.commitProjectNow(doc)
+            if (commitRes.isFailure) {
+                _uiState.update { it.copy(statusNotice = commitRes.exceptionOrNull()?.message ?: "Save failed before export") }
+                return@launch
+            }
+            val saved = commitRes.getOrThrow()
+            savedStateHandle[KEY_STEP] = 4
+            _uiState.update { it.copy(savedProjectId = saved.id, step = 4, statusNotice = null) }
+            val jobId = container.exportCoordinator.startExport(saved)
+            if (jobId == null) {
+                _uiState.update { it.copy(statusNotice = "Another project export is already running. Wait for it to finish.") }
+            }
         }
     }
 
     fun cancelExport() {
-        container.exportCoordinator.cancelActiveExport()
+        val projectId = _uiState.value.savedProjectId ?: _uiState.value.draftProjectId
+        container.exportCoordinator.cancelExportForProject(projectId)
     }
 
     fun resetFlow() {
-        container.exportCoordinator.resetExportUiState()
-        _uiState.value = AutoStudioUiState()
+        val oldId = _uiState.value.savedProjectId ?: _uiState.value.draftProjectId
+        container.exportCoordinator.resetExportUiStateForProject(oldId)
+        val freshId = UUID.randomUUID().toString()
+        savedStateHandle[KEY_DRAFT_PROJECT_ID] = freshId
+        savedStateHandle[KEY_STEP] = 1
+        _uiState.value = AutoStudioUiState(draftProjectId = freshId, step = 1)
     }
 
-    private suspend fun buildSharedProjectDocument(): ProjectDocument {
+    private suspend fun persistIncrementalDraftIfNonEmpty() {
+        if (_uiState.value.selectedVideos.isEmpty()) return
+        val doc = buildOrMergeSharedProjectDocument()
+        container.projectRepository.commitProjectNow(doc).onSuccess { saved ->
+            _uiState.update { it.copy(savedProjectId = saved.id) }
+        }
+    }
+
+    private suspend fun buildOrMergeSharedProjectDocument(): ProjectDocument {
         val s = _uiState.value
+        val existing = container.projectRepository.loadProjectDocument(s.draftProjectId)
+        val hasProManualCustomizations = existing != null && (
+            existing.textOverlays.isNotEmpty() ||
+                existing.imageOverlays.isNotEmpty() ||
+                existing.beatMarkers.isNotEmpty() ||
+                existing.videoClips.any {
+                    !it.colorGrade.isNeutral || it.keyframes.isNotEmpty() ||
+                        it.speed != 1f || it.speedRampPoints.isNotEmpty() ||
+                        it.transitionIn.type != com.vyomyn.ai.domain.model.TransitionType.NONE
+                }
+            )
+
+        val autoConfig = AutoStudioConfig(
+            style = s.style,
+            targetDurationUs = s.targetDurationSec * 1_000_000L,
+            musicAssetId = s.selectedMusic?.id,
+            musicLabel = s.selectedMusic?.displayName ?: "No Music"
+        )
+
+        // If user already edited this project in Pro Studio, preserve their Pro timeline layers! (Audit G3)
+        if (hasProManualCustomizations && existing != null) {
+            return existing.copy(
+                autoConfig = autoConfig,
+                exportSettings = s.exportSettings,
+                aspectRatio = s.exportSettings.aspectRatio,
+                revision = existing.revision + 1L,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        }
+
         val allAssets = buildList {
             addAll(s.selectedVideos)
             s.selectedMusic?.let { add(it) }
@@ -221,7 +348,7 @@ class AutoStudioViewModel(
             )
         }.orEmpty()
 
-        val coverThumb = s.selectedVideos.firstOrNull()?.let { first ->
+        val coverThumb = existing?.thumbnailPath ?: s.selectedVideos.firstOrNull()?.let { first ->
             container.mediaImportManager.saveProjectCoverThumbnail(s.draftProjectId, first)
         }
 
@@ -229,19 +356,19 @@ class AutoStudioViewModel(
             ?: "Montage"
         return ProjectDocument(
             id = s.draftProjectId,
-            name = "$nameBase ${s.style.label}",
+            name = existing?.name ?: "$nameBase ${s.style.label}",
             type = ProjectType.MONTAGE,
             status = ProjectStatus.DRAFT,
+            folderName = existing?.folderName,
+            createdAtMs = existing?.createdAtMs ?: System.currentTimeMillis(),
+            updatedAtMs = System.currentTimeMillis(),
+            revision = (existing?.revision ?: 0L) + 1L,
+            commitSeq = existing?.commitSeq ?: 1L,
             aspectRatio = s.exportSettings.aspectRatio,
             assets = allAssets,
             videoClips = clips,
             audioClips = audioClips,
-            autoConfig = AutoStudioConfig(
-                style = s.style,
-                targetDurationUs = s.targetDurationSec * 1_000_000L,
-                musicAssetId = s.selectedMusic?.id,
-                musicLabel = s.selectedMusic?.displayName ?: "No Music"
-            ),
+            autoConfig = autoConfig,
             exportSettings = s.exportSettings,
             thumbnailPath = coverThumb
         )

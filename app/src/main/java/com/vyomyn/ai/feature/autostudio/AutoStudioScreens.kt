@@ -1,6 +1,9 @@
 package com.vyomyn.ai.feature.autostudio
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,6 +16,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -53,6 +58,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,7 +79,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import com.vyomyn.ai.core.common.FormatUtils
 import com.vyomyn.ai.core.designsystem.ObsidianCard
 import com.vyomyn.ai.core.designsystem.ObsidianClapperboardArt
@@ -84,6 +95,7 @@ import com.vyomyn.ai.core.designsystem.ObsidianPrimaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianScreenBackground
 import com.vyomyn.ai.core.designsystem.ObsidianSecondaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianTopBar
+import com.vyomyn.ai.core.designsystem.obsidianPressable
 import com.vyomyn.ai.domain.model.ExportResolution
 import com.vyomyn.ai.domain.model.MontageStyle
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
@@ -124,7 +136,7 @@ fun AutoStudioLandingScreen(
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = "Auto Studio",
-                    style = MaterialTheme.typography.headlineMedium.copy(fontSize = 26.sp),
+                    style = MaterialTheme.typography.headlineMedium.copy(fontSize = 26.sp, fontWeight = FontWeight.Bold),
                     color = ObsidianColors.TextPrimary
                 )
                 Spacer(modifier = Modifier.height(6.dp))
@@ -204,7 +216,7 @@ fun AutoStudioLandingScreen(
 
 /**
  * 4-Step Auto Studio Workflow matching 02_auto_and_pro_studios.png:
- * Step 1: Import Media -> Step 2: Configure Montage -> Step 3: Process & Highlight Review (truthful GHOST check) -> Step 4: Export Complete.
+ * Step 1: Import Media -> Step 2: Configure Montage -> Step 3: Process & Highlight Review (truthful GHOST check) -> Step 4: Export Complete with real playable preview.
  */
 @Composable
 fun AutoStudioWorkflowScreen(
@@ -217,6 +229,9 @@ fun AutoStudioWorkflowScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val ghostAvailability by viewModel.ghostAvailability.collectAsStateWithLifecycle()
     val activeExport by viewModel.activeExport.collectAsStateWithLifecycle()
+    val lowBatteryWarning by viewModel.lowBatteryWarning.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var showLowBatteryConfirm by remember { mutableStateOf(false) }
 
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 12)
@@ -234,6 +249,27 @@ fun AutoStudioWorkflowScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         uri?.let { viewModel.importMusicUri(it) }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.startDirectMedia3Export()
+    }
+
+    val launchExportWithGuards: () -> Unit = {
+        if (lowBatteryWarning && !showLowBatteryConfirm) {
+            showLowBatteryConfirm = true
+        } else {
+            showLowBatteryConfirm = false
+            val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            if (needsNotifPerm) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                viewModel.startDirectMedia3Export()
+            }
+        }
     }
 
     ObsidianScreenBackground {
@@ -287,18 +323,20 @@ fun AutoStudioWorkflowScreen(
                 3 -> AutoStepProcessAndReview(
                     state = state,
                     ghostAvailability = ghostAvailability,
+                    showLowBatteryConfirm = showLowBatteryConfirm,
+                    onDismissLowBattery = { showLowBatteryConfirm = false },
                     onMoveClip = viewModel::moveVideo,
                     onRemoveClip = viewModel::removeVideo,
                     onOpenGhostManagement = onOpenGhostManagement,
                     onOpenInProStudio = { viewModel.saveDraftAndOpenInPro(onOpenInProStudio) },
-                    onDirectExport = { viewModel.startDirectMedia3Export() },
+                    onDirectExport = launchExportWithGuards,
                     modifier = Modifier.weight(1f)
                 )
                 4 -> AutoStepExport(
                     state = state,
                     exportState = activeExport,
                     onCancel = viewModel::cancelExport,
-                    onRetry = { viewModel.startDirectMedia3Export() },
+                    onRetry = launchExportWithGuards,
                     onOpenProjects = onOpenProjects,
                     onOpenInPro = { state.savedProjectId?.let(onOpenInProStudio) },
                     modifier = Modifier.weight(1f)
@@ -329,7 +367,7 @@ private fun AutoStudioStepper(currentStep: Int) {
                         .background(
                             when {
                                 isActive -> ObsidianColors.OrangeCore
-                                isCompleted -> Color(0xFF2C1B0F)
+                                isCompleted -> Color(0xFF231D18)
                                 else -> ObsidianColors.SurfaceCardMid
                             }
                         )
@@ -471,13 +509,18 @@ private fun AutoStepImport(
                 color = ObsidianColors.TextPrimary
             )
             if (state.selectedVideos.isNotEmpty()) {
-                Text(
-                    text = "Clear All",
-                    style = MaterialTheme.typography.labelLarge.copy(color = ObsidianColors.OrangeCore),
+                Box(
                     modifier = Modifier
-                        .padding(4.dp)
-                        .let { mod -> mod }
-                )
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .obsidianPressable(onClick = onClearAll)
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Clear All",
+                        style = MaterialTheme.typography.labelLarge.copy(color = ObsidianColors.OrangeCore)
+                    )
+                }
             }
         }
 
@@ -488,7 +531,7 @@ private fun AutoStepImport(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             itemsIndexed(state.selectedVideos, key = { _, item -> item.id }) { _, asset ->
-                ObsidianCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
+                ObsidianCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -505,7 +548,7 @@ private fun AutoStepImport(
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
-                        IconButton(onClick = { onRemoveVideo(asset.id) }) {
+                        IconButton(onClick = { onRemoveVideo(asset.id) }, modifier = Modifier.size(48.dp)) {
                             Icon(
                                 imageVector = Icons.Outlined.Close,
                                 contentDescription = "Remove clip",
@@ -517,16 +560,6 @@ private fun AutoStepImport(
             }
         }
 
-        if (state.selectedVideos.isNotEmpty()) {
-            ObsidianSecondaryButton(
-                text = "Clear All Clips",
-                onClick = onClearAll,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp)
-            )
-        }
-
         ObsidianPrimaryButton(
             text = "Next",
             onClick = onNext,
@@ -534,7 +567,7 @@ private fun AutoStepImport(
             testTag = "auto_step1_next",
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 16.dp),
+                .padding(top = 8.dp, bottom = 16.dp),
             trailingContent = {
                 Icon(Icons.AutoMirrored.Outlined.ArrowForward, contentDescription = null, tint = ObsidianColors.TextPrimary)
             }
@@ -643,7 +676,7 @@ private fun AutoStepConfigure(
                             }
                         }
                         if (state.selectedMusic != null) {
-                            IconButton(onClick = onClearMusic) {
+                            IconButton(onClick = onClearMusic, modifier = Modifier.size(48.dp)) {
                                 Icon(Icons.Outlined.Close, contentDescription = "Remove music", tint = ObsidianColors.IconMuted)
                             }
                         }
@@ -701,6 +734,8 @@ private fun AutoStepConfigure(
 private fun AutoStepProcessAndReview(
     state: AutoStudioUiState,
     ghostAvailability: GhostAvailabilityState,
+    showLowBatteryConfirm: Boolean,
+    onDismissLowBattery: () -> Unit,
     onMoveClip: (Int, Int) -> Unit,
     onRemoveClip: (String) -> Unit,
     onOpenGhostManagement: () -> Unit,
@@ -709,7 +744,6 @@ private fun AutoStepProcessAndReview(
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
-        // Truthful GHOST availability status — never simulates fake AI detections or progress
         ObsidianCard(
             modifier = Modifier
                 .fillMaxWidth()
@@ -756,6 +790,28 @@ private fun AutoStepProcessAndReview(
             }
         }
 
+        if (showLowBatteryConfirm) {
+            Spacer(modifier = Modifier.height(10.dp))
+            ObsidianCard(modifier = Modifier.fillMaxWidth(), accentGlow = true) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Low Battery Warning (< 15% Unplugged)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ObsidianColors.StatusWarning
+                    )
+                    Text(
+                        text = "Continue hardware export on low battery?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ObsidianColors.TextSecondary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ObsidianSecondaryButton("Cancel", onClick = onDismissLowBattery, modifier = Modifier.weight(1f))
+                        ObsidianPrimaryButton("Export Anyway", onClick = onDirectExport, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(14.dp))
         Text(
             text = "Clip Order & Review (${state.selectedVideos.size})",
@@ -768,7 +824,7 @@ private fun AutoStepProcessAndReview(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             itemsIndexed(state.selectedVideos, key = { _, item -> item.id }) { idx, clip ->
-                ObsidianCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+                ObsidianCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -791,13 +847,13 @@ private fun AutoStepProcessAndReview(
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
-                        IconButton(onClick = { onMoveClip(idx, -1) }, enabled = idx > 0) {
+                        IconButton(onClick = { onMoveClip(idx, -1) }, enabled = idx > 0, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = "Move clip up", tint = ObsidianColors.IconPrimary)
                         }
-                        IconButton(onClick = { onMoveClip(idx, 1) }, enabled = idx < state.selectedVideos.lastIndex) {
+                        IconButton(onClick = { onMoveClip(idx, 1) }, enabled = idx < state.selectedVideos.lastIndex, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Move clip down", tint = ObsidianColors.IconPrimary)
                         }
-                        IconButton(onClick = { onRemoveClip(clip.id) }) {
+                        IconButton(onClick = { onRemoveClip(clip.id) }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Outlined.Close, contentDescription = "Remove clip", tint = ObsidianColors.IconMuted)
                         }
                     }
@@ -839,6 +895,7 @@ private fun AutoStepExport(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var savedGalleryMsg by remember { mutableStateOf<String?>(null) }
+    var shareErrorMsg by remember { mutableStateOf<String?>(null) }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -890,21 +947,60 @@ private fun AutoStepExport(
                     .padding(bottom = 16.dp)
             )
         } else if (exportState.state == "COMPLETED" && exportState.outputPath != null) {
-            Spacer(modifier = Modifier.height(16.dp))
+            val completedFile = File(exportState.outputPath)
+            val previewPlayer = remember(context, exportState.outputPath) {
+                if (completedFile.exists()) {
+                    runCatching {
+                        ExoPlayer.Builder(context).build().apply {
+                            setMediaItem(MediaItem.fromUri(Uri.fromFile(completedFile)))
+                            prepare()
+                            playWhenReady = false
+                        }
+                    }.getOrNull()
+                } else null
+            }
+            DisposableEffect(previewPlayer) {
+                onDispose { previewPlayer?.release() }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
             Box(
                 modifier = Modifier
-                    .size(64.dp)
+                    .size(54.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF1E130B))
+                    .background(Color(0xFF1F1915))
                     .border(2.dp, ObsidianColors.OrangeCore, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Outlined.Check, contentDescription = "Export complete", tint = ObsidianColors.OrangeBright, modifier = Modifier.size(32.dp))
+                Icon(Icons.Outlined.Check, contentDescription = "Export complete", tint = ObsidianColors.OrangeBright, modifier = Modifier.size(28.dp))
             }
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             Text("Export Complete!", style = MaterialTheme.typography.headlineSmall)
             Text("Your montage has been validated and saved.", style = MaterialTheme.typography.bodyMedium)
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (previewPlayer != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.Black)
+                        .border(1.dp, ObsidianColors.BevelMid, RoundedCornerShape(14.dp))
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                useController = true
+                                player = previewPlayer
+                            }
+                        },
+                        update = { pv -> pv.player = previewPlayer },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
 
             ObsidianCard(modifier = Modifier.fillMaxWidth()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -916,8 +1012,12 @@ private fun AutoStepExport(
             }
 
             savedGalleryMsg?.let { msg ->
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(msg, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.StatusSuccess)
+            }
+            shareErrorMsg?.let { msg ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(msg, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.StatusError)
             }
 
             Spacer(modifier = Modifier.weight(1f))
@@ -930,7 +1030,10 @@ private fun AutoStepExport(
             ) {
                 ObsidianSecondaryButton(
                     text = "Share",
-                    onClick = { FormatUtils.shareExportedVideo(context, exportState.outputPath, "VYOMYN Montage") },
+                    onClick = {
+                        val res = FormatUtils.shareExportedVideo(context, exportState.outputPath, "VYOMYN Montage")
+                        shareErrorMsg = if (res.isFailure) res.exceptionOrNull()?.message else null
+                    },
                     modifier = Modifier.weight(1f),
                     leadingContent = { Icon(Icons.Outlined.Share, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp)) }
                 )
@@ -940,7 +1043,7 @@ private fun AutoStepExport(
                         scope.launch {
                             val res = ExportOutputValidator.saveToGalleryMediaStore(
                                 context,
-                                File(exportState.outputPath),
+                                completedFile,
                                 "VYOMYN_Montage"
                             )
                             savedGalleryMsg = if (res.isSuccess) "Saved to Movies/VYOMYN AI" else "Save failed: ${res.exceptionOrNull()?.message}"

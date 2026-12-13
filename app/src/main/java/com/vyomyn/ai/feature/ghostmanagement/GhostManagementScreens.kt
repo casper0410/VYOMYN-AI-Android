@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.GpsFixed
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Layers
@@ -51,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vyomyn.ai.app.di.AppContainer
+import com.vyomyn.ai.core.common.FormatUtils
 import com.vyomyn.ai.core.designsystem.GhostHoodEmblem
 import com.vyomyn.ai.core.designsystem.ObsidianCard
 import com.vyomyn.ai.core.designsystem.ObsidianColors
@@ -117,7 +119,6 @@ fun GhostEngineScreen(
                     }
                 }
 
-                // 4 Architectural Pillar Tiles matching 04_settings_ghost.png
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -135,7 +136,6 @@ fun GhostEngineScreen(
                     }
                 }
 
-                // Truthful Installed Models Container
                 item {
                     ObsidianCard(
                         modifier = Modifier.fillMaxWidth().testTag("ghost_installed_models_card"),
@@ -151,11 +151,16 @@ fun GhostEngineScreen(
                                     text = "Verified Installed Models (${assets.size})",
                                     style = MaterialTheme.typography.titleMedium
                                 )
+                                val isReady = availability is GhostAvailabilityState.Available
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(Color(0x28F5A623))
-                                        .border(1.dp, ObsidianColors.StatusWarning.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                                        .background(if (isReady) Color(0x282CC567) else Color(0x28F5A623))
+                                        .border(
+                                            1.dp,
+                                            (if (isReady) ObsidianColors.StatusSuccess else ObsidianColors.StatusWarning).copy(alpha = 0.6f),
+                                            RoundedCornerShape(8.dp)
+                                        )
                                         .padding(horizontal = 8.dp, vertical = 3.dp)
                                 ) {
                                     Text(
@@ -166,7 +171,7 @@ fun GhostEngineScreen(
                                             GhostAvailabilityState.Checking -> "Scanning"
                                         },
                                         style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.2.sp),
-                                        color = ObsidianColors.StatusWarning
+                                        color = if (isReady) ObsidianColors.StatusSuccess else ObsidianColors.StatusWarning
                                     )
                                 }
                             }
@@ -207,7 +212,6 @@ fun GhostEngineScreen(
                 }
             }
 
-            // Genuine local rescan button (NO fake cloud update/training control!)
             ObsidianPrimaryButton(
                 text = "Refresh Local Engine Scan",
                 onClick = {
@@ -300,7 +304,7 @@ fun GhostModelManagementScreen(
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(RoundedCornerShape(12.dp))
-                                    .background(Color(0xFF1F160F))
+                                    .background(Color(0xFF1F1915))
                                     .border(1.dp, ObsidianColors.OrangeBorderSoft, RoundedCornerShape(12.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -341,7 +345,8 @@ fun GhostModelManagementScreen(
 }
 
 /**
- * GHOST Model Details Screen matching 04_settings_ghost.png Panel 4 without fake Retrain or solid-orange Set Active buttons.
+ * GHOST Model Details Screen matching 04_settings_ghost.png Panel 4.
+ * Driven strictly from live GhostEngineGateway availability & inspectedAssets (G2) — zero hardcoded status/version strings.
  */
 @Composable
 fun GhostModelDetailsScreen(
@@ -349,8 +354,16 @@ fun GhostModelDetailsScreen(
     container: AppContainer,
     onBack: () -> Unit
 ) {
+    val availability by container.ghostGateway.availabilityProvider.availability.collectAsStateWithLifecycle()
+    val inspectedAssets by container.ghostGateway.assetManager.inspectedAssets.collectAsStateWithLifecycle()
     val verifiedCaps by container.ghostGateway.capabilityProvider.verifiedCapabilities.collectAsStateWithLifecycle()
+
     val capsForModule = GhostCapability.entries.filter { it.category == category }
+    val matchingAssets = inspectedAssets.filter { it.category == category }
+    val moduleVerified = capsForModule.any { it in verifiedCaps } && availability is GhostAvailabilityState.Available
+    val totalModuleBytes = matchingAssets.sumOf { it.sizeBytes }
+    val runtimeVersion = (availability as? GhostAvailabilityState.Available)?.runtimeVersion ?: "None"
+
     val title = when (category) {
         GhostModuleCategory.VISION -> "Gameplay Vision"
         GhostModuleCategory.EDIT -> "Edit & Montage"
@@ -378,17 +391,27 @@ fun GhostModelDetailsScreen(
                     ObsidianCard(modifier = Modifier.fillMaxWidth(), accentGlow = true) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(title, style = MaterialTheme.typography.titleLarge)
+                            val statusText = when (val a = availability) {
+                                is GhostAvailabilityState.Available -> if (moduleVerified) {
+                                    "Status: Verified Active (${a.runtimeVersion})"
+                                } else {
+                                    "Status: Runtime installed, module not active"
+                                }
+                                is GhostAvailabilityState.Incompatible -> "Status: Incompatible (${a.reason})"
+                                is GhostAvailabilityState.Unavailable -> "Status: Not Installed (${a.reason})"
+                                GhostAvailabilityState.Checking -> "Status: Inspecting local GHOST storage..."
+                            }
                             Text(
-                                text = "Status: Not Installed (Awaiting independent GHOST runtime package)",
+                                text = statusText,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = ObsidianColors.StatusWarning
+                                color = if (moduleVerified) ObsidianColors.StatusSuccess else ObsidianColors.StatusWarning
                             )
                         }
                     }
                 }
 
                 item {
-                    Text("Planned Capabilities", style = MaterialTheme.typography.titleMedium)
+                    Text("Capabilities", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(6.dp))
                     ObsidianCard(modifier = Modifier.fillMaxWidth()) {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -400,7 +423,7 @@ fun GhostModelDetailsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Outlined.WarningAmber,
+                                        imageVector = if (active) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
                                         contentDescription = null,
                                         tint = if (active) ObsidianColors.StatusSuccess else ObsidianColors.TextMuted,
                                         modifier = Modifier.size(18.dp)
@@ -408,7 +431,7 @@ fun GhostModelDetailsScreen(
                                     Column {
                                         Text(cap.displayName, style = MaterialTheme.typography.titleSmall)
                                         Text(
-                                            text = if (active) "Verified by runtime" else "${cap.description} (Pending GHOST runtime)",
+                                            text = if (active) "Verified by local GHOST runtime" else "${cap.description} (Pending GHOST runtime)",
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }
@@ -423,9 +446,15 @@ fun GhostModelDetailsScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                     ObsidianCard(modifier = Modifier.fillMaxWidth()) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            InfoLine("Installed Version", "None")
-                            InfoLine("Package Size", "0 B (Not Installed)")
-                            InfoLine("Runtime Contract", "Pending GHOST Team Delivery")
+                            InfoLine("Installed Version", runtimeVersion)
+                            InfoLine(
+                                "Package Size",
+                                if (totalModuleBytes > 0L) FormatUtils.formatFileSize(totalModuleBytes) else "0 B (Not Installed)"
+                            )
+                            InfoLine(
+                                "Verified Artifacts",
+                                "${matchingAssets.size} file(s)"
+                            )
                             InfoLine("Execution Policy", "Strictly Offline On-Device Only")
                         }
                     }

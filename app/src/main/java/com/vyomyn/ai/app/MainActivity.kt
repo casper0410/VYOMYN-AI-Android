@@ -35,7 +35,12 @@ class MainActivity : ComponentActivity() {
             val policySnapshot by appContainer.resourcePolicyManager.policy.collectAsStateWithLifecycle()
 
             // Automatically apply adaptive refresh rate hints (up to 144 Hz) from ResourcePolicyManager
-            LaunchedEffect(policySnapshot.targetUiRefreshRateHz, policySnapshot.activeUiWorkload) {
+            LaunchedEffect(
+                policySnapshot.targetUiRefreshRateHz,
+                policySnapshot.activeUiWorkload,
+                policySnapshot.thermalTier,
+                policySnapshot.batteryLevelPercent
+            ) {
                 AdaptiveRefreshRateController.applyPolicyToWindow(
                     activity = this@MainActivity,
                     rootView = window.decorView,
