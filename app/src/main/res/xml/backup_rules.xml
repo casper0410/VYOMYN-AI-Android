@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="projects_media/" />
+    <exclude domain="file" path="ghost/" />
+    <exclude domain="file" path="exports_temp/" />
+</full-backup-content>

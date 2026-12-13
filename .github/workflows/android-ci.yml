@@ -1,0 +1,83 @@
+name: VYOMYN AI Android CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vyomyn-android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Policy Checks, Unit Tests, Lint & Debug Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Policy Guard — Offline-First, No Third-Party AI, No Destructive Room Migrations, No Secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1. Reject unauthorized cloud AI / Gemini / Groq / Firebase AI dependencies
+          if grep -rnIE "(firebase-ai|generativeai|com\.google\.ai|groq|openai|anthropic)" app/build.gradle.kts gradle/libs.versions.toml; then
+            echo "ERROR: Unauthorized cloud or third-party AI dependency detected."
+            exit 1
+          fi
+
+          # 2. Reject destructive Room migration fallbacks
+          if grep -rnI "fallbackToDestructiveMigration" app/src/main/; then
+            echo "ERROR: Destructive Room migration fallback is prohibited."
+            exit 1
+          fi
+
+          # 3. Reject committed keystore / credential artifacts
+          if find . -maxdepth 4 \( -name "*.jks" -o -name "*.keystore" -o -name "google-services.json" \) | grep -q .; then
+            echo "ERROR: Signing keystore or cloud credential file must not be committed."
+            exit 1
+          fi
+
+          # 4. Verify source AndroidManifest declares NO INTERNET permission
+          if grep -q "android.permission.INTERNET" app/src/main/AndroidManifest.xml; then
+            echo "ERROR: INTERNET permission is forbidden in offline-first VYOMYN AI."
+            exit 1
+          fi
+
+      - name: Run JVM & Robolectric Unit Tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Run Android Lint
+        run: ./gradlew :app:lintDebug --stacktrace
+
+      - name: Build Debug APK
+        run: ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Verify Merged Manifest Contains Zero INTERNET Permission
+        shell: bash
+        run: |
+          set -euo pipefail
+          MERGED_MANIFEST="app/build/intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml"
+          test -f "$MERGED_MANIFEST"
+          if grep -q "android.permission.INTERNET" "$MERGED_MANIFEST"; then
+            echo "ERROR: Merged manifest contains android.permission.INTERNET!"
+            exit 1
+          fi
+          echo "Verified: Merged manifest contains zero android.permission.INTERNET entries."

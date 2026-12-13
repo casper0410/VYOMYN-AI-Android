@@ -1,0 +1,6 @@
+{
+  "name": "VYOMYN AI",
+  "description": "Offline-first native Android video editing studio with Obsidian 3D design system, hardware-accelerated Media3 editing/export pipeline, adaptive refresh up to 144 Hz, and isolated GHOST Intelligence engine boundaries.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

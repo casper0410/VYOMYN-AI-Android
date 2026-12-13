@@ -1,0 +1,3 @@
+-keepattributes *Annotation*, InnerClasses
+-keep class com.vyomyn.ai.domain.model.** { *; }
+-keep class com.vyomyn.ai.app.navigation.** { *; }

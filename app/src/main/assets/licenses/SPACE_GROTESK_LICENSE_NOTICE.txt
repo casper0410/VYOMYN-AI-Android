@@ -1,0 +1,9 @@
+VYOMYN AI — Bundled Typography Attribution
+
+Font Family: Space Grotesk
+Designer: Florian Karsten (Karsten Type Foundry)
+License: SIL Open Font License, Version 1.1 (OFL-1.1)
+Bundled Resource: app/src/main/res/font/space_grotesk.ttf
+
+Space Grotesk is distributed locally inside this application under the SIL Open Font License 1.1 for offline-first rendering without external font downloads.
+Full license text reference: https://openfontlicense.org/open-font-license-official-text/

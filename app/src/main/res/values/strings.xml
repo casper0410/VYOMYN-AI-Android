@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VYOMYN AI</string>
+    <string name="brand_obsidian">OBSIDIAN</string>
+    <string name="brand_vyomyn">VYOMYN</string>
+    <string name="brand_ai">AI</string>
+    <string name="brand_subtitle">On-Device AI Video Studio</string>
+    <string name="brand_powered_by">POWERED BY</string>
+    <string name="brand_ghost">GHOST</string>
+    <string name="brand_ghost_subtitle">VYOMYN INTELLIGENCE ENGINE</string>
+
+    <string name="nav_studio">Studio</string>
+    <string name="nav_projects">Projects</string>
+    <string name="nav_settings">Settings</string>
+
+    <string name="home_auto_studio">Auto Studio</string>
+    <string name="home_auto_subtitle">AI Edit • One-Tap • Ready to Export</string>
+    <string name="home_pro_studio">Pro Studio</string>
+    <string name="home_pro_subtitle">Full Control • Advanced Tools • Precision</string>
+    <string name="home_recent_projects">Recent Projects</string>
+    <string name="home_see_all">See All</string>
+    <string name="home_no_projects_title">No Projects Yet</string>
+    <string name="home_no_projects_body">Import gameplay clips in Auto Studio or create a precision edit in Pro Studio.</string>
+
+    <string name="export_channel_name">Video Exports</string>
+    <string name="export_channel_desc">Shows live progress and cancellation controls for local video exports.</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_back">Navigate back</string>
+    <string name="action_more_options">More options</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_duplicate">Duplicate</string>
+    <string name="action_share">Share</string>
+    <string name="action_export">Export</string>
+    <string name="action_save">Save</string>
+</resources>

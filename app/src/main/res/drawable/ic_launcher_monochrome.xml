@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Adaptive Monochrome V emblem matching 05_splash_icon_launch.png Mono variant -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M24,33 L36.5,33 L54,63 L71.5,33 L84,33 L54,82 Z M32.5,38 L54,74.2 L75.5,38 L71.5,38 L54,68.2 L36.5,38 Z" />
+</vector>
