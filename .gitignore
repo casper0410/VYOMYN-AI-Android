@@ -33,3 +33,9 @@ google-services.json
 
 # Android Profiling
 *.hprof
+
+# Always track Room schema history JSON files
+!app/schemas/
+!app/schemas/**
+!app/schemas/**/*.json
+
