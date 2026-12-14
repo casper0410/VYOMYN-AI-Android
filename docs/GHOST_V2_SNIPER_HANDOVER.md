@@ -1,6 +1,6 @@
 # GHOST v2 sniper replay handover
 
-This checkpoint continues `integration/ghost-v2` from `ab41af496c33df3c450efed486f01baf122e247b`. Replay footage and derived pixel and audio files are private workspace inputs. Both complete MP4 downloads matched their Drive SHA-256 checksums. The uploaded ZIP supplied 32 short WAV excerpts and their timing diagnostics.
+The implementation checkpoint is `13b64859efd57e202d92723728568acb0ec43069` on `integration/ghost-v2`, based on `ab41af496c33df3c450efed486f01baf122e247b`. Replay footage and derived pixel and audio files are private workspace inputs. Both complete MP4 downloads matched their Drive SHA-256 checksums. The uploaded ZIP supplied 32 short WAV excerpts and their timing diagnostics.
 
 ## Completed changes
 
@@ -22,12 +22,17 @@ For HP event 4, the acoustic attack was at 42.9545 s, local recoil at 43.015711 
 
 The DSP host probe used the measured HP impact and a synthetic 120 BPM pulse soundtrack. The accepted cue was 15.1 ms from the impact on the output clock. The independently measured onset in the arranged PCM was 4.9 ms from the impact. Source replay timing was preserved. This fixture measures host PCM timing for one impact.
 
+### Full SnD replay
+
+- The lock evaluated all **32,971 display frames** over **276.091 s**. The calibrated name matched **22,793 frames** across four runs covering **190.343 s**. Across 550 keyframe crops sampled independently, the guard accepted all 278 exact target-name OCR reads and rejected all 73 recognized foreign-name reads. The remaining 199 OCR samples lacked a recognized label. Transition frames were also inspected visually.
+- CounterNet with the existing baseline and adaptive logic reviewed **eight windows and 930 dense observations**. EditNet retained **11 events** in **eight highlight spans**, totaling **56.109 s** and **6,747 source frames**. The frame sweep found **zero unowned frames** in those spans. The 171.160 s counter change occurred in another player's POV and was excluded. The highlight ending at 221.545 s was clipped at the POV boundary.
+- In the 12 supplied SnD candidate windows, acoustic candidate coverage was **7 → 7** and red-marker onset coverage was **11 → 11**. The old detector accepted the 97.210 s effect as an impact even though the red marker was already visible by 97.035 s. The new detector abstained. No SnD window met the full shot-attribution checks.
+
 ## Qualification still in progress at this checkpoint
 
-- The full SnD pass is checking all 32,971 presentation frames across 276.091 s. CounterNet replay, the independent HUD label cross-check, the retained-frame audit, and the SnD detector counts are pending.
 - The Android SDK 36 and JDK 21 build is in progress. Final JVM regression totals, DSP and Small0 debug and release builds, and packaged permission inspection are pending. The static policy guard and diff check passed during development.
 - Physical-device MediaCodec, playback, and encoded AAC timing remain outside the host measurements. Many visual hits have weak, missing, or competing gameplay audio, so the detector can retain a counter-only highlight without asserting shot-to-beat alignment.
 
 ## Resume from existing workspace evidence
 
-The checkout is `/workspace/VYOMYN-AI-Android`. Completed HP measurements and native shot-window features are under `/workspace/work`, including `HP-metrics.txt`, `HP-native-vision.csv`, `HP-classified.csv`, and `beat-probe.log`. The same directory holds the current SnD ownership CSV and HUD review sheets, the replay probes, the toolchain, and `android-dsp.log`. Resume from the existing files and active jobs before starting another decode or dependency download. The expected sequence is to finish SnD retention verification, inspect the built APKs, and record the qualified branch head in this handover.
+The checkout is `/workspace/VYOMYN-AI-Android`. Completed HP measurements and native shot-window features are under `/workspace/work`, including `HP-metrics.txt`, `HP-native-vision.csv`, `HP-classified.csv`, and `beat-probe.log`. Completed SnD records are in `SnD-final-results.txt`, `SnD-metrics.txt`, `SnD-pov.csv`, and `SnD-ocr.csv`. The same directory holds the review sheets, replay probes, toolchain, and `android-dsp.log`. Resume from the existing evidence and active Android build. The next qualification work is to finish the regression suite and inspect both APK configurations.
