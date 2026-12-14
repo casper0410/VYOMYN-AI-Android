@@ -1,0 +1,78 @@
+package com.vyomyn.ai.ghost.edit
+
+import android.content.Context
+import android.net.Uri
+import com.vyomyn.ai.core.performance.ResourcePolicyManager
+import com.vyomyn.ai.data.storage.ProjectStorageManager
+import com.vyomyn.ai.domain.model.*
+import com.vyomyn.ai.ghost.api.ReplayEvidence
+import com.vyomyn.ai.ghost.verifyReplay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
+
+/** The scanner owns decoding. Only immutable evidence crosses this boundary. */
+internal class MontageService(
+    private val context: Context,
+    private val storage: ProjectStorageManager,
+    private val policy: ResourcePolicyManager
+) {
+    private fun digest(stream: InputStream, check: () -> Unit): String = stream.use {
+        val sha = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(256 * 1024)
+        while (true) {
+            check()
+            val n = it.read(buffer)
+            if (n < 0) break
+            sha.update(buffer, 0, n)
+        }
+        sha.digest().joinToString("") { b -> "%02x".format(b) }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null): ProjectDocument =
+        withContext(Dispatchers.IO) {
+            check(!policy.exportPending && policy.mediaStage.tryLock()) { "Wait for media processing to finish." }
+            try {
+                val job = coroutineContext
+                fun checkpoint() {
+                    job.ensureActive()
+                    check(!policy.policy.value.shouldInterruptHeavyBackgroundWork && !policy.exportPending) {
+                        "Planning stopped for device protection or another export."
+                    }
+                }
+                checkpoint()
+                check(!policy.lowExportMemory() && storage.hasEnoughStorage(8L * 1024 * 1024)) {
+                    "Insufficient memory or storage for planning."
+                }
+                val video = doc.assets.single { it.kind == MediaAssetKind.VIDEO }
+                val saved = doc.montagePlan
+                val source = fresh?.sourceSha256 ?: requireNotNull(saved).sourceSha256
+                require(source.matches(Regex("[a-f0-9]{64}")) && !video.isMissing)
+                val file = File(storage.projectDir(doc.id), "ghost-adaptive-$source.json")
+                val evidenceHash = digest(file.inputStream(), ::checkpoint)
+                if (fresh == null) {
+                    require(saved?.evidenceSha256 == evidenceHash) { "Evidence changed. Reanalyze this recording." }
+                    val input = video.managedCopyPath?.let { File(it).inputStream() }
+                        ?: checkNotNull(context.contentResolver.openInputStream(Uri.parse(video.uriString)))
+                    require(digest(input, ::checkpoint) == source) { "Source changed. Reimport this recording." }
+                }
+                val evidence = fresh ?: file.inputStream().buffered().use { Json.decodeFromStream<ReplayEvidence>(it) }
+                verifyReplay(evidence)
+                val plan = EditNet.fromScan(video.id, source, evidenceHash, evidence,
+                    if (fresh == null) doc.revision else doc.revision + 1, ::checkpoint)
+                checkpoint()
+                val result = if (fresh != null) EditNet.assemble(doc, plan) else doc
+                EditNet.verifyTimeline(result, plan)
+                result
+            } finally {
+                policy.mediaStage.unlock()
+            }
+        }
+}

@@ -369,7 +369,7 @@ fun ProjectsListScreen(
                     infoBanner = if (ghostAvailability is GhostAvailabilityState.Available) {
                         "Opening GHOST re-edit..."
                     } else {
-                        "GHOST Intelligence Engine is not installed. Use 'Open in Pro Studio' for manual editing."
+                        "Automatic re-edit is disabled. Use 'Open in Pro Studio' for manual editing."
                     }
                 }
                 SheetActionRow(Icons.Outlined.ContentCopy, "Duplicate") {
@@ -693,7 +693,7 @@ fun ProjectDetailsScreen(
                     DetailsActionRowCard(
                         icon = Icons.Outlined.AutoAwesome,
                         title = "Re-Edit with GHOST",
-                        subtitle = if (ghostAvailability is GhostAvailabilityState.Available) "Available" else "GHOST runtime not installed",
+                        subtitle = if (ghostAvailability is GhostAvailabilityState.Available) "Available" else "Automatic re-edit disabled",
                         onClick = {
                             if (ghostAvailability is GhostAvailabilityState.Available) {
                                 onOpenInProStudio(project.id)

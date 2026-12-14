@@ -47,6 +47,7 @@ class AppContainer(context: Context) {
         jobDao = database.processingJobDao(),
         storage = storageManager
     )
+    internal val montageService = com.vyomyn.ai.ghost.edit.MontageService(appContext, storageManager, resourcePolicyManager)
     val mediaImportManager: MediaImportManager = MediaImportManager(appContext, storageManager)
     val proxyMediaManager: ProxyMediaManager = ProxyMediaManager(appContext, storageManager, resourcePolicyManager)
     val voiceOverRecorder: VoiceOverRecorder = VoiceOverRecorder(appContext, storageManager)
@@ -78,7 +79,7 @@ class AppContainer(context: Context) {
     private val _reconciledInterruptedCount = MutableStateFlow(0)
     val reconciledInterruptedCount: StateFlow<Int> = _reconciledInterruptedCount.asStateFlow()
 
-    fun createPreviewController(): MediaPreviewController = ExoPlayerPreviewController(appContext)
+    fun createPreviewController(montage: Boolean = false): MediaPreviewController = ExoPlayerPreviewController(appContext, montage)
 
     fun initializeStartupAsync() {
         appScope.launch {

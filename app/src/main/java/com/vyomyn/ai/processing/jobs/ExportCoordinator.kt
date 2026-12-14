@@ -147,7 +147,7 @@ class ExportCoordinator(
      * Atomically admits at most one heavy export at a time (Audit D3).
      * Returns the admitted jobId, or null if another export is already running.
      */
-    fun startExport(doc: ProjectDocument): String? {
+    fun startExport(doc: ProjectDocument, fromPreview: Boolean = false): String? {
         if (!admissionLock.compareAndSet(false, true)) {
             return null
         }
@@ -203,7 +203,7 @@ class ExportCoordinator(
                 }
 
                 // 1. Pin immutable snapshot before encoding (Audit C1, D4)
-                val pinnedRes = projectRepository.pinSnapshotForExport(doc)
+                val pinnedRes = if (fromPreview) projectRepository.pinPreview(doc) else projectRepository.pinSnapshotForExport(doc)
                 if (pinnedRes.isFailure) {
                     val msg = pinnedRes.exceptionOrNull()?.message ?: "Unable to commit & pin project snapshot before export."
                     recordFailureSerialized(jobCtx, doc.revision, 0L, 0L, null, null, tempFile.absolutePath, "SNAPSHOT_PIN_FAILED", msg, now)

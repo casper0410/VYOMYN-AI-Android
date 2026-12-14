@@ -185,7 +185,7 @@ class VyomynUiSmokeRobolectricTest {
     }
 
     @Test
-    fun ghostScreens_truthfullyReportZeroInstalledModelsWithoutFabricatedVersions() {
+    fun ghostScreens_showIntegratedCounterWithoutFabricatedVersions() {
         val context: Context = ApplicationProvider.getApplicationContext()
         val container = AppContainer(context)
         try {
@@ -200,7 +200,7 @@ class VyomynUiSmokeRobolectricTest {
             }
             composeRule.waitForIdle()
 
-            composeRule.onNodeWithText("Verified Installed Models (0)").assertIsDisplayed()
+            composeRule.onNodeWithText("CounterNet and HUDGuard").assertIsDisplayed()
             composeRule.onNodeWithText("v2.4.0", substring = true).assertDoesNotExist()
             composeRule.onNodeWithText("482 MB", substring = true).assertDoesNotExist()
             composeRule.onNodeWithText("Check for Updates", substring = true).assertDoesNotExist()
@@ -224,7 +224,7 @@ class VyomynUiSmokeRobolectricTest {
                 }
             }
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("Model Management").assertIsDisplayed()
+            composeRule.onNodeWithText("GHOST Engine").assertIsDisplayed()
             composeRule.onNodeWithText("v2.4.0", substring = true).assertDoesNotExist()
         } finally {
             container.database.close()
@@ -246,7 +246,7 @@ class VyomynUiSmokeRobolectricTest {
                 }
             }
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("Model Details").assertIsDisplayed()
+            composeRule.onNodeWithText("GHOST Engine").assertIsDisplayed()
             composeRule.onNodeWithText("v2.4.0", substring = true).assertDoesNotExist()
         } finally {
             container.database.close()

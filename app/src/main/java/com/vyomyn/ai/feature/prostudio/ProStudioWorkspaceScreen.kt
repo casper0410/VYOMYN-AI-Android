@@ -1060,7 +1060,7 @@ fun ProStudioExportScreen(
                 if (!isSupported) {
                     item {
                         Text(
-                            text = "Selected codec/resolution/FPS/bitrate exceeds this device's reported MediaCodec capability (${verdict.name}). VYOMYN AI will not silently downgrade your requested output.",
+                            text = "Selected codec/resolution/FPS/bitrate exceeds this device's reported MediaCodec capability (${verdict.name}). VYOMYN Studio will not silently downgrade your requested output.",
                             style = MaterialTheme.typography.bodySmall,
                             color = ObsidianColors.StatusError
                         )
@@ -1147,7 +1147,7 @@ fun ProStudioExportScreen(
                                                         doc.name
                                                     )
                                                     galleryMessage = if (res.isSuccess) {
-                                                        "Saved to Movies/VYOMYN AI"
+                                                        "Saved to Movies/VYOMYN Studio"
                                                     } else {
                                                         "Save failed: ${res.exceptionOrNull()?.message}"
                                                     }

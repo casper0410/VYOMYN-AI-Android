@@ -934,7 +934,7 @@ class ProStudioViewModel(
         val start = _uiState.value.playheadUs
         val end = start + 3_000_000L
         val item = TextOverlayItem(
-            text = text.ifBlank { if (isWatermark) "VYOMYN AI" else "Title" },
+            text = text.ifBlank { if (isWatermark) "VYOMYN Studio" else "Title" },
             isCaption = isCaption,
             isWatermark = isWatermark,
             startUs = start,

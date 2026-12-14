@@ -149,7 +149,7 @@ class ExportForegroundService : Service() {
             }
             ACTION_START, ACTION_UPDATE_PROGRESS -> {
                 val jobId = intent.getStringExtra(EXTRA_JOB_ID) ?: activeJobId.orEmpty()
-                val title = intent.getStringExtra(EXTRA_TITLE) ?: "VYOMYN AI Export"
+                val title = intent.getStringExtra(EXTRA_TITLE) ?: "VYOMYN Studio Export"
                 val progress = intent.getIntExtra(EXTRA_PROGRESS, 0).coerceIn(0, 100)
                 val status = intent.getStringExtra(EXTRA_STATUS) ?: "Exporting video..."
                 activeJobId = jobId

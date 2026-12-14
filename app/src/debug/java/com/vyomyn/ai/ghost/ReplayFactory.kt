@@ -65,16 +65,17 @@ private class AndroidReplayAnalyzer(
                 check(!policy.policy.value.shouldInterruptHeavyBackgroundWork) { "Analysis stopped for critical heat" }
             }
             checkpoint()
-            progress("Checking recording", 0f)
+            progress("Checking recording", Float.NaN)
             val source = hash(asset, ::checkpoint)
             val decoder = ReplayDecoder(context, asset, ::checkpoint)
             val result = CounterNet(context.assets).use { model ->
                 scan(decoder, model, source, adaptive, start, progress)
             }
-            progress("Verifying source", .96f)
+            progress("Verifying source", Float.NaN)
             check(hash(asset, ::checkpoint) == source) { "Recording changed during analysis" }
             checkpoint()
             val final = result.copy(diagnostics = result.diagnostics.copy(elapsedMs = SystemClock.elapsedRealtime() - start))
+            progress("Saving evidence", Float.NaN)
             writeEvidence(projectId, final, ::checkpoint)
             final
         } finally {
@@ -110,7 +111,7 @@ private class AndroidReplayAnalyzer(
             if (index % 60 == 0) {
                 val snapshot = policy.policy.value
                 if (snapshot.thermalTier.severityRank >= ThermalTier.SEVERE.severityRank) SystemClock.sleep(40)
-                progress("Scanning", .8f * us / decoder.durationUs)
+                progress("Scanning", us.toFloat() / decoder.durationUs)
             }
             if (sampler.due(ticks(us))) {
                 val rgb = read()
@@ -125,7 +126,7 @@ private class AndroidReplayAnalyzer(
         val dense = mutableListOf<CounterObservation>()
         val adaptiveStart = SystemClock.elapsedRealtime()
         if (adaptive) windows.forEachIndexed { index, window ->
-            progress("Reviewing window ${index + 1} of ${windows.size}", .8f + .15f * index / windows.size)
+            progress("Reviewing window ${index + 1} of ${windows.size}", index.toFloat() / windows.size)
             decoder.decode(window.start / 6, window.endInclusive / 6) { us, read ->
                 if (ticks(us) >= window.start) {
                     val frame = pts.binarySearch(us)
@@ -165,4 +166,23 @@ private class AndroidReplayAnalyzer(
             throw failure
         }
     }
+}
+
+// Rebuild registry membership from observations before allowing any timeline conversion.
+internal fun verifyReplay(scan: ReplayEvidence) {
+    require(scan.modelSha256 == CounterNet.SHA && scan.adaptiveEnabled)
+    for (rows in listOf(scan.baseline, scan.dense)) {
+        var previous = -1
+        for (r in rows) {
+            require(r.frame > previous && scan.framePtsUs[r.frame] == r.ptsUs && ticks(r.ptsUs) == r.tick)
+            previous = r.frame
+        }
+    }
+    require(correct(scan.baseline.map { it.copy(corrected = it.raw) }) == scan.baseline)
+    require(windows(scan.baseline, ticks(scan.durationUs)) == scan.windows)
+    val timeline = CounterTimeline(scan.sourceSha256, scan.framePtsUs, scan.durationUs)
+    val (events, issues) = timeline.recover(timeline.baseline(scan.baseline), scan.windows, scan.dense)
+    require(issues == scan.issues && events.mapIndexed { i, event ->
+        event.copy(id = "${scan.sourceSha256}:${i + 1}")
+    } == scan.candidates) { "Evidence registry does not match the scanner observations." }
 }

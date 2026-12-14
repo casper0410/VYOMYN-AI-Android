@@ -738,7 +738,7 @@ fun ProStudioActiveToolPanel(
                             draftText = ""
                         }, modifier = Modifier.weight(1f))
                         ObsidianSecondaryButton("Watermark", onClick = {
-                            viewModel.addTextOverlay(draftText.ifBlank { "VYOMYN AI" }, isWatermark = true)
+                            viewModel.addTextOverlay(draftText.ifBlank { "VYOMYN Studio" }, isWatermark = true)
                             draftText = ""
                         }, modifier = Modifier.weight(1f))
                     }

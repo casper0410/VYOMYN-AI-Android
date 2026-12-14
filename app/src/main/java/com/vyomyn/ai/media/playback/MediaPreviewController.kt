@@ -38,13 +38,16 @@ interface MediaPreviewController {
     fun togglePlayPause(): Boolean
     fun applyClipPlaybackParams(clip: VideoClip)
     fun currentTimelinePositionUs(doc: ProjectDocument): Long
+    fun syncMusic(doc: ProjectDocument) = Unit
     fun release()
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class ExoPlayerPreviewController(
-    private val context: Context
+    private val context: Context, private val montage: Boolean = false
 ) : MediaPreviewController {
 
+    private var music: ExoPlayer? = null
     private var exoPlayer: ExoPlayer? = null
     private var lastPreparedSignature: String? = null
     private var orderedClips: List<VideoClip> = emptyList()
@@ -82,6 +85,10 @@ class ExoPlayerPreviewController(
 
     private fun ensurePlayer(): ExoPlayer {
         return exoPlayer ?: ExoPlayer.Builder(context)
+            .apply {
+                if (montage) setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                    .setTargetBufferBytes(16 * 1024 * 1024).build())
+            }
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -133,8 +140,8 @@ class ExoPlayerPreviewController(
                 .setUri(uri)
                 .setClippingConfiguration(
                     MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionMs(clip.sourceStartUs / 1000L)
-                        .setEndPositionMs(clip.sourceEndUs / 1000L)
+                        .setStartPositionUs(clip.sourceStartUs)
+                        .setEndPositionUs(clip.sourceEndUs)
                         .build()
                 )
                 .build()
@@ -156,6 +163,20 @@ class ExoPlayerPreviewController(
             primary.firstOrNull()?.let { applyClipPlaybackParams(it) }
         }
         p.playWhenReady = wasPlaying
+        if (montage) {
+            val clip = doc.audioClips.singleOrNull { !it.muted } ?: return
+            val asset = assetsById.getValue(clip.assetId)
+            val uri = asset.managedCopyPath?.let { Uri.fromFile(File(it)) } ?: Uri.parse(asset.uriString)
+            music = ExoPlayer.Builder(context).setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setTargetBufferBytes(2 * 1024 * 1024).build()).build()
+            music?.apply {
+                volume = clip.volume.coerceIn(0f, 1f)
+                setMediaItem(MediaItem.Builder().setUri(uri).setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder().setStartPositionUs(clip.sourceStartUs)
+                        .setEndPositionUs(clip.sourceEndUs).build()).build())
+                prepare()
+            }
+        }
     }
 
     override fun seekToTimelineUs(timelineUs: Long, doc: ProjectDocument) {
@@ -206,7 +227,7 @@ class ExoPlayerPreviewController(
             p.playWhenReady = true
             return true
         }
-        val next = !p.isPlaying
+        val next = !p.playWhenReady
         p.playWhenReady = next
         return next
     }
@@ -228,7 +249,19 @@ class ExoPlayerPreviewController(
         return (clip.timelineStartUs + timelineOffsetUs).coerceIn(0L, doc.totalDurationUs.coerceAtLeast(0L))
     }
 
+    // Music follows the video clock through clip changes, stalls and scrubs. Export uses the PCM mixer.
+    override fun syncMusic(doc: ProjectDocument) {
+        val audio = music ?: return
+        val clip = doc.audioClips.single()
+        val offset = currentTimelinePositionUs(doc) - clip.timelineStartUs
+        val active = offset in 0 until clip.timelineDurationUs
+        if (active && kotlin.math.abs(audio.currentPosition - offset / 1000) > 120) audio.seekTo(offset / 1000)
+        audio.playWhenReady = active && exoPlayer?.isPlaying == true
+    }
+
     override fun release() {
+        runCatching { music?.release() }
+        music = null
         runCatching {
             exoPlayer?.removeListener(playerListener)
             exoPlayer?.release()
