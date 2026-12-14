@@ -287,6 +287,7 @@ class AutoStudioViewModel(
             if (profile != null) {
                 val saved = service.profiles()
                 _uiState.update { it.copy(replayProfile = profile.copy(povRegion = povRegion, povTimeUs = timeUs.takeIf { povRegion != null }), replayProfiles = saved, calibrationOpen = false) }
+                if (uiState.value.step == 1) step(2)
             } else {
                 _uiState.update {
                     it.copy(calibrationMessage = "The counter was not consistently readable. Scrub to visible gameplay and draw a tighter box.")

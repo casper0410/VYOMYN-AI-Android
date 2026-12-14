@@ -90,7 +90,7 @@ internal class AdaptiveReplayCalibration(
                 val sideways = rotation == 90 || rotation == 270
                 val displayWidth = if (sideways) height else width
                 val displayHeight = if (sideways) width else height
-                val scale = (960.0 / maxOf(displayWidth, displayHeight)).coerceAtMost(1.0)
+                val scale = (1920.0 / maxOf(displayWidth, displayHeight)).coerceAtMost(1.0)
                 reader.getScaledFrameAtTime(timeUs.coerceIn(0, asset.durationUs - 1),
                     MediaMetadataRetriever.OPTION_CLOSEST, (displayWidth * scale).roundToInt().coerceAtLeast(1),
                     (displayHeight * scale).roundToInt().coerceAtLeast(1))

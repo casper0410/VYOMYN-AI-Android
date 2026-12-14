@@ -2,13 +2,14 @@ package com.vyomyn.ai.feature.autostudio
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -16,185 +17,295 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.ghost.api.HudRegion
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 
+internal fun calibrationViewport(centerX: Double, centerY: Double, zoom: Double): HudRegion {
+    val span = 1.0 / zoom.coerceIn(1.0, 12.0)
+    val left = (centerX - span / 2).coerceIn(0.0, 1.0 - span)
+    val top = (centerY - span / 2).coerceIn(0.0, 1.0 - span)
+    return HudRegion(left, top, (left + span).coerceAtMost(1.0), (top + span).coerceAtMost(1.0))
+}
+
+internal fun calibrationRegion(viewport: HudRegion, start: Offset, end: Offset): HudRegion? {
+    val left = minOf(start.x, end.x).coerceIn(0f, 1f)
+    val top = minOf(start.y, end.y).coerceIn(0f, 1f)
+    val right = maxOf(start.x, end.x).coerceIn(0f, 1f)
+    val bottom = maxOf(start.y, end.y).coerceIn(0f, 1f)
+    if (right - left < .005f || bottom - top < .005f) return null
+    val w = viewport.right - viewport.left
+    val h = viewport.bottom - viewport.top
+    return HudRegion(
+        (viewport.left + left * w).coerceIn(0.0, 1.0),
+        (viewport.top + top * h).coerceIn(0.0, 1.0),
+        (viewport.left + right * w).coerceIn(0.0, 1.0),
+        (viewport.top + bottom * h).coerceIn(0.0, 1.0)
+    )
+}
+
 @Composable
 internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiState, viewModel: AutoStudioViewModel) {
     val duration = (asset.durationUs - 1).coerceAtLeast(0)
-    var scrub by remember(asset.id) { mutableFloatStateOf(0.2f) }
-    var frameTime by remember(asset.id) { mutableLongStateOf((duration * .2).toLong()) }
-    var loadedAt by remember(asset.id) { mutableLongStateOf(-1) }
+    var scrub by remember(asset.id) { mutableFloatStateOf(.2f) }
+    var frameTime by remember(asset.id) { mutableLongStateOf((.2f.toDouble() * duration).toLong()) }
+    var loadedAt by remember(asset.id) { mutableLongStateOf(-1L) }
     var bitmap by remember(asset.id) { mutableStateOf<Bitmap?>(null) }
     var previewError by remember(asset.id) { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    var loading by remember(asset.id) { mutableStateOf(true) }
+    var retry by remember(asset.id) { mutableIntStateOf(0) }
+    var scrubbing by remember(asset.id) { mutableStateOf(false) }
     var selection by remember(asset.id) { mutableStateOf(state.replayProfile?.counter) }
     var nameSelection by remember(asset.id) { mutableStateOf(state.replayProfile?.povRegion) }
     var lockPlayer by remember(asset.id) { mutableStateOf(nameSelection != null) }
     var selectingName by remember(asset.id) { mutableStateOf(false) }
-    var zoom by remember(asset.id) { mutableStateOf<HudRegion?>(null) }
-    var reset by remember { mutableStateOf(false) }
+    var navigating by remember(asset.id) { mutableStateOf(true) }
+    var viewport by remember(asset.id) { mutableStateOf(calibrationViewport(.5, .5, 1.0)) }
     var selectedSlot by remember(asset.id) {
-        mutableStateOf(state.replayProfile?.slot ?: (1..2).firstOrNull { slot ->
+        mutableIntStateOf(state.replayProfile?.slot ?: (1..2).firstOrNull { slot ->
             state.replayProfiles.none { it.slot == slot }
-        })
+        } ?: 1)
+    }
+    var reset by remember { mutableStateOf(false) }
+
+    fun seek(time: Long) {
+        frameTime = time.coerceIn(0L, duration)
+        scrub = if (duration > 0) (frameTime.toDouble() / duration).toFloat() else 0f
+        scrubbing = false
     }
 
-    LaunchedEffect(asset.id, frameTime) {
+    LaunchedEffect(asset.id, frameTime, retry) {
+        val requestedTime = frameTime
         loading = true
         previewError = null
         try {
-            bitmap = viewModel.calibrationPreview(asset, frameTime)
-            loadedAt = frameTime
-            if (bitmap == null) previewError = "No frame available. Scrub to another moment."
+            val next = viewModel.calibrationPreview(asset, requestedTime)
+            bitmap = next
+            loadedAt = if (next == null) -1L else requestedTime
+            if (next == null) previewError = "No frame available. Choose another moment."
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
             bitmap = null
+            loadedAt = -1L
             previewError = error.message ?: "Preview unavailable."
         } finally {
             loading = false
         }
     }
-    AlertDialog(
-        onDismissRequest = viewModel::closeCalibration,
-        title = { Text("Calibrate Match Replay counter") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Scrub to a readable kill counter. Drag a box around the counter and its immediate background.")
-                Row { Checkbox(checked = lockPlayer, enabled = !state.calibrating, onCheckedChange = { lockPlayer = it; selectingName = it; zoom = null })
-                    Text("SnD: lock target player's POV") }
+    val ready = !loading && !scrubbing && bitmap != null && loadedAt == frameTime
+    val active = if (selectingName && lockPlayer) nameSelection else selection
+    val zoom = 1.0 / (viewport.right - viewport.left)
+    val enabled = !state.calibrating
+    val valid = ready && enabled && selection != null && (!lockPlayer || nameSelection != null)
+    val fps = asset.frameRate.takeIf { it.isFinite() && it > 0 }?.toDouble() ?: 30.0
+    val frameStep = (1_000_000.0 / fps).toLong().coerceAtLeast(1L)
+    Dialog(onDismissRequest = { if (enabled) viewModel.closeCalibration() },
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Calibrate gameplay", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    TextButton(enabled = enabled, onClick = viewModel::closeCalibration) { Text("Cancel") }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = !lockPlayer, enabled = enabled, onClick = {
+                        lockPlayer = false; selectingName = false; navigating = true
+                    }, label = { Text("HP / Respawn") })
+                    FilterChip(selected = lockPlayer, enabled = enabled, onClick = {
+                        lockPlayer = true; selectingName = selection != null; navigating = true
+                    }, label = { Text("SnD") })
+                }
                 if (lockPlayer) {
-                    Text("Scrub to YOUR perspective. Box the entire player-name field (including space for longer names), excluding the kill icon and counter. Keep your name visible when saving.")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = !selectingName, onClick = { selectingName = false; zoom = null }, label = { Text("Counter") })
-                        FilterChip(selected = selectingName, onClick = { selectingName = true; zoom = null }, label = { Text("Player name") })
+                        FilterChip(selected = !selectingName, enabled = enabled, onClick = {
+                            selectingName = false; navigating = true
+                        }, label = { Text(if (selection == null) "1. Counter" else "1. Counter ✓") })
+                        FilterChip(selected = selectingName, enabled = enabled, onClick = {
+                            selectingName = true; navigating = true
+                        }, label = { Text(if (nameSelection == null) "2. Player name" else "2. Player name ✓") })
                     }
                 }
-                val frame = bitmap
-                if (frame != null && !loading) {
-                    val pixels = zoom?.pixels(frame.width, frame.height)
-                    val preview = remember(frame, pixels) {
-                        if (pixels == null) frame else Bitmap.createBitmap(frame, pixels.left, pixels.top, pixels.width, pixels.height)
-                    }
-                    val viewport = if (pixels == null) HudRegion(0.0, 0.0, 1.0, 1.0)
-                        else HudRegion(pixels.left.toDouble() / frame.width, pixels.top.toDouble() / frame.height,
-                            pixels.right.toDouble() / frame.width, pixels.bottom.toDouble() / frame.height)
-                    val activeSelection = if (selectingName && lockPlayer) nameSelection else selection
-                    RegionPreview(preview, viewport, activeSelection, !state.calibrating) { if (selectingName && lockPlayer) nameSelection = it else selection = it }
-                    TextButton(enabled = (activeSelection != null || zoom != null) && !state.calibrating, onClick = {
-                        zoom = if (zoom != null) null else activeSelection?.let { box ->
-                            val x = (box.right + box.left) / 2
-                            val y = (box.bottom + box.top) / 2
-                            val dx = maxOf(.07, (box.right - box.left) * 1.4)
-                            val dy = maxOf(.07, (box.bottom - box.top) * 1.4)
-                            HudRegion((x - dx).coerceAtLeast(0.0), (y - dy).coerceAtLeast(0.0),
-                                (x + dx).coerceAtMost(1.0), (y + dy).coerceAtMost(1.0))
-                        }
-                    }) { Text(if (zoom == null) "Zoom to refine box" else "Show whole frame") }
-                } else if (loading) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                Text(if (selectingName && lockPlayer)
+                    "Select your own POV. Box the whole player-name field, excluding the kill icon and counter."
+                else "Box the kill counter and its immediate background.",
+                    style = MaterialTheme.typography.bodySmall)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = navigating, enabled = enabled, onClick = { navigating = true }, label = { Text("Zoom / pan") })
+                    FilterChip(selected = !navigating, enabled = enabled, onClick = { navigating = false }, label = { Text("Draw box") })
+                    TextButton(enabled = enabled, onClick = {
+                        viewport = calibrationViewport(.5, .5, 1.0); navigating = true
+                    }) { Text("Fit") }
                 }
-                Text(String.format(Locale.ROOT, "%.2f s", scrub.toDouble() * duration / 1_000_000))
-                Slider(value = scrub, onValueChange = { scrub = it }, enabled = !state.calibrating,
-                    onValueChangeFinished = { frameTime = (scrub.toDouble() * duration).toLong() })
+                Text(if (navigating) "Tap the HUD to magnify, or pinch and drag." else "Drag from one corner to the opposite corner.",
+                    style = MaterialTheme.typography.bodySmall)
+                BoxWithConstraints(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    val frame = bitmap
+                    if (ready && frame != null) {
+                        val ratio = frame.width.toFloat() / frame.height
+                        val w = minOf(maxWidth, maxHeight * ratio)
+                        RegionPreview(frame, viewport, active, enabled, navigating, Modifier.width(w).height(w / ratio),
+                            onViewport = { viewport = it },
+                            onMagnify = { viewport = it; navigating = false },
+                            onSelect = {
+                                if (selectingName && lockPlayer) nameSelection = it else selection = it
+                            })
+                    } else if (loading || scrubbing || loadedAt != frameTime && previewError == null) {
+                        CircularProgressIndicator()
+                    } else {
+                        TextButton(enabled = enabled, onClick = { retry++ }) { Text("Retry preview") }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(enabled = enabled && ready, onClick = {
+                        viewport = calibrationViewport((viewport.left + viewport.right) / 2,
+                            (viewport.top + viewport.bottom) / 2, zoom / 2)
+                    }) { Text("−") }
+                    Text(String.format(Locale.ROOT, "%.1f×", zoom))
+                    TextButton(enabled = enabled && ready, onClick = {
+                        viewport = calibrationViewport((viewport.left + viewport.right) / 2,
+                            (viewport.top + viewport.bottom) / 2, zoom * 2)
+                    }) { Text("+") }
+                    TextButton(enabled = enabled && active != null, onClick = {
+                        if (selectingName && lockPlayer) nameSelection = null else selection = null
+                    }) { Text("Clear box") }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(enabled = enabled && ready, onClick = { seek(frameTime - frameStep) }) { Text("‹ Frame") }
+                    Text(String.format(Locale.ROOT, "%.2f s", (if (scrubbing) scrub.toDouble() * duration else frameTime.toDouble()) / 1_000_000))
+                    TextButton(enabled = enabled && ready, onClick = { seek(frameTime + frameStep) }) { Text("Frame ›") }
+                }
+                Slider(value = scrub, enabled = enabled, onValueChange = { scrub = it; scrubbing = true },
+                    onValueChangeFinished = { seek((scrub.toDouble() * duration).toLong()) })
                 if (state.replayProfiles.isNotEmpty()) {
-                    Text("Save to placement")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("HUD slot")
                         for (slot in 1..2) {
-                            val saved = state.replayProfiles.firstOrNull { it.slot == slot }
-                            FilterChip(selected = selectedSlot == slot, enabled = !state.calibrating,
-                                onClick = { selectedSlot = slot },
-                                label = { Text(if (saved == null) "$slot · Empty" else "$slot · Replace") })
+                            FilterChip(selected = selectedSlot == slot, enabled = enabled, onClick = { selectedSlot = slot },
+                                label = { Text(slot.toString()) })
                         }
+                        TextButton(enabled = enabled, onClick = { reset = true }) { Text("Reset") }
                     }
-                    TextButton(onClick = { reset = true }, enabled = !state.calibrating) { Text("Reset placements") }
                 }
-                if (state.calibrating) Text("Checking the selected region…")
-                (previewError ?: state.calibrationMessage)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                val message = previewError ?: state.calibrationMessage ?: when {
+                    state.calibrating -> "Checking the selected region…"
+                    !ready -> "Choose a readable frame."
+                    selection == null -> "Draw the kill-counter box."
+                    lockPlayer && nameSelection == null -> "Select the player-name box as well."
+                    else -> "Ready to validate."
+                }
+                Text(message, style = MaterialTheme.typography.bodySmall,
+                    color = if (previewError != null || state.calibrationMessage != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                Button(enabled = valid, modifier = Modifier.fillMaxWidth(),
+                    onClick = { viewModel.confirmCalibration(frameTime, checkNotNull(selection), selectedSlot, nameSelection.takeIf { lockPlayer }) }) {
+                    Text(if (state.calibrating) "Validating…" else "Validate and continue")
+                }
             }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = selection != null && (!lockPlayer || nameSelection != null) && selectedSlot != null && !loading && bitmap != null && loadedAt == frameTime && !state.calibrating &&
-                    frameTime == (scrub.toDouble() * duration).toLong(),
-                onClick = { viewModel.confirmCalibration(frameTime, checkNotNull(selection), checkNotNull(selectedSlot), nameSelection.takeIf { lockPlayer }) }
-            ) { Text("Validate and save") }
-        },
-        dismissButton = { TextButton(onClick = viewModel::closeCalibration) { Text("Cancel") } }
-    )
+        }
+    }
     if (reset) AlertDialog(
         onDismissRequest = { reset = false },
         title = { Text("Reset both HUD placements?") },
-        text = { Text("You’ll need to select the counter region again.") },
-        confirmButton = {
-            TextButton(onClick = {
-                reset = false
-                selection = null
-                nameSelection = null
-                selectingName = false
-                zoom = null
-                selectedSlot = 1
-                viewModel.resetCalibration()
-            }) { Text("Reset") }
-        },
+        text = { Text("You'll need to select the counter again.") },
+        confirmButton = { TextButton(onClick = {
+            reset = false; selection = null; nameSelection = null; selectingName = false
+            navigating = true; viewport = calibrationViewport(.5, .5, 1.0); selectedSlot = 1
+            viewModel.resetCalibration()
+        }) { Text("Reset") } },
         dismissButton = { TextButton(onClick = { reset = false }) { Text("Cancel") } }
     )
 }
 
 @Composable
 private fun RegionPreview(bitmap: Bitmap, viewport: HudRegion, region: HudRegion?, enabled: Boolean,
-                          onSelect: (HudRegion) -> Unit) {
+    navigating: Boolean, modifier: Modifier, onViewport: (HudRegion) -> Unit,
+    onMagnify: (HudRegion) -> Unit, onSelect: (HudRegion) -> Unit) {
+    val image = remember(bitmap) { bitmap.asImageBitmap() }
+    val crop = viewport.pixels(bitmap.width, bitmap.height)
+    val x = crop.left.coerceIn(0, bitmap.width - 1)
+    val y = crop.top.coerceIn(0, bitmap.height - 1)
+    val right = crop.right.coerceIn(x + 1, bitmap.width)
+    val bottom = crop.bottom.coerceIn(y + 1, bitmap.height)
+    val actual = HudRegion(x.toDouble() / bitmap.width, y.toDouble() / bitmap.height,
+        right.toDouble() / bitmap.width, bottom.toDouble() / bitmap.height)
     var anchor by remember { mutableStateOf<Offset?>(null) }
     var pointer by remember { mutableStateOf<Offset?>(null) }
+    val currentViewport by rememberUpdatedState(viewport)
+    val changeViewport by rememberUpdatedState(onViewport)
+    val magnify by rememberUpdatedState(onMagnify)
     val select by rememberUpdatedState(onSelect)
-    fun area(start: Offset, end: Offset): HudRegion? {
-        val left = minOf(start.x, end.x)
-        val top = minOf(start.y, end.y)
-        val right = maxOf(start.x, end.x)
-        val bottom = maxOf(start.y, end.y)
-        if (right - left < .005f || bottom - top < .005f) return null
-        return HudRegion(left.toDouble(), top.toDouble(), right.toDouble(), bottom.toDouble())
-    }
-    val roiWidth = viewport.right - viewport.left
-    val roiHeight = viewport.bottom - viewport.top
-    Box(Modifier.fillMaxWidth().widthIn(max = 420.dp).aspectRatio(bitmap.width.toFloat() / bitmap.height)) {
-        Image(remember(bitmap) { bitmap.asImageBitmap() }, "Match Replay frame", Modifier.matchParentSize())
-        Canvas(Modifier.matchParentSize().pointerInput(enabled, viewport) {
+    val gestures = if (navigating) Modifier
+        .pointerInput(enabled) {
             if (!enabled) return@pointerInput
-            fun normalized(pos: Offset) = Offset((pos.x / size.width).coerceIn(0f, 1f),
-                (pos.y / size.height).coerceIn(0f, 1f))
-            detectDragGestures(
-                onDragStart = { anchor = normalized(it); pointer = anchor },
-                onDrag = { change, _ -> change.consume(); pointer = normalized(change.position) },
-                onDragEnd = {
-                    val start = anchor
-                    val end = pointer
-                    if (start != null && end != null) area(start, end)?.let {
-                        select(HudRegion(viewport.left + it.left * roiWidth, viewport.top + it.top * roiHeight,
-                            viewport.left + it.right * roiWidth, viewport.top + it.bottom * roiHeight))
-                    }
-                    anchor = null
-                    pointer = null
-                },
-                onDragCancel = { anchor = null; pointer = null }
-            )
-        }) {
-            val start = anchor
-            val end = pointer
-            val box = if (start != null && end != null) area(start, end) else region?.let {
-                val left = ((it.left - viewport.left) / roiWidth).coerceIn(0.0, 1.0)
-                val top = ((it.top - viewport.top) / roiHeight).coerceIn(0.0, 1.0)
-                val right = ((it.right - viewport.left) / roiWidth).coerceIn(0.0, 1.0)
-                val bottom = ((it.bottom - viewport.top) / roiHeight).coerceIn(0.0, 1.0)
-                if (left < right && top < bottom) HudRegion(left, top, right, bottom) else null
+            detectTapGestures { pos ->
+                val v = currentViewport
+                val span = v.right - v.left
+                val x = v.left + (pos.x / size.width).coerceIn(0f, 1f) * span
+                val y = v.top + (pos.y / size.height).coerceIn(0f, 1f) * span
+                magnify(calibrationViewport(x, y, maxOf(4.0, 1.0 / span)))
             }
-            box?.let {
-                val pos = Offset((it.left * size.width).toFloat(), (it.top * size.height).toFloat())
-                val extent = Size(((it.right - it.left) * size.width).toFloat(), ((it.bottom - it.top) * size.height).toFloat())
+        }
+        .pointerInput(enabled) {
+            if (!enabled) return@pointerInput
+            detectTransformGestures { centroid, pan, factor, _ ->
+                val v = currentViewport
+                val span = v.right - v.left
+                val nextZoom = (factor / span).coerceIn(1.0, 12.0)
+                val nextSpan = 1.0 / nextZoom
+                val x = (centroid.x / size.width).coerceIn(0f, 1f)
+                val y = (centroid.y / size.height).coerceIn(0f, 1f)
+                val cx = v.left + x * span - (x - .5) * nextSpan - pan.x / size.width * span
+                val cy = v.top + y * span - (y - .5) * nextSpan - pan.y / size.height * span
+                changeViewport(calibrationViewport(cx, cy, nextZoom))
+            }
+        } else Modifier.pointerInput(enabled, actual) {
+            if (!enabled) return@pointerInput
+            fun norm(p: Offset) = Offset((p.x / size.width).coerceIn(0f, 1f), (p.y / size.height).coerceIn(0f, 1f))
+            awaitEachGesture {
+                val first = awaitFirstDown(requireUnconsumed = false)
+                val start = norm(first.position)
+                anchor = start
+                pointer = start
+                first.consume()
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.changes.count { it.pressed } > 1) break
+                        val change = event.changes.firstOrNull { it.id == first.id } ?: break
+                        if (change.isConsumed) break
+                        val end = norm(change.position)
+                        pointer = end
+                        change.consume()
+                        if (!change.pressed) {
+                            calibrationRegion(actual, start, end)?.let { select(it) }
+                            break
+                        }
+                    }
+                } finally { anchor = null; pointer = null }
+            }
+        }
+    Canvas(modifier.then(gestures)) {
+        drawImage(image, srcOffset = IntOffset(x, y), srcSize = IntSize(right - x, bottom - y),
+            dstSize = IntSize(size.width.toInt().coerceAtLeast(1), size.height.toInt().coerceAtLeast(1)))
+        val start = anchor
+        val end = pointer
+        val box = if (!navigating && start != null && end != null) calibrationRegion(actual, start, end) else region
+        box?.let {
+            val w = actual.right - actual.left
+            val h = actual.bottom - actual.top
+            val left = ((it.left - actual.left) / w).coerceIn(0.0, 1.0)
+            val top = ((it.top - actual.top) / h).coerceIn(0.0, 1.0)
+            val r = ((it.right - actual.left) / w).coerceIn(0.0, 1.0)
+            val b = ((it.bottom - actual.top) / h).coerceIn(0.0, 1.0)
+            if (r > left && b > top) {
+                val pos = Offset((left * size.width).toFloat(), (top * size.height).toFloat())
+                val extent = Size(((r - left) * size.width).toFloat(), ((b - top) * size.height).toFloat())
                 drawRect(Color.Black, pos, extent, style = Stroke(3.dp.toPx()))
                 drawRect(Color.Yellow, pos, extent, style = Stroke(1.5.dp.toPx()))
             }
