@@ -193,7 +193,7 @@ internal class ShotVision(private val layout: Layout = Layout()) {
         val scale = minOf(w, h) / 432.0
         val centerX = (w - 1) * layout.reticleX
         val centerY = (h - 1) * layout.reticleY
-        val radius = 25
+        val radius = 27 // Covers center offset (3), outer ridge (20), and side sample (3).
         val size = 2 * radius + 1
         // Read a single bounded chroma patch, not the whole video frame.
         val patch = IntArray(size * size) { i ->
