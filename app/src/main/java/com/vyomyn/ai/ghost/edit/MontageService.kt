@@ -132,7 +132,10 @@ internal class MontageService(
                         if (!gemma.installed()) return@withContext original
                         val selection = try {
                             val candidates = MontageAudio.creativeCandidates(context, original, ::checkpoint)
-                            gemma.choose(original, candidates, ::checkpoint)
+                            gemma.choose(original, candidates) {
+                                checkpoint()
+                                check(!policy.policy.value.lowMemoryPressure) { "Creative inference stopped for memory protection." }
+                            }
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (_: Exception) {
