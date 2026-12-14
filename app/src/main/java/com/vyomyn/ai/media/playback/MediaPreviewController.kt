@@ -1,6 +1,7 @@
 package com.vyomyn.ai.media.playback
 
 import android.content.Context
+import com.vyomyn.ai.media.timeline.mediaRange
 import android.net.Uri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -138,12 +139,7 @@ class ExoPlayerPreviewController(
             MediaItem.Builder()
                 .setMediaId(clip.id)
                 .setUri(uri)
-                .setClippingConfiguration(
-                    MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionUs(clip.sourceStartUs)
-                        .setEndPositionUs(clip.sourceEndUs)
-                        .build()
-                )
+                .setClippingConfiguration(clip.mediaRange())
                 .build()
         }
 

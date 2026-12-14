@@ -59,7 +59,7 @@ internal object EditNet {
             val hull = context.alive.firstOrNull { e.change in it }
             val eligible = !e.review && hull != null && e.id !in context.dead && e.change - e.prior <= H
             var start = e.change - 4 * H
-            if (eligible && hull != null) {
+            if (eligible) {
                 start = e.prior - 9_000_000
                 val cap = e.change - 3 * H
                 val cue = context.cues.filter { it in maxOf(cap, hull.first) until start }.minOrNull()
@@ -150,8 +150,11 @@ internal object EditNet {
             scan.candidates.toList(), spans)
     }
 
-    fun validate(plan: MontagePlan, expected: MontagePlan) {
-        require(plan == expected && plan.spans.isNotEmpty()) { "No validated highlights for this recording" }
+    private fun validate(plan: MontagePlan) {
+        require(plan.spans.isNotEmpty()) { "No validated highlights for this recording" }
+        require(plan.policy == "editnet/52.4.2" && plan.clockHz == H.toInt() &&
+            plan.sourceSha256.matches(sha) && plan.evidenceSha256.matches(sha) && plan.modelSha256 == MODEL)
+        require(plan.candidates.map { it.id }.distinct().size == plan.candidates.size)
         require(plan.spans.flatMap { it.eventIds } == plan.candidates.map { it.id })
         var end = 0L
         val byId = plan.candidates.associateBy { it.id }
@@ -167,7 +170,7 @@ internal object EditNet {
     }
 
     fun assemble(draft: ProjectDocument, plan: MontagePlan): ProjectDocument {
-        validate(plan, plan)
+        validate(plan)
         val source = draft.assets.single { it.kind == MediaAssetKind.VIDEO }
         require(source.id == plan.assetId && !source.isMissing && plan.revision == draft.revision + 1)
         var cursor = 0L
@@ -187,7 +190,8 @@ internal object EditNet {
 
     fun verifyTimeline(doc: ProjectDocument, expected: MontagePlan) {
         val saved = requireNotNull(doc.montagePlan)
-        validate(saved, expected)
+        require(saved == expected) { "Evidence or montage revision changed." }
+        validate(saved)
         require(doc.revision == saved.revision && !doc.hasMissingAssets)
         require(doc.videoClips.size == saved.spans.size)
         var time = 0L
@@ -201,7 +205,7 @@ internal object EditNet {
         val music = doc.autoConfig.musicAssetId
         if (music == null) require(doc.audioClips.isEmpty()) else {
             val a = doc.assets.single { it.id == music && it.kind == MediaAssetKind.AUDIO }
-            val clip = doc.audioClips.single()
+            val clip = requireNotNull(doc.audioClips.singleOrNull()) { "Music track changed" }
             require(clip == AudioClip(id = clip.id, assetId = a.id, label = a.displayName,
                 sourceEndUs = minOf(time, a.durationUs)))
         }

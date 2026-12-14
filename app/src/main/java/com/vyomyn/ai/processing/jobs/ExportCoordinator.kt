@@ -47,6 +47,7 @@ data class ActiveExportUiState(
     val state: String = "IDLE",
     val progress: Float = 0f,
     val statusMessage: String = "",
+    val measuredStage: Float? = null,
     val outputPath: String? = null,
     val outputSizeBytes: Long = 0L,
     val warnings: List<String> = emptyList(),
@@ -180,7 +181,7 @@ class ExportCoordinator(
                 projectNameAtExport = doc.name,
                 pinnedRevision = doc.revision,
                 state = "PREPARING",
-                progress = 0.01f,
+                progress = 0f,
                 statusMessage = "Pinning immutable project revision ${doc.revision}..."
             )
         )
@@ -188,7 +189,7 @@ class ExportCoordinator(
             jobId = jobId,
             projectId = doc.id,
             projectName = doc.name,
-            progress = 0.01f
+            progress = 0f
         )
 
         runningCoroutine = scope.launch {
@@ -285,16 +286,17 @@ class ExportCoordinator(
                     cancellationToken = token,
                     onProgress = { progress, message ->
                         if (token.isCancelled || jobCtx.terminalReached) return@exportProject
-                        val clamped = progress.coerceIn(0.01f, 0.99f)
-                        val phase = if (clamped >= 0.94f) "FINALIZING" else "RUNNING"
+                        val measured = progress.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+                        val clamped = measured ?: 0f
+                        val phase = if (message.startsWith("Validating exported") || message.startsWith("Export validated")) "FINALIZING" else "RUNNING"
                         scope.launch {
-                            transitionNonTerminal(jobCtx, phase, clamped, message)
+                            transitionNonTerminal(jobCtx, phase, clamped, message, measuredStage = measured)
                             if (prefs.exportProgressNotifications && !jobCtx.terminalReached) {
                                 ExportForegroundService.updateProgressNotification(
                                     context = context,
                                     jobId = jobId,
                                     title = pinnedDoc.name,
-                                    progress = (clamped * 100).toInt(),
+                                    progress = measured?.let { (it * 100).toInt() } ?: 0,
                                     status = message
                                 )
                             }
@@ -478,7 +480,7 @@ class ExportCoordinator(
     ) {
         val seq = jobCtx.seq.incrementAndGet()
         jobCtx.currentState = "PREPARING"
-        jobCtx.currentProgress = 0.01f
+        jobCtx.currentProgress = 0f
         val entity = ProcessingJobEntity(
             jobId = jobCtx.jobId,
             projectId = jobCtx.projectId,
@@ -490,7 +492,7 @@ class ExportCoordinator(
             operationType = "EXPORT",
             state = "PREPARING",
             stateSeq = seq,
-            progress = 0.01f,
+            progress = 0f,
             statusMessage = "Preparing export (rev ${pinned.revision})...",
             tempOutputPath = tempPath,
             finalOutputPath = null,
@@ -508,7 +510,8 @@ class ExportCoordinator(
         nextState: String,
         progress: Float,
         statusMessage: String,
-        cancelReason: String? = null
+        cancelReason: String? = null,
+        measuredStage: Float? = null
     ) {
         jobCtx.stateMutex.withLock {
             if (jobCtx.terminalReached) return
@@ -536,6 +539,7 @@ class ExportCoordinator(
                     projectNameAtExport = jobCtx.projectName,
                     state = nextState,
                     progress = progress,
+                    measuredStage = measuredStage,
                     statusMessage = statusMessage
                 )
             )

@@ -1071,7 +1071,7 @@ fun ProStudioExportScreen(
                     item {
                         ObsidianCard(modifier = Modifier.fillMaxWidth()) {
                             Text(
-                                text = "Another project export is currently running (${((globalActive?.progress ?: 0f) * 100).roundToInt()}%). Wait for it to finish or cancel it before starting a new export.",
+                                text = "Another project export is currently running. Wait for it to finish or cancel it before starting a new export.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ObsidianColors.StatusWarning
                             )
@@ -1120,8 +1120,11 @@ fun ProStudioExportScreen(
                                     color = ObsidianColors.OrangeBright
                                 )
                                 if (exportState.isRunning) {
-                                    LinearProgressIndicator(
-                                        progress = { exportState.progress.coerceIn(0f, 1f) },
+                                    val measured = exportState.measuredStage
+                                    if (measured == null) LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth(), color = ObsidianColors.OrangeCore
+                                    ) else LinearProgressIndicator(
+                                        progress = { measured },
                                         modifier = Modifier.fillMaxWidth(),
                                         color = ObsidianColors.OrangeCore,
                                         trackColor = ObsidianColors.SurfaceElevated

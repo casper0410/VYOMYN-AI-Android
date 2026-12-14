@@ -92,12 +92,7 @@ object Media3CompositionCompiler {
                 val mediaItemBuilder = MediaItem.Builder().setUri(mediaUri)
                 // Reversed temp MP4 is already trimmed to [sourceStartUs, sourceEndUs]
                 if (!clip.isFreezeFrame && reversedFile == null) {
-                    mediaItemBuilder.setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionUs(clip.sourceStartUs)
-                            .setEndPositionUs(clip.sourceEndUs)
-                            .build()
-                    )
+                    mediaItemBuilder.setClippingConfiguration(clip.mediaRange())
                 }
 
                 val videoEffects = ArrayList<Effect>()

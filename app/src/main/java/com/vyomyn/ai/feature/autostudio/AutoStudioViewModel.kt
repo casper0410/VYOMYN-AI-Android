@@ -8,26 +8,19 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.vyomyn.ai.app.di.AppContainer
-import com.vyomyn.ai.domain.model.AudioClip
-import com.vyomyn.ai.domain.model.AudioSourceType
 import com.vyomyn.ai.domain.model.AutoStudioConfig
 import com.vyomyn.ai.domain.model.ExportResolution
 import com.vyomyn.ai.domain.model.ExportSettings
 import com.vyomyn.ai.domain.model.MediaAssetKind
 import com.vyomyn.ai.domain.model.MediaAssetRef
-import com.vyomyn.ai.domain.model.MontageStyle
 import com.vyomyn.ai.domain.model.ProjectDocument
-import com.vyomyn.ai.domain.model.ProjectStatus
 import com.vyomyn.ai.domain.model.ProjectType
-import com.vyomyn.ai.domain.model.VideoClip
-import com.vyomyn.ai.ghost.api.GhostAvailabilityState
 import com.vyomyn.ai.processing.jobs.ActiveExportUiState
 import com.vyomyn.ai.processing.jobs.GlobalRunningExportInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.ensureActive
 import android.os.SystemClock
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,7 +37,7 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 
 data class AutoStudioUiState(
-    val step: Int = 1, // 1=Import, 2=Configure, 3=Process/Review, 4=Export
+    val step: Int = 1, // Import, optional music, planning/preview, export
     val draftProjectId: String = UUID.randomUUID().toString(),
     val selectedVideos: List<MediaAssetRef> = emptyList(),
     val selectedMusic: MediaAssetRef? = null,
@@ -58,7 +51,6 @@ data class AutoStudioUiState(
     val isImporting: Boolean = false,
     val importError: String? = null,
     val savedProjectId: String? = null,
-    val gallerySaveMessage: String? = null,
     val statusNotice: String? = null
 )
 
@@ -94,8 +86,6 @@ class AutoStudioViewModel(
     )
     val uiState: StateFlow<AutoStudioUiState> = _uiState.asStateFlow()
 
-    val ghostAvailability: StateFlow<GhostAvailabilityState> =
-        container.ghostGateway.availabilityProvider.availability
 
     /** Project-scoped export state so Auto Studio only observes its own draft project (Audit C3). */
     val activeExport: StateFlow<ActiveExportUiState> = _uiState
@@ -146,6 +136,7 @@ class AutoStudioViewModel(
     }
 
     fun preparePreview(doc: ProjectDocument): Boolean {
+        if (uiState.value.scanning || uiState.value.preview !== doc || uiState.value.step != 3) return false
         if (previewHeld) return true
         if (policy.exportPending || globalActiveExport.value != null ||
             policy.policy.value.shouldInterruptHeavyBackgroundWork || policy.policy.value.lowMemoryPressure ||
@@ -258,6 +249,7 @@ class AutoStudioViewModel(
             val doc = checkNotNull(repository.loadProjectDocument(state.draftProjectId))
             require(state.preview == null || state.preview == doc) { "Project changed. Open the latest version in Pro Studio." }
             container.montageService.resolve(doc)
+            check(repository.loadProjectDocument(doc.id) == doc) { "Project changed while checking the source." }
             _uiState.update { it.copy(preview = doc) }
             ready(doc)
         }

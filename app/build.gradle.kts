@@ -13,10 +13,24 @@ android {
         applicationId = "com.aistudio.vyomynai.vymnkr"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0-alpha.1"
+        versionCode = 2
+        versionName = "1.0.0-alpha.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    // Opt-in persistent developer keystore. Never expose signing secrets to PR jobs.
+    providers.environmentVariable("VYOMYN_DEBUG_KEYSTORE").orNull?.let { location ->
+        signingConfigs.getByName("debug") {
+            val keyFile = file(location).canonicalFile
+            require(keyFile.isFile && !keyFile.toPath().startsWith(rootDir.canonicalFile.toPath())) {
+                "Use an existing debug keystore outside the checkout"
+            }
+            storeFile = keyFile
+            storePassword = providers.environmentVariable("VYOMYN_DEBUG_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("VYOMYN_DEBUG_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("VYOMYN_DEBUG_KEY_PASSWORD").get()
+        }
     }
 
     buildTypes {

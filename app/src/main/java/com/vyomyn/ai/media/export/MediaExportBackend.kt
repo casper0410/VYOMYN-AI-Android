@@ -75,7 +75,7 @@ class Media3ExportBackend(
         val workDir = File(tempOutputFile.parentFile, "work_${cancellationToken.jobId}").apply { mkdirs() }
         try {
             // 1. Run single preflight validator before doing any heavy work (Audit H1, X1, X3)
-            onProgress(0.02f, "Validating timeline, assets & device codec support...")
+            onProgress(Float.NaN, "Validating timeline, assets & device codec support...")
             val caps = HardwareCapabilityInspector.inspect()
             val preflight = CompositionPreflightValidator.validate(doc, caps)
             if (!preflight.isValid) {
@@ -93,7 +93,7 @@ class Media3ExportBackend(
             val reversedClips = doc.videoClips.filter { it.isReversed && !it.isFreezeFrame }
             val reversedFiles = HashMap<String, File>()
             if (reversedClips.isNotEmpty()) {
-                onProgress(0.04f, "Reversing ${reversedClips.size} clip(s) via bounded GOP pass...")
+                onProgress(Float.NaN, "Reversing ${reversedClips.size} clip(s) via bounded GOP pass...")
                 for ((idx, clip) in reversedClips.withIndex()) {
                     if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
                     val asset = assetsById[clip.assetId]
@@ -114,7 +114,7 @@ class Media3ExportBackend(
                         )
                     }
                     reversedFiles[clip.id] = revRes.getOrThrow()
-                    onProgress(0.04f + ((idx + 1).toFloat() / reversedClips.size) * 0.06f, "Reversed clip ${idx + 1}/${reversedClips.size}")
+                    onProgress((idx + 1).toFloat() / reversedClips.size, "Reversed clip ${idx + 1}/${reversedClips.size}")
                 }
             }
             if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
@@ -122,7 +122,7 @@ class Media3ExportBackend(
             // 3. Synchronized floating-point PCM multi-track audio mix (Audit E17, E18)
             var mixedAudioWav: File? = null
             if (doc.audioClips.any { !it.muted }) {
-                onProgress(0.11f, "Mixing multi-track audio at exact timeline offsets...")
+                onProgress(Float.NaN, "Mixing multi-track audio at exact timeline offsets...")
                 val wavTarget = File(workDir, "mixed_audio.wav")
                 val mixRes = VyomynMultiTrackAudioMixer.mixProjectAudioClipsToWav(
                     context = context,
@@ -142,7 +142,7 @@ class Media3ExportBackend(
             if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
 
             // 4. Compile Media3 Composition with all GPU shaders, timed overlays & frame cadence
-            onProgress(0.14f, "Compiling timeline composition...")
+            onProgress(Float.NaN, "Compiling timeline composition...")
             val compiledResult = Media3CompositionCompiler.compileForExport(
                 doc = doc,
                 context = context,
@@ -179,7 +179,7 @@ class Media3ExportBackend(
             }
 
             // 6. Strict post-export stream & frame validation BEFORE promoting to final path (Audit X4)
-            onProgress(0.96f, "Validating exported dimensions, duration, audio & frames...")
+            onProgress(Float.NaN, "Validating exported dimensions, duration, audio & frames...")
             val validation = ExportOutputValidator.validateFile(
                 file = tempOutputFile,
                 expectedWidth = compiled.outputWidth,
@@ -316,6 +316,7 @@ class Media3ExportBackend(
                     .build()
 
                 activeTransformers[jobId] = transformer
+                onProgress(Float.NaN, "Rendering video")
                 transformer.start(compiled.composition, tempOutputFile.absolutePath)
 
                 val pollRunnable = object : Runnable {
@@ -328,8 +329,8 @@ class Media3ExportBackend(
                         }
                         val state = transformer.getProgress(progressHolder)
                         if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                            val fraction = 0.15f + (progressHolder.progress.coerceIn(0, 100) / 100f) * 0.79f
-                            onProgress(fraction, "Rendering video (${progressHolder.progress}%)")
+                            val fraction = progressHolder.progress.coerceIn(0, 100) / 100f
+                            onProgress(fraction, "Rendering video")
                         }
                         mainHandler.postDelayed(this, 250L)
                     }

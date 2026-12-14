@@ -1,6 +1,8 @@
 package com.vyomyn.ai.ghost
 
-import com.vyomyn.ai.ghost.api.CounterObservation
+import com.vyomyn.ai.ghost.api.*
+import com.vyomyn.ai.ghost.edit.EditNet
+import com.vyomyn.ai.ghost.edit.MontageSpan
 import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
@@ -101,6 +103,46 @@ class Step56Test {
         assertTrue(events.last().reviewRequired)
         assertEquals(15, events.last().supportFrames)
         assertTrue(abs(events.last().lastSupportTick!! - registry.last().jsonObject.field("last_support_tick").long) <= 6)
+        val evidence = ReplayEvidence(source, CounterNet.SHA, 90, duration / 6, pts, baseline, windows,
+            true, dense, events.mapIndexed { i, e -> e.copy(id = "$source:${i + 1}") }, issues,
+            ReplayDiagnostics("fixture", false, "SDR", 0, 0, 0, 0, 0, 0))
+        val live = EditNet.fromScan("fixture", source, "e".repeat(64), evidence, 2)
+        assertEquals(events.size, live.spans.sumOf { it.eventIds.size })
+        assertTrue(live.candidates.last().reviewRequired)
+        println("Android clock replay, unknown context: ${live.spans.size} spans, " +
+            "${live.spans.sumOf { it.endExclusive - it.start }} ticks")
+    }
+
+    @Test fun recoveredEditNetMatchesEveryBoundaryAndMembership() {
+        val pts = File(folder, "presentation.csv").readLines().drop(1)
+            .map { it.substringAfter(',').toLong() }.toLongArray() +
+            read("editnet.edl.json").jsonObject.getValue("source").jsonObject.field("duration_tick").long
+        val events = read("registry.json").jsonArray.map { row ->
+            val e = row.jsonObject
+            EditNet.Event(e.field("event_id").content, e.field("previous_read_tick").long,
+                e.field("first_changed_tick").long, e.field("last_support_tick").longOrNull,
+                e.field("review_required").boolean)
+        }
+        val life = read("life_support.json").jsonObject
+        val context = read("context.json").jsonObject
+        val historical = EditNet.Context(
+            alive = life.getValue("alive_hulls").jsonArray.map {
+                it.jsonArray[0].jsonPrimitive.long..it.jsonArray[1].jsonPrimitive.long
+            },
+            cues = life.getValue("point_cues").jsonArray.map { it.jsonArray.first().jsonPrimitive.long },
+            dead = context.getValue("dead_hypotheses").jsonArray.map { it.jsonPrimitive.content }.toSet(),
+            barriers = context.getValue("links").jsonArray.mapIndexedNotNull { i, link ->
+                i.takeIf { link.jsonArray[0].jsonPrimitive.content == "barrier_candidate" }
+            }.toSet()
+        )
+        for ((name, ctx) in listOf("editnet" to historical, "baseline" to EditNet.Context())) {
+            val expected = read("$name.edl.json").jsonObject.getValue("spans").jsonArray.map {
+                val s = it.jsonObject
+                MontageSpan(s.field("start_tick").long, s.field("end_exclusive_tick").long,
+                    s.getValue("protected_event_ids").jsonArray.map { id -> id.jsonPrimitive.content })
+            }
+            assertEquals(expected, EditNet.plan(pts, events, ctx))
+        }
     }
 
     @Test fun guards() {

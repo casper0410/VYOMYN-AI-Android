@@ -24,7 +24,8 @@ with ZipFile(archive) as package:
         for name in ['LifeGuard/lifeguard_v1_candidate/lifeguard_test_vectors.json',
                      'LifeGuard/lifeguard_v1_candidate/lifeguard_temporal_test_vectors.json',
                      'DamageGuard/damageguard_v1_candidate/damageguard_test_vectors.json',
-                     'EditNet/run_20261213T200143Z_b98ed823/presentation.csv']:
+                     *('EditNet/run_20261213T200143Z_b98ed823/' + name for name in
+                       ('presentation.csv', 'life_support.json', 'context.json', 'editnet.edl.json', 'baseline.edl.json'))]:
             data = reference.read('ghost_engine_v1/02_algorithms/reference/' + name)
             (output / Path(name).name).write_bytes(data)
 print('Staged private qualification inputs in', output)

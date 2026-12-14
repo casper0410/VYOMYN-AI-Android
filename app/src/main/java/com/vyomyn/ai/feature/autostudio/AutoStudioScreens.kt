@@ -8,7 +8,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.key
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -19,7 +18,6 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -29,7 +27,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,37 +37,27 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.MusicNote
-import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,10 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -107,9 +91,7 @@ import com.vyomyn.ai.core.designsystem.ObsidianPrimaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianScreenBackground
 import com.vyomyn.ai.core.designsystem.ObsidianSecondaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianTopBar
-import com.vyomyn.ai.core.designsystem.obsidianPressable
 import com.vyomyn.ai.domain.model.ExportResolution
-import com.vyomyn.ai.domain.model.MontageStyle
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
 import com.vyomyn.ai.media.export.ExportOutputValidator
 import com.vyomyn.ai.processing.jobs.ActiveExportUiState
@@ -269,33 +251,22 @@ fun AutoStudioWorkflowScreen(
         viewModel.startDirectMedia3Export()
     }
 
+    fun requestExport() {
+        showLowBatteryConfirm = false
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context,
+                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else viewModel.startDirectMedia3Export()
+    }
     if (showLowBatteryConfirm) AlertDialog(
         onDismissRequest = { showLowBatteryConfirm = false },
         title = { Text("Low battery") },
         text = { Text("Connect power before a long export if possible.") },
-        confirmButton = { TextButton(onClick = {
-            showLowBatteryConfirm = false
-            if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context,
-                    Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            else viewModel.startDirectMedia3Export()
-        }) { Text("Export") } },
+        confirmButton = { TextButton(onClick = ::requestExport) { Text("Export") } },
         dismissButton = { TextButton(onClick = { showLowBatteryConfirm = false }) { Text("Cancel") } }
     )
-
     val launchExportWithGuards: () -> Unit = {
-        if (lowBatteryWarning && !showLowBatteryConfirm) {
-            showLowBatteryConfirm = true
-        } else {
-            showLowBatteryConfirm = false
-            val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            if (needsNotifPerm) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                viewModel.startDirectMedia3Export()
-            }
-        }
+        if (lowBatteryWarning) showLowBatteryConfirm = true else requestExport()
     }
 
     ObsidianScreenBackground {
@@ -329,7 +300,6 @@ fun AutoStudioWorkflowScreen(
                     },
                     onPickFiles = { safVideoPicker.launch(arrayOf("video/*")) },
                     onRemoveVideo = { viewModel.clearAllVideos() },
-                    onClearAll = viewModel::clearAllVideos,
                     onNext = viewModel::next,
                     modifier = Modifier.weight(1f)
                 )
@@ -427,7 +397,6 @@ private fun AutoStepImport(
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
     onRemoveVideo: (String) -> Unit,
-    onClearAll: () -> Unit,
     onNext: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -609,7 +578,10 @@ private fun MontageReview(
             onStopOrDispose { visible = false; attached = false; vm.releasePreview() }
         }
         LaunchedEffect(visible, global?.jobId, doc) {
-            if (!visible || global != null) return@LaunchedEffect
+            if (!visible || global != null) {
+                attached = false
+                return@LaunchedEffect
+            }
             while (true) {
                 attached = vm.preparePreview(doc)
                 if (attached) {
@@ -621,7 +593,7 @@ private fun MontageReview(
         }
         val player: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth().background(Color.Black)) {
-                if (attached && controller.player != null) {
+                if (attached && visible && global == null && controller.player != null) {
                     AndroidView(factory = { PlayerView(it).apply { useController = false } },
                         update = { it.player = controller.player },
                         onRelease = { it.player = null },
@@ -677,11 +649,10 @@ private fun AutoStepExport(
         modifier = modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        if (exportState.isRunning) {
-            val message = exportState.statusMessage
-            val measured = if (message.startsWith("Rendering video ("))
-                message.substringAfter('(').substringBefore('%').toFloatOrNull()?.div(100f) else null
-            StagePulse(if (measured == null) message else "Rendering video", measured, state.startedMs)
+        if (exportState.state == "IDLE") {
+            StagePulse("Preparing export", null, state.startedMs)
+        } else if (exportState.isRunning) {
+            StagePulse(exportState.statusMessage, exportState.measuredStage, state.startedMs)
             ObsidianSecondaryButton(
                 text = "Cancel Export",
                 onClick = onCancel,
@@ -761,19 +732,15 @@ private fun AutoStepExport(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ObsidianSecondaryButton(
                     text = "Share",
                     onClick = {
                         val res = FormatUtils.shareExportedVideo(context, exportState.outputPath, "VYOMYN Montage")
                         shareErrorMsg = if (res.isFailure) res.exceptionOrNull()?.message else null
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     leadingContent = { Icon(Icons.Outlined.Share, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp)) }
                 )
                 ObsidianSecondaryButton(
@@ -788,13 +755,13 @@ private fun AutoStepExport(
                             savedGalleryMsg = if (res.isSuccess) "Saved to Movies/VYOMYN Studio" else "Save failed: ${res.exceptionOrNull()?.message}"
                         }
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     leadingContent = { Icon(Icons.Outlined.Download, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp)) }
                 )
                 ObsidianSecondaryButton(
                     text = "Projects",
                     onClick = onOpenProjects,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     leadingContent = { Icon(Icons.Outlined.Folder, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp)) }
                 )
             }
@@ -838,29 +805,6 @@ private fun ExportSpecRow(label: String, value: String) {
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = ObsidianColors.TextSecondary)
         Text(value, style = MaterialTheme.typography.titleSmall, color = ObsidianColors.TextPrimary)
-    }
-}
-
-@Composable
-private fun ImportSourceTile(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    ObsidianCard(
-        modifier = modifier,
-        onClick = onClick,
-        contentPadding = PaddingValues(vertical = 14.dp, horizontal = 10.dp)
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Icon(icon, contentDescription = label, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(22.dp))
-            Text(label, style = MaterialTheme.typography.labelLarge)
-        }
     }
 }
 
