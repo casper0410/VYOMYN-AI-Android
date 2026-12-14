@@ -67,7 +67,8 @@ internal class GemmaDirector(private val context: Context) {
 
     private fun enoughMemory(): Boolean {
         val info = ActivityManager.MemoryInfo()
-        context.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return false
+        manager.getMemoryInfo(info)
         return !info.lowMemory && info.availMem >= 4L * 1024 * 1024 * 1024
     }
 
