@@ -76,9 +76,14 @@ object VyomynMultiTrackAudioMixer {
         return meter.summary()
     }
 
+    /** Inspect borrowed decoder PCM in the original presentation clock. */
+    internal fun interface PcmObserver {
+        fun accept(pcm: java.nio.ByteBuffer, ptsUs: Long, rate: Int, channels: Int, floating: Boolean)
+    }
+
     internal fun decode(
         context: Context, asset: MediaAssetRef, clip: AudioClip,
-        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null
+        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null, observer: PcmObserver? = null
     ) {
         val extractor = MediaExtractor()
         try {
@@ -97,7 +102,7 @@ object VyomynMultiTrackAudioMixer {
             try {
                 codec.configure(format, null, null, 0)
                 codec.start()
-                drain(codec, extractor, clip, mixer, checkpoint, meter)
+                drain(codec, extractor, clip, mixer, checkpoint, meter, observer)
             } finally {
                 runCatching { codec.stop() }
                 codec.release()
@@ -109,13 +114,15 @@ object VyomynMultiTrackAudioMixer {
 
     private fun drain(
         codec: MediaCodec, extractor: MediaExtractor, clip: AudioClip,
-        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null
+        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null, observer: PcmObserver? = null
     ) {
         val info = MediaCodec.BufferInfo()
         var inputDone = false
         var track: StreamingPcm.Track? = null
         var configured = false
         var floating = false
+        var rate = 0
+        var channels = 0
         var idleSince = System.nanoTime()
         while (true) {
             checkpoint()
@@ -151,9 +158,11 @@ object VyomynMultiTrackAudioMixer {
                             fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
                         floating = encoding == AudioFormat.ENCODING_PCM_FLOAT
                         check(floating || encoding == AudioFormat.ENCODING_PCM_16BIT) { "Unsupported decoder PCM encoding" }
-                        if (meter != null) require(fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == 2)
-                        else track = requireNotNull(mixer).Track(
-                            fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
+                        rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        if (meter != null) require(channels == 2)
+                        else if (observer == null) track = requireNotNull(mixer).Track(
+                            rate, channels,
                             clip.sourceStartUs, clip.sourceEndUs - clip.sourceStartUs, clip.timelineStartUs,
                             clip.volume, clip.fadeInUs, clip.fadeOutUs
                         )
@@ -161,14 +170,17 @@ object VyomynMultiTrackAudioMixer {
                     val pcm = checkNotNull(codec.getOutputBuffer(output)).order(ByteOrder.nativeOrder())
                     pcm.limit(info.offset + info.size)
                     pcm.position(info.offset)
-                    if (meter != null) meter.accept(pcm,floating)
-                    else checkNotNull(track).accept(pcm, info.presentationTimeUs, floating)
+                    when {
+                        observer != null -> observer.accept(pcm, info.presentationTimeUs, rate, channels, floating)
+                        meter != null -> meter.accept(pcm, floating)
+                        else -> checkNotNull(track).accept(pcm, info.presentationTimeUs, floating)
+                    }
                 }
             } finally {
                 codec.releaseOutputBuffer(output, false)
             }
             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
         }
-        if (meter == null) checkNotNull(track) { "No decoded audio" }.finish()
+        if (meter == null && observer == null) checkNotNull(track) { "No decoded audio" }.finish()
     }
 }

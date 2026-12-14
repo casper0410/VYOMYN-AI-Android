@@ -6,7 +6,11 @@ import com.vyomyn.ai.core.performance.ResourcePolicyManager
 import com.vyomyn.ai.data.storage.ProjectStorageManager
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.ReplayEvidence
+import com.vyomyn.ai.ghost.detectSniperImpacts
 import com.vyomyn.ai.ghost.verifyReplay
+import com.vyomyn.ai.ghost.sniper.SniperRequest
+import com.vyomyn.ai.ghost.sniper.SniperSync
+import com.vyomyn.ai.media.audio.MontageAudio
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -69,14 +73,17 @@ internal class MontageService(
     }
 
     @OptIn(ExperimentalSerializationApi::class)
-    suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null): ProjectDocument =
+    suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null,
+                        sniper: SniperRequest? = null): ProjectDocument =
         withContext(Dispatchers.IO) {
             check(!policy.exportPending && policy.mediaStage.tryLock()) { "Wait for media processing to finish." }
             try {
                 val job = coroutineContext
                 fun checkpoint() {
                     job.ensureActive()
-                    check(!policy.policy.value.shouldInterruptHeavyBackgroundWork && !policy.exportPending) {
+                    val state = policy.policy.value
+                    check(!state.shouldInterruptHeavyBackgroundWork && !policy.exportPending &&
+                        (sniper == null || !state.lowMemoryPressure)) {
                         "Planning stopped for device protection or another export."
                     }
                 }
@@ -90,20 +97,48 @@ internal class MontageService(
                 require(source.matches(Regex("[a-f0-9]{64}")) && !video.isMissing)
                 val file = File(storage.projectDir(doc.id), "ghost-adaptive-$source.json")
                 val evidenceHash = digest(file.inputStream(), ::checkpoint)
-                if (fresh == null) {
-                    require(saved?.evidenceSha256 == evidenceHash) { "Evidence changed. Reanalyze this recording." }
+                fun verifySource() {
                     val input = video.managedCopyPath?.let { File(it).inputStream() }
                         ?: checkNotNull(context.contentResolver.openInputStream(Uri.parse(video.uriString)))
                     require(digest(input, ::checkpoint) == source) { "Source changed. Reimport this recording." }
+                }
+                if (fresh == null) {
+                    require(saved?.evidenceSha256 == evidenceHash) { "Evidence changed. Reanalyze this recording." }
+                    verifySource()
                 }
                 val evidence = fresh ?: file.inputStream().buffered().use { Json.decodeFromStream<ReplayEvidence>(it) }
                 verifyReplay(evidence)
                 val plan = EditNet.fromScan(video.id, source, evidenceHash, evidence,
                     if (fresh == null) doc.revision else doc.revision + 1, ::checkpoint)
                 checkpoint()
-                val result = if (fresh != null) EditNet.assemble(doc, plan) else doc
-                EditNet.verifyTimeline(result, plan)
-                result
+                fun presentationTicks() = LongArray(evidence.framePtsUs.size + 1) { index ->
+                    evidence.framePtsUs.getOrElse(index) { evidence.durationUs } * 6L
+                }
+                if (fresh != null || sniper != null) {
+                    val baseline = if (fresh != null) plan else {
+                        require(doc.sniperSync == null) { "Start from a validated Normal Montage." }
+                        EditNet.verifyTimeline(doc, plan)
+                        plan.copy(revision = doc.revision + 1)
+                    }
+                    if (sniper == null) return@withContext EditNet.assemble(doc, baseline)
+                    val pts = presentationTicks()
+                    val original = EditNet.assemble(doc, baseline)
+                    SniperSync.validateRequest(baseline, pts, sniper)
+                    val request = if (sniper.impacts.isEmpty()) {
+                        val automatic = detectSniperImpacts(context, video, baseline, pts, ::checkpoint)
+                        if (automatic.isNotEmpty()) verifySource()
+                        sniper.copy(impacts = automatic)
+                    } else sniper
+                    val decision = MontageAudio.prepareSniper(context, original, pts, request, ::checkpoint)
+                    val adjusted = SniperSync.apply(baseline, pts, decision)
+                    val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision)
+                    EditNet.verifyTimeline(result, adjusted)
+                    result
+                } else {
+                    val expected = doc.sniperSync?.let { SniperSync.apply(plan, presentationTicks(), it) } ?: plan
+                    EditNet.verifyTimeline(doc, expected)
+                    doc
+                }
             } finally {
                 policy.mediaStage.unlock()
             }

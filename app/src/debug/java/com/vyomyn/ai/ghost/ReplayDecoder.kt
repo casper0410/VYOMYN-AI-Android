@@ -86,25 +86,30 @@ internal class ReplayDecoder(
     var hardware = false
         private set
 
-    private fun open(format: MediaFormat): MediaCodec {
+    private var rotation = 0
+
+    private fun open(format: MediaFormat, counterLayout: Boolean): MediaCodec {
         val mime = format.getString(MediaFormat.KEY_MIME)!!
         require(mime == MediaFormat.MIMETYPE_VIDEO_AVC || mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
             "Only AVC and HEVC replays are supported"
         }
-        val standard = format.getInteger(MediaFormat.KEY_COLOR_STANDARD, -1)
-        val range = format.getInteger(MediaFormat.KEY_COLOR_RANGE, -1)
-        val transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, -1)
-        require(standard in listOf(MediaFormat.COLOR_STANDARD_BT601_PAL, MediaFormat.COLOR_STANDARD_BT601_NTSC) &&
-            range == MediaFormat.COLOR_RANGE_LIMITED && transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
-            "Requires tagged limited-range BT.601 SDR gameplay"
+        val sourceRotation = format.getInteger(MediaFormat.KEY_ROTATION, 0)
+        require(sourceRotation in listOf(0, 90, 180, 270))
+        if (counterLayout) {
+            val standard = format.getInteger(MediaFormat.KEY_COLOR_STANDARD, -1)
+            val range = format.getInteger(MediaFormat.KEY_COLOR_RANGE, -1)
+            val transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, -1)
+            require(standard in listOf(MediaFormat.COLOR_STANDARD_BT601_PAL, MediaFormat.COLOR_STANDARD_BT601_NTSC) &&
+                range == MediaFormat.COLOR_RANGE_LIMITED && transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
+                "Requires tagged limited-range BT.601 SDR gameplay"
+            }
+            crop = ReplayCrop(format.getInteger(MediaFormat.KEY_WIDTH), format.getInteger(MediaFormat.KEY_HEIGHT), sourceRotation)
         }
-        val layout = ReplayCrop(format.getInteger(MediaFormat.KEY_WIDTH), format.getInteger(MediaFormat.KEY_HEIGHT),
-            format.getInteger(MediaFormat.KEY_ROTATION, 0))
         val duration = format.getLong(MediaFormat.KEY_DURATION)
         require(duration > 0)
-        if (name.isNotEmpty()) check(duration == durationUs && crop.rotation == layout.rotation)
+        if (name.isNotEmpty()) check(duration == durationUs && sourceRotation == rotation)
         durationUs = duration
-        crop = layout
+        rotation = sourceRotation
         format.setInteger(MediaFormat.KEY_ROTATION, 0)
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
         val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
@@ -131,6 +136,24 @@ internal class ReplayDecoder(
 
     /** A cropped image is borrowed only on demand, and never escapes the output buffer lifetime. */
     fun decode(fromUs: Long = 0, throughUs: Long? = null, onFrame: (Long, () -> ByteArray) -> Unit) {
+        decodeFrames(fromUs, throughUs, counterLayout = true) { time, image, _ ->
+            onFrame(time) { image.read { crop.extract(it) } }
+        }
+    }
+
+    private interface ImageReader {
+        fun <T> read(consume: (Image) -> T): T
+    }
+
+    /** A frame reader owns the image only for the duration of its callback. */
+    fun decodeVisual(fromUs: Long, throughUs: Long, onFrame: (Long, Image, Int) -> Unit) {
+        decodeFrames(fromUs, throughUs, counterLayout = false) { time, read, displayRotation ->
+            if (time >= fromUs) read.read { onFrame(time, it, displayRotation) }
+        }
+    }
+
+    private fun decodeFrames(fromUs: Long, throughUs: Long?, counterLayout: Boolean,
+                             onFrame: (Long, ImageReader, Int) -> Unit) {
         val extractor = MediaExtractor()
         try {
             if (asset.managedCopyPath != null) extractor.setDataSource(asset.managedCopyPath)
@@ -139,8 +162,13 @@ internal class ReplayDecoder(
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             }
             extractor.selectTrack(track)
-            if (fromUs > 0) extractor.seekTo(fromUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            val codec = open(extractor.getTrackFormat(track))
+            if (fromUs > 0) {
+                extractor.seekTo(fromUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                if (!counterLayout) require(extractor.sampleTime >= 0 && fromUs - extractor.sampleTime <= 5_000_000) {
+                    "Previous video keyframe is outside the sniper decode budget"
+                }
+            }
+            val codec = open(extractor.getTrackFormat(track), counterLayout)
             try {
                 pump(codec, extractor, throughUs, onFrame)
             } finally {
@@ -151,14 +179,16 @@ internal class ReplayDecoder(
 
     private fun pump(
         codec: MediaCodec, extractor: MediaExtractor, throughUs: Long?,
-        frame: (Long, () -> ByteArray) -> Unit
+        frame: (Long, ImageReader, Int) -> Unit
     ) {
         val info = MediaCodec.BufferInfo()
         val pending = HashSet<Long>()
         var eof = false
         var previous = -1L
+        var progressAt = System.nanoTime()
         while (true) {
             checkpoint()
+            check(System.nanoTime() - progressAt < 15_000_000_000L) { "Replay decoder stalled" }
             if (!eof) {
                 val i = codec.dequeueInputBuffer(2_000)
                 if (i >= 0) {
@@ -176,16 +206,17 @@ internal class ReplayDecoder(
             }
             val i = codec.dequeueOutputBuffer(info, if (eof) 10_000L else 2_000L)
             if (i < 0) continue
+            progressAt = System.nanoTime()
             try {
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                     val time = info.presentationTimeUs
                     check(time > previous && pending.remove(time)) { "Invalid decoder presentation clock" }
                     previous = time
                     if (throughUs != null && time > throughUs) return
-                    frame(time) {
-                        checkNotNull(codec.getOutputImage(i)) { "Decoder cannot expose YUV pixels" }
-                            .use { crop.extract(it) }
-                    }
+                    frame(time, object : ImageReader {
+                        override fun <T> read(consume: (Image) -> T): T =
+                            checkNotNull(codec.getOutputImage(i)) { "Decoder cannot expose YUV pixels" }.use(consume)
+                    }, rotation)
                     if (time == throughUs) return
                 }
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
