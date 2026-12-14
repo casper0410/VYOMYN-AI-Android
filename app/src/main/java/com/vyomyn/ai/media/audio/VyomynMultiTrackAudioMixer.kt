@@ -41,9 +41,42 @@ object VyomynMultiTrackAudioMixer {
         outputWavFile
     }
 
+    /** One decoder after Transformer releases the encoder. Meter the actual AAC
+     * output independently of the PCM writer, including silent and final blocks. */
+    internal class Peak {
+        private val channels = DoubleArray(2)
+        private var rails = 0L
+        private var frames = 0L
+        fun accept(pcm: java.nio.ByteBuffer, floating: Boolean) {
+            require(pcm.remaining() % (if (floating) 8 else 4) == 0)
+            while (pcm.hasRemaining()) {
+                for (ch in 0..1) {
+                    val x = if (floating) pcm.float.toDouble() else pcm.short / 32768.0
+                    require(x.isFinite())
+                    if (x >= 32767.0/32768 || x <= -1.0) rails++
+                    channels[ch] = maxOf(channels[ch], kotlin.math.abs(x))
+                }
+                frames++
+            }
+        }
+        fun summary(): String {
+            require(frames > 0) { "No decoded AAC samples" }
+            return "Decoded stereo peak %.3f / %.3f · %d full-scale samples".format(channels[0],channels[1],rails)
+        }
+    }
+
+    internal fun inspectAac(context: Context, file: File, token: ExportCancellationToken): String {
+        val asset = MediaAssetRef(uriString = Uri.fromFile(file).toString(), managedCopyPath = file.absolutePath,
+            displayName = "Output", kind = com.vyomyn.ai.domain.model.MediaAssetKind.VIDEO)
+        val meter = Peak()
+        decode(context,asset,AudioClip(assetId = asset.id,label = "AAC",sourceEndUs = Long.MAX_VALUE),null,
+            { check(!token.isCancelled) },meter)
+        return meter.summary()
+    }
+
     internal fun decode(
         context: Context, asset: MediaAssetRef, clip: AudioClip,
-        mixer: StreamingPcm, checkpoint: () -> Unit
+        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null
     ) {
         val extractor = MediaExtractor()
         try {
@@ -62,7 +95,7 @@ object VyomynMultiTrackAudioMixer {
             try {
                 codec.configure(format, null, null, 0)
                 codec.start()
-                drain(codec, extractor, clip, mixer, checkpoint)
+                drain(codec, extractor, clip, mixer, checkpoint, meter)
             } finally {
                 runCatching { codec.stop() }
                 codec.release()
@@ -74,11 +107,12 @@ object VyomynMultiTrackAudioMixer {
 
     private fun drain(
         codec: MediaCodec, extractor: MediaExtractor, clip: AudioClip,
-        mixer: StreamingPcm, checkpoint: () -> Unit
+        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null
     ) {
         val info = MediaCodec.BufferInfo()
         var inputDone = false
         var track: StreamingPcm.Track? = null
+        var configured = false
         var floating = false
         var idleSince = System.nanoTime()
         while (true) {
@@ -101,20 +135,22 @@ object VyomynMultiTrackAudioMixer {
                 }
             }
             val output = codec.dequeueOutputBuffer(info, 5_000L)
-            if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && track != null) {
+            if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && configured) {
                 error("Audio format changed during decode. Stopping to preserve sync.")
             }
             if (output < 0) continue
             idleSince = System.nanoTime()
             try {
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                    if (track == null) {
+                    if (!configured) {
+                        configured = true
                         val fmt = codec.getOutputFormat(output)
                         val encoding = if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING))
                             fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
                         floating = encoding == AudioFormat.ENCODING_PCM_FLOAT
                         check(floating || encoding == AudioFormat.ENCODING_PCM_16BIT) { "Unsupported decoder PCM encoding" }
-                        track = mixer.Track(
+                        if (meter != null) require(fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == 2)
+                        else track = requireNotNull(mixer).Track(
                             fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
                             clip.sourceStartUs, clip.sourceEndUs - clip.sourceStartUs, clip.timelineStartUs,
                             clip.volume, clip.fadeInUs, clip.fadeOutUs
@@ -123,13 +159,14 @@ object VyomynMultiTrackAudioMixer {
                     val pcm = checkNotNull(codec.getOutputBuffer(output)).order(ByteOrder.nativeOrder())
                     pcm.limit(info.offset + info.size)
                     pcm.position(info.offset)
-                    track.accept(pcm, info.presentationTimeUs, floating)
+                    if (meter != null) meter.accept(pcm,floating)
+                    else checkNotNull(track).accept(pcm, info.presentationTimeUs, floating)
                 }
             } finally {
                 codec.releaseOutputBuffer(output, false)
             }
             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
         }
-        checkNotNull(track) { "No decoded audio" }.finish()
+        if (meter == null) checkNotNull(track) { "No decoded audio" }.finish()
     }
 }

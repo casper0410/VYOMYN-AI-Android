@@ -63,6 +63,9 @@ android {
             all { test ->
                 val explicitM2 = (findProperty("robolectric.localM2") as? String)
                     ?: System.getenv("ROBOLECTRIC_LOCAL_M2")
+                if (explicitM2.isNullOrBlank() && System.getenv("GITHUB_ACTIONS") == "true") {
+                    test.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+                }
                 if (!explicitM2.isNullOrBlank()) {
                     val m2Dir = file(explicitM2)
                     if (m2Dir.exists()) {

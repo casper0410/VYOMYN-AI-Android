@@ -98,6 +98,16 @@ class BeatSyncTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun decodedMeterCountsPcmAndFloatRails() {
+        val meter = com.vyomyn.ai.media.audio.VyomynMultiTrackAudioMixer.Peak()
+        meter.accept(ByteBuffer.allocate(4).putShort(-32768).putShort(16384).apply { flip() },false)
+        meter.accept(ByteBuffer.allocate(8).putFloat(.25f).putFloat(1f).apply { flip() },true)
+        assertTrue(meter.summary().contains("2 full-scale samples"))
+        assertThrows(IllegalArgumentException::class.java) {
+            meter.accept(ByteBuffer.allocate(8).putFloat(Float.NaN).putFloat(0f).apply { flip() },true)
+        }
+    }
+
     @Test fun presentationCadenceAndSync() {
         fun track(n: Int, hz: Int, skip: IntRange = IntRange.EMPTY) = OutputPacing().apply {
             repeat(n) { if (it !in skip) accept(it*1000000L/hz) }

@@ -201,7 +201,11 @@ class Media3ExportBackend(
             }
 
             val audit = try {
-                OutputPacing.audit(tempOutputFile,doc,cancellationToken)
+                val pacing = OutputPacing.audit(tempOutputFile,doc,cancellationToken)
+                if (com.vyomyn.ai.media.audio.MontageAudio.active(doc)) {
+                    onProgress(Float.NaN, "Checking decoded stereo peaks")
+                    listOf(pacing,VyomynMultiTrackAudioMixer.inspectAac(context,tempOutputFile,cancellationToken))
+                } else listOf(pacing)
             } catch (e: Exception) {
                 if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
                 return ExportBackendOutcome.Failure("OUTPUT_PACING_FAILED",e.message ?: "Output timing validation failed.")

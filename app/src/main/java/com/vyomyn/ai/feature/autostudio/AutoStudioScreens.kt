@@ -758,6 +758,9 @@ private fun AutoStepExport(
                     ExportSpecRow("Resolution", "${state.exportSettings.resolution.label} (${w}x${h})")
                     ExportSpecRow("Requested cadence", "${state.exportSettings.frameRate} fps")
                     ExportSpecRow("Verified Size", FormatUtils.formatFileSize(exportState.outputSizeBytes))
+                    exportState.warnings.forEach { message ->
+                        Text(message,style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
 

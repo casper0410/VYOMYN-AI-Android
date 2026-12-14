@@ -51,6 +51,25 @@ class ExoPlayerPreviewController(
     private val context: Context, private val montage: Boolean = false
 ) : MediaPreviewController {
 
+    private val transport by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private var fadingOut = false
+
+    // Only transport edges use a player gain ramp. All creative gain is in PCM.
+    private fun ramp(p: ExoPlayer, to: Float, done: () -> Unit = {}) {
+        transport.removeCallbacksAndMessages(null)
+        val from = p.volume
+        fadingOut = to == 0f
+        fun step(n: Int) {
+            if (exoPlayer !== p) return
+            p.volume = from + (to-from)*n/6f
+            if (n == 6) {
+                fadingOut = false
+                done()
+            } else transport.postDelayed({ step(n+1) },5)
+        }
+        step(1)
+    }
+
     private var mix: File? = null
     override fun setMontageAudio(file: File?) {
         if (mix != file) lastPreparedSignature = null
@@ -68,6 +87,9 @@ class ExoPlayerPreviewController(
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (montage && isPlaying && !fadingOut) exoPlayer?.let { p ->
+                if (p.volume < 1f) ramp(p,1f)
+            }
             _events.value = _events.value.copy(isPlaying = isPlaying, ended = false)
         }
 
@@ -200,8 +222,19 @@ class ExoPlayerPreviewController(
         val sourceOffsetMs = (sourceOffsetUs / 1000L).coerceIn(0L, (clip.sourceDurationUs / 1000L).coerceAtLeast(0L))
 
         if (targetIndex < p.mediaItemCount) {
-            p.seekTo(targetIndex, sourceOffsetMs)
-            applyClipPlaybackParams(clip)
+            if (montage) {
+                fun seek() {
+                    transport.removeCallbacksAndMessages(null)
+                    fadingOut = false
+                    p.volume = 0f
+                    p.seekTo(targetIndex,sourceOffsetMs)
+                    if (p.isPlaying) ramp(p,1f)
+                }
+                if (p.isPlaying) ramp(p,0f,::seek) else seek()
+            } else {
+                p.seekTo(targetIndex, sourceOffsetMs)
+                applyClipPlaybackParams(clip)
+            }
         }
     }
 
@@ -225,11 +258,26 @@ class ExoPlayerPreviewController(
         if (play && p.playbackState == Player.STATE_ENDED) {
             p.seekTo(0, 0L)
         }
-        p.playWhenReady = play
+        if (montage && !play && p.isPlaying) {
+            ramp(p,0f) { p.pause() }
+        } else {
+            if (montage) {
+                transport.removeCallbacksAndMessages(null)
+                fadingOut = false
+                if (play && !p.isPlaying) p.volume = 0f
+                if (play && p.isPlaying) ramp(p,1f)
+            }
+            p.playWhenReady = play
+        }
     }
 
     override fun togglePlayPause(): Boolean {
         val p = exoPlayer ?: return false
+        if (montage) {
+            val play = fadingOut || !p.playWhenReady || p.playbackState == Player.STATE_ENDED
+            setPlaying(play)
+            return play
+        }
         if (p.playbackState == Player.STATE_ENDED) {
             p.seekTo(0, 0L)
             p.playWhenReady = true
@@ -258,6 +306,8 @@ class ExoPlayerPreviewController(
     }
 
     override fun release() {
+        if (montage) transport.removeCallbacksAndMessages(null)
+        fadingOut = false
         mix = null
         runCatching {
             exoPlayer?.removeListener(playerListener)
