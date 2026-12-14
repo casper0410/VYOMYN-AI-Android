@@ -351,9 +351,12 @@ class ProjectRepository(
         lockFor(committed.id).withLock {
             val latestSnap = projectDao.getVerifiedSnapshotsForProject(committed.id)
                 .firstOrNull { it.commitSeq == committed.commitSeq }
-                ?: projectDao.getVerifiedSnapshotsForProject(committed.id).firstOrNull()
                 ?: return@withContext Result.failure(IllegalStateException("Pinned snapshot not found in database"))
 
+            if (latestSnap.revision != committed.revision ||
+                loadPinnedSnapshotDocument(latestSnap.filePath, latestSnap.checksumSha256) != committed) {
+                return@withContext Result.failure(IllegalStateException("Export snapshot identity mismatch"))
+            }
             projectDao.setSnapshotPinned(latestSnap.snapshotId, true)
             Result.success(
                 PinnedExportSnapshot(

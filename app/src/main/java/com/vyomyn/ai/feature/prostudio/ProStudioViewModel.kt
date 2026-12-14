@@ -210,7 +210,7 @@ class ProStudioViewModel(
             globalActiveExport.collect { job ->
                 val doc = _uiState.value.document ?: return@collect
                 val prepared = ghostPreview ?: return@collect
-                if (doc.montagePlan?.revision != doc.revision) return@collect
+                if (!doc.hasPinnedMontage) return@collect
                 if (job != null) previewController.release()
                 else if (previewController.player == null && prepared.exists()) {
                     previewController.setMontageAudio(prepared.file,prepared.effect)
@@ -277,7 +277,7 @@ class ProStudioViewModel(
                     ?: error("Project could not be loaded.")
                 if (!loadGate.accepts(ticket)) return@launch
                 check(doc.id == projectId) { "Loaded project identity mismatch." }
-                if (doc.montagePlan?.revision == doc.revision) {
+                if (doc.hasPinnedMontage) {
                     container.montageService.resolve(doc)
                     if (!loadGate.accepts(ticket)) return@launch
                     prepared = container.montageService.previewMix(doc)
@@ -1162,12 +1162,7 @@ class ProStudioViewModel(
                 },
                 codec = codec ?: d.exportSettings.codec
             )
-            d.copy(
-                aspectRatio = aspectRatio ?: d.aspectRatio,
-                exportSettings = updatedSettings,
-                revision = d.revision + 1L,
-                updatedAtMs = System.currentTimeMillis()
-            )
+            d.withExportSettings(updatedSettings, aspectRatio ?: d.aspectRatio)
         }
     }
 
@@ -1179,9 +1174,11 @@ class ProStudioViewModel(
         previewController.setPlaying(false)
         container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
         _uiState.update { it.copy(isPlaying = false, statusNotice = null) }
-        val pinned = doc.montagePlan?.revision == doc.revision
+        val pinned = doc.hasPinnedMontage
         if (pinned) previewController.release()
-        val admittedJobId = container.exportCoordinator.startExport(doc,fromPreview = pinned)
+        // Encoding-only descendants retain the editorial plan but need their own exact export snapshot.
+        val admittedJobId = container.exportCoordinator.startExport(doc,
+            fromPreview = pinned && doc.montageEncodingRevision != doc.revision)
         if (admittedJobId == null) {
             if (pinned && globalActiveExport.value == null) ghostPreview?.let {
                 previewController.setMontageAudio(it.file,it.effect)
