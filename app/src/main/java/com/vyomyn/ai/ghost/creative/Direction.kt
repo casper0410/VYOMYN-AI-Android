@@ -55,6 +55,11 @@ internal object Direction {
                     add("shutter",round(p).toLong(),13,23,min(1.0,.35*beat.weight+.36))
             }
         }
-        return Plan(joins,effects.sortedBy { it.us })
+        val selection = doc.gemmaSelection?.takeIf { doc.sniperSync == null &&
+            it.revision == doc.revision && it.evidenceSha256 == edl.evidenceSha256 }
+        return Plan(
+            if (selection == null) joins else joins.filter { it.us in selection.joins },
+            effects.sortedBy { it.us }.filter { selection == null || GemmaAccentKey(it.us, it.kind) in selection.accents }
+        )
     }
 }
