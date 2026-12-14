@@ -65,7 +65,7 @@ internal object Direction {
             }
         }
         val selection = doc.gemmaSelection?.takeIf { doc.sniperSync?.version != 1 &&
-            it.revision == doc.revision && it.evidenceSha256 == edl.evidenceSha256 }
+            it.revision == edl.revision && it.evidenceSha256 == edl.evidenceSha256 }
         return Plan(
             if (selection == null) joins else joins.filter { it.us in selection.joins },
             effects.sortedBy { it.us }.filter { selection == null || GemmaAccentKey(it.us, it.kind) in selection.accents }

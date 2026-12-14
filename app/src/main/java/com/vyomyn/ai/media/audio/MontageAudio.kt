@@ -15,7 +15,7 @@ import com.vyomyn.ai.media.effects.GhostEffect
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal object MontageAudio {
-    fun active(doc: ProjectDocument) = doc.montagePlan?.revision == doc.revision &&
+    fun active(doc: ProjectDocument) = doc.hasPinnedMontage &&
         (doc.audioClips.isNotEmpty() || doc.assets.any { it.id == doc.montagePlan?.assetId && it.hasAudio })
 
     fun workspace(doc: ProjectDocument): Long {
@@ -128,7 +128,7 @@ internal object MontageAudio {
             var cues = emptyList<BeatSync.Cue>()
             StereoBus(raw, StreamingPcm.framesFor(song.durationUs).toInt()).use { bus ->
                 val pins = context.getSharedPreferences("ghost_creative_v1", Context.MODE_PRIVATE)
-                val legacyKey = "${doc.id}/${doc.revision}/${plan.evidenceSha256}/${song.id}"
+                val legacyKey = "${doc.id}/${plan.revision}/${plan.evidenceSha256}/${song.id}"
                 val peaks = if (Small0Music.enabled && !pins.contains(legacyKey))
                     Small0Music.analyze(context, bus, pcmHash(raw, check), check) else null
                 GhostMix.arrange(bus, StreamingPcm.framesFor(doc.totalDurationUs).toInt(),
@@ -144,7 +144,7 @@ internal object MontageAudio {
         val video = doc.assets.single { it.id == plan.assetId }
         val song = doc.assets.singleOrNull { it.id == doc.autoConfig.musicAssetId }
         val pins = context.getSharedPreferences("ghost_creative_v1", Context.MODE_PRIVATE)
-        val legacyKey = "${doc.id}/${doc.revision}/${plan.evidenceSha256}/${song?.id}"
+        val legacyKey = "${doc.id}/${plan.revision}/${plan.evidenceSha256}/${song?.id}"
         val experimentalNormal = song != null && doc.sniperSync == null && Small0Music.enabled && !pins.contains(legacyKey)
         val dir = requireNotNull(output.parentFile)
         require(dir.usableSpace > workspace(doc)+64L*1024*1024) { "Free more space for stereo mixing." }

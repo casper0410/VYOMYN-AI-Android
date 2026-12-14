@@ -215,7 +215,7 @@ internal object EditNet {
             listOf(AudioClip(assetId = it.id, label = it.displayName, sourceEndUs = minOf(cursor, it.durationUs)))
         }.orEmpty()
         return draft.copy(videoClips = clips, audioClips = audio, revision = plan.revision,
-            autoConfig = draft.autoConfig.copy(targetDurationUs = cursor), montagePlan = plan, sniperSync = null, gemmaSelection = null, sniperMusicPeaks = null,
+            autoConfig = draft.autoConfig.copy(targetDurationUs = cursor), montagePlan = plan, sniperSync = null, gemmaSelection = null, sniperMusicPeaks = null, montageEncodingRevision = null,
             updatedAtMs = System.currentTimeMillis())
     }
 
@@ -223,7 +223,7 @@ internal object EditNet {
         val saved = requireNotNull(doc.montagePlan)
         require(saved == expected) { "Evidence or montage revision changed." }
         validate(saved)
-        require(doc.revision == saved.revision && !doc.hasMissingAssets)
+        require(doc.pinnedMontageRevision == saved.revision && !doc.hasMissingAssets)
         require(doc.videoClips.size == saved.spans.size)
         var time = 0L
         doc.videoClips.forEachIndexed { i, clip ->

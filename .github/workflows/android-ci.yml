@@ -2,7 +2,7 @@ name: VYOMYN AI Android CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, integration/consolidated-apk ]
   pull_request:
     branches: [ main ]
 
@@ -11,7 +11,7 @@ permissions:
 
 # Combined integration APK enables Small0; standalone Gradle default remains DSP-only.
 env:
-  ORG_GRADLE_PROJECT_ghostBeatThis: ${{ github.head_ref == 'integration/ghost-v2' && 'true' || 'false' }}
+  ORG_GRADLE_PROJECT_ghostBeatThis: ${{ (github.head_ref == 'integration/ghost-v2' || github.ref == 'refs/heads/integration/consolidated-apk' || github.head_ref == 'integration/consolidated-apk') && 'true' || 'false' }}
 
 concurrency:
   group: vyomyn-android-ci-${{ github.ref }}
