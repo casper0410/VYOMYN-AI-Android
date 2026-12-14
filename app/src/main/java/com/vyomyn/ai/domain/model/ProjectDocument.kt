@@ -422,7 +422,8 @@ data class ProjectDocument(
     val lastExportedPath: String? = null,
     val lastExportedSizeBytes: Long = 0L,
     val lastExportedRevision: Long? = null,
-    val thumbnailPath: String? = null
+    val thumbnailPath: String? = null,
+    val montagePlan: com.vyomyn.ai.ghost.edit.MontagePlan? = null
 ) {
     val totalDurationUs: Long
         get() {

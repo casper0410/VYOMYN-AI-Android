@@ -203,6 +203,19 @@ class ProStudioViewModel(
             }
         }
 
+        viewModelScope.launch {
+            globalActiveExport.collect { job ->
+                val doc = _uiState.value.document ?: return@collect
+                val prepared = ghostPreview ?: return@collect
+                if (doc.montagePlan?.revision != doc.revision) return@collect
+                if (job != null) previewController.release()
+                else if (previewController.player == null && prepared.exists()) {
+                    previewController.setMontageAudio(prepared.file,prepared.effect)
+                    previewController.prepareForProject(doc,preservePlayheadUs = _uiState.value.playheadUs)
+                }
+            }
+        }
+
         // Observe real ExoPlayer events (EOF, errors — Audit E10)
         viewModelScope.launch {
             previewController.events.collect { ev ->
@@ -232,6 +245,8 @@ class ProStudioViewModel(
         }
     }
 
+    private var ghostPreview: com.vyomyn.ai.ghost.edit.MontageService.Preview? = null
+
     fun openProject(projectId: String) {
         savedStateHandle[KEY_PROJECT_ID] = projectId
         viewModelScope.launch {
@@ -241,6 +256,21 @@ class ProStudioViewModel(
             if (doc == null) {
                 _uiState.update { it.copy(isLoading = false, statusNotice = "Project could not be loaded.") }
                 return@launch
+            }
+            previewController.release()
+            ghostPreview?.delete()
+            ghostPreview = null
+            if (doc.montagePlan?.revision == doc.revision) {
+                try {
+                    container.montageService.resolve(doc)
+                    ghostPreview = container.montageService.previewMix(doc)
+                    previewController.setMontageAudio(ghostPreview?.file,ghostPreview?.effect)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _uiState.update { it.copy(isLoading=false,statusNotice=e.message ?: "Cannot prepare GHOST preview") }
+                    return@launch
+                }
             }
             applyLoadedDocument(doc)
         }
@@ -302,7 +332,7 @@ class ProStudioViewModel(
     private fun applyLoadedDocument(doc: ProjectDocument) {
         val proxyMap = container.proxyMediaManager.proxiesByAssetId.value
         previewController.prepareForProject(doc, proxyMap)
-        container.proxyMediaManager.requestProxiesForAssets(doc.assets)
+        if (ghostPreview == null) container.proxyMediaManager.requestProxiesForAssets(doc.assets)
 
         val firstVideoId = doc.videoClips.firstOrNull()?.id
         _uiState.update {
@@ -320,7 +350,7 @@ class ProStudioViewModel(
                 canRedo = history.canRedo
             )
         }
-        loadMediaVisualsAsync(doc)
+        if (ghostPreview == null) loadMediaVisualsAsync(doc)
     }
 
     private fun loadMediaVisualsAsync(doc: ProjectDocument) {
@@ -934,7 +964,7 @@ class ProStudioViewModel(
         val start = _uiState.value.playheadUs
         val end = start + 3_000_000L
         val item = TextOverlayItem(
-            text = text.ifBlank { if (isWatermark) "VYOMYN AI" else "Title" },
+            text = text.ifBlank { if (isWatermark) "VYOMYN Studio" else "Title" },
             isCaption = isCaption,
             isWatermark = isWatermark,
             startUs = start,
@@ -1114,8 +1144,14 @@ class ProStudioViewModel(
         previewController.setPlaying(false)
         container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
         _uiState.update { it.copy(isPlaying = false, statusNotice = null) }
-        val admittedJobId = container.exportCoordinator.startExport(doc)
+        val pinned = doc.montagePlan?.revision == doc.revision
+        if (pinned) previewController.release()
+        val admittedJobId = container.exportCoordinator.startExport(doc,fromPreview = pinned)
         if (admittedJobId == null) {
+            if (pinned && globalActiveExport.value == null) ghostPreview?.let {
+                previewController.setMontageAudio(it.file,it.effect)
+                previewController.prepareForProject(doc,preservePlayheadUs = _uiState.value.playheadUs)
+            }
             _uiState.update {
                 it.copy(statusNotice = "Another project export is currently running. Wait for it to finish.")
             }
@@ -1144,6 +1180,7 @@ class ProStudioViewModel(
         container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
         container.resourcePolicyManager.releaseRefreshLease(LEASE_SCRUB)
         previewController.release()
+        ghostPreview?.delete()
         container.voiceOverRecorder.cancelRecording()
     }
 }

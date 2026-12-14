@@ -1,0 +1,79 @@
+package com.vyomyn.ai.ghost.api
+
+import com.vyomyn.ai.domain.model.MediaAssetRef
+import kotlinx.serialization.Serializable
+
+/** Separate from verified montage capabilities. Only accepts an explicitly scoped local replay. */
+fun interface ReplayAnalyzer {
+    suspend fun analyze(
+        projectId: String,
+        asset: MediaAssetRef,
+        singlePlayerImmersive: Boolean,
+        adaptive: Boolean,
+        progress: (String, Float) -> Unit
+    ): ReplayEvidence
+}
+
+@Serializable
+data class CounterObservation(
+    val frame: Int,
+    val ptsUs: Long,
+    val tick: Long,
+    val hudRatio: Float,
+    val raw: Int?,
+    val layoutIndex: Int?,
+    val corrected: Int? = raw,
+    val window: Int? = null
+)
+
+@Serializable
+data class ReviewWindow(val start: Long, val endInclusive: Long, val reasons: List<String>)
+
+@Serializable
+data class CounterChange(
+    val id: String,
+    val before: Int,
+    val after: Int,
+    val previousReadTick: Long,
+    val firstChangedTick: Long,
+    val lastSupportTick: Long?,
+    val supportFrames: Int,
+    val status: String,
+    val reviewRequired: Boolean,
+    val protectStartTick: Long,
+    val protectEndExclusiveTick: Long
+)
+
+@Serializable
+data class ReplayDiagnostics(
+    val decoder: String,
+    val hardware: Boolean,
+    val color: String,
+    val duplicates: Int,
+    val inferenceCalls: Int,
+    val inferenceMs: Long,
+    val baselineMs: Long,
+    val adaptiveMs: Long,
+    val elapsedMs: Long
+)
+
+/** Step 57.2 input evidence only. Timing uncertainty is retained separately from display PTS. */
+@Serializable
+data class ReplayEvidence(
+    val sourceSha256: String,
+    val modelSha256: String,
+    val rotationDegrees: Int,
+    val durationUs: Long,
+    val framePtsUs: LongArray,
+    val baseline: List<CounterObservation>,
+    val windows: List<ReviewWindow>,
+    val adaptiveEnabled: Boolean,
+    val dense: List<CounterObservation>,
+    val candidates: List<CounterChange>,
+    val issues: List<CounterChange>,
+    val diagnostics: ReplayDiagnostics,
+    val schema: String = "ghost.replay/1",
+    val clockHz: Int = 6_000_000,
+    val ptsTimeBase: String = "1/1000000",
+    val authority: String = "review_only"
+)

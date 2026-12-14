@@ -13,10 +13,24 @@ android {
         applicationId = "com.aistudio.vyomynai.vymnkr"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0-alpha.1"
+        versionCode = 4
+        versionName = "1.0.0-alpha.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    // Opt-in persistent developer keystore. Never expose signing secrets to PR jobs.
+    providers.environmentVariable("VYOMYN_DEBUG_KEYSTORE").orNull?.let { location ->
+        signingConfigs.getByName("debug") {
+            val keyFile = file(location).canonicalFile
+            require(keyFile.isFile && !keyFile.toPath().startsWith(rootDir.canonicalFile.toPath())) {
+                "Use an existing debug keystore outside the checkout"
+            }
+            storeFile = keyFile
+            storePassword = providers.environmentVariable("VYOMYN_DEBUG_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("VYOMYN_DEBUG_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("VYOMYN_DEBUG_KEY_PASSWORD").get()
+        }
     }
 
     buildTypes {
@@ -49,6 +63,9 @@ android {
             all { test ->
                 val explicitM2 = (findProperty("robolectric.localM2") as? String)
                     ?: System.getenv("ROBOLECTRIC_LOCAL_M2")
+                if (explicitM2.isNullOrBlank() && System.getenv("GITHUB_ACTIONS") == "true") {
+                    test.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+                }
                 if (!explicitM2.isNullOrBlank()) {
                     val m2Dir = file(explicitM2)
                     if (m2Dir.exists()) {
@@ -104,6 +121,9 @@ dependencies {
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.androidx.compose.ui.test.junit4)
 
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    debugImplementation("com.google.ai.edge.litert:litert:2.4.1")
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 }

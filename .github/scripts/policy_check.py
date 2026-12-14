@@ -130,7 +130,17 @@ def find_destructive_migration_invocations(source: str) -> list[int]:
     return hits
 
 
+def prohibited_ai_dependency(line: str) -> bool:
+    # Step 57.1 permits only the pinned, bundled CPU runtime in debug builds.
+    return bool(PROHIBITED_AI_DEP.search(line)) and line.strip() != (
+        'debugImplementation("com.google.ai.edge.litert:litert:2.4.1")'
+    )
+
+
 def run_self_tests() -> None:
+    assert not prohibited_ai_dependency('debugImplementation("com.google.ai.edge.litert:litert:2.4.1")')
+    assert prohibited_ai_dependency('implementation("com.google.ai.edge.litert:litert:2.4.1")')
+    assert prohibited_ai_dependency('debugImplementation("com.google.ai.client:generativeai:1")')
     negative_fixtures = [
         "// Never call fallbackToDestructiveMigration() in production\nval x = 1",
         "/* nested /* comment fallbackToDestructiveMigrationOnDowngrade() */ still comment */\nval y = 2",
@@ -170,7 +180,7 @@ def run_repo_checks() -> int:
                 stripped = line.strip()
                 if stripped.startswith("//") or stripped.startswith("#"):
                     continue
-                if PROHIBITED_AI_DEP.search(stripped):
+                if prohibited_ai_dependency(stripped):
                     errors.append(f"Unauthorized cloud/3P AI dependency at {dep_file.relative_to(ROOT)}:{idx}")
 
     # 3. Check source AndroidManifest for INTERNET permission

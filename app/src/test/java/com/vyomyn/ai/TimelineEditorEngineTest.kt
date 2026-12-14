@@ -25,7 +25,6 @@ import com.vyomyn.ai.domain.model.SpeedRampPoint
 import com.vyomyn.ai.domain.model.TextOverlayItem
 import com.vyomyn.ai.domain.model.TransformKeyframe
 import com.vyomyn.ai.domain.model.TransitionType
-import com.vyomyn.ai.media.audio.VyomynMultiTrackAudioMixer
 import com.vyomyn.ai.media.timeline.CompositionPreflightValidator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -151,43 +150,7 @@ class TimelineEditorEngineTest {
     @Test
     fun multiTrackAudioMixer_sumsOverlappingVoiceAndMusicAtExactTimelineOffset() {
         // Audit E18: 20s music bed (0..20s, constant +0.25) + 5s voice-over placed at 5s..10s (constant +0.35)
-        val sr = VyomynMultiTrackAudioMixer.TARGET_SAMPLE_RATE
-        val musicSamples = FloatArray(sr * 20) { 0.25f } // mono 20s
-        val voiceSamples = FloatArray(sr * 5) { 0.35f }  // mono 5s
-
-        val mixed = VyomynMultiTrackAudioMixer.mixPcmTracks(
-            tracks = listOf(
-                VyomynMultiTrackAudioMixer.PcmTrackInput(
-                    timelineStartUs = 0L,
-                    sampleRate = sr,
-                    channelCount = 1,
-                    interleavedSamples = musicSamples,
-                    volume = 1.0f
-                ),
-                VyomynMultiTrackAudioMixer.PcmTrackInput(
-                    timelineStartUs = 5_000_000L,
-                    sampleRate = sr,
-                    channelCount = 1,
-                    interleavedSamples = voiceSamples,
-                    volume = 1.0f
-                )
-            ),
-            totalDurationUs = 20_000_000L
-        )
-
-        // At t = 2s: music only -> 0.25f on both L & R
-        val idx2s = (2 * sr) * 2
-        assertEquals(0.25f, mixed[idx2s], 0.005f)
-        assertEquals(0.25f, mixed[idx2s + 1], 0.005f)
-
-        // At t = 7s: music + voice summed -> 0.60f on both L & R
-        val idx7s = (7 * sr) * 2
-        assertEquals(0.60f, mixed[idx7s], 0.005f)
-        assertEquals(0.60f, mixed[idx7s + 1], 0.005f)
-
-        // At t = 12s: voice ended, music only -> 0.25f
-        val idx12s = (12 * sr) * 2
-        assertEquals(0.25f, mixed[idx12s], 0.005f)
+        StreamingPcmTest.verifyOverlap()
     }
 
     @Test

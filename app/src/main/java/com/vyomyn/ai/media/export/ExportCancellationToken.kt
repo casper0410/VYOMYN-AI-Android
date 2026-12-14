@@ -7,6 +7,8 @@ import java.util.concurrent.atomic.AtomicReference
 enum class ExportCancelReason {
     USER_CANCEL,
     THERMAL_CRITICAL,
+    LOW_MEMORY,
+    LOW_STORAGE,
     SYSTEM_FGS_TIMEOUT
 }
 
