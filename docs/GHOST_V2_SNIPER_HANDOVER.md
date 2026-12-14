@@ -41,3 +41,11 @@ The DSP host probe used the measured HP impact and a synthetic 120 BPM pulse sou
 ## Resume from existing workspace evidence
 
 The checkout is `/workspace/VYOMYN-AI-Android`. Completed HP measurements and native shot-window features are under `/workspace/work`, including `HP-metrics.txt`, `HP-native-vision.csv`, `HP-classified.csv`, and `beat-probe.log`. Completed SnD records are in `SnD-final-results.txt`, `SnD-metrics.txt`, `SnD-pov.csv`, and `SnD-ocr.csv`. The same directory holds the review sheets, replay probes, toolchain, and Android build and APK verification logs. Resume from the existing evidence and any active Android build.
+
+## Resume checkpoint from ee02d78
+
+- Preserved the existing SnD POV lock, protected events, shot-attribution rules and beat planner. The recorded SnD replay still has zero qualified shot anchors. The saved evidence shows why the late effect at approximately 97.210 s was rejected. No recording analysis was repeated.
+- Fixed a bitmap bounds failure in creative title analysis, which could interrupt montage preparation when Android returned an aspect-ratio-preserving thumbnail smaller than the requested bounds. The scoring input is now normalized to 128 × 58 and temporary bitmaps are recycled. This change is unverified.
+- Added a DSP release package inspection step to the existing integration PR workflow. It checks the packaged manifest, ZIP integrity, alignment and expected asset exclusions. The step has not run in this session, and release package inspection remains pending.
+- The existing pulse fixture was processed on the host through the native soundtrack arranger to PCM. AAC encoding and timing comparison were not run. Android MediaCodec export timing and playback still require device validation. The recovered review ZIP contains derived evidence, but the original private replay files were unavailable in this session.
+- The successfully built debug APK and regression results cited above apply to the earlier checkpoints. No new tests, builds or APK verification were performed for this checkpoint. Verification of automatic Sniper Montage visual effects remains pending where applicable.

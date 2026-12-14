@@ -65,6 +65,18 @@ internal class CreativeFrames private constructor(
             return best
         }
 
+        /** MediaMetadataRetriever fits the picture within its requested bounds.
+         * Sample in normalized display coordinates even when either dimension is smaller. */
+        internal fun titlePixels(frame: Bitmap): IntArray {
+            val sample = if (frame.width == 128 && frame.height == 58) frame
+                else Bitmap.createScaledBitmap(frame, 128, 58, true)
+            try {
+                return IntArray(128 * 58).also { sample.getPixels(it, 0, 128, 0, 0, 128, 58) }
+            } finally {
+                if (sample !== frame) sample.recycle()
+            }
+        }
+
         fun prepare(ctx: Context,doc: ProjectDocument,plan: Direction.Plan,check: () -> Unit): CreativeFrames {
             val source = doc.assets.single { it.id == doc.montagePlan?.assetId }
             val images = mutableMapOf<Long,Bitmap>()
@@ -91,9 +103,11 @@ internal class CreativeFrames private constructor(
                     for (t in q.start until q.end step 100000L) {
                         val clip = doc.videoClips.firstOrNull { t in it.timelineStartUs until it.timelineEndUs } ?: continue
                         val b = frame(clip.sourceStartUs+t-clip.timelineStartUs)
-                        val p = IntArray(128*58)
-                        b.getPixels(p,0,128,0,0,128,58)
-                        b.recycle()
+                        val p = try {
+                            titlePixels(b)
+                        } finally {
+                            b.recycle()
+                        }
                         for (i in p.indices) p[i] = (77*Color.red(p[i])+150*Color.green(p[i])+29*Color.blue(p[i])) shr 8
                         samples.add(p)
                     }
