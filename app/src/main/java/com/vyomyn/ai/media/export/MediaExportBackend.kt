@@ -202,13 +202,8 @@ class Media3ExportBackend(
 
             // 7. Atomic promotion to final unique output path
             finalOutputFile.parentFile?.mkdirs()
-            if (finalOutputFile.exists()) finalOutputFile.delete()
-            val promoted = tempOutputFile.renameTo(finalOutputFile) || runCatching {
-                tempOutputFile.copyTo(finalOutputFile, overwrite = true)
-                tempOutputFile.delete()
-                true
-            }.getOrDefault(false)
-
+            // Both locations are app-private on the same volume. Never expose a partial copy.
+            val promoted = !finalOutputFile.exists() && tempOutputFile.renameTo(finalOutputFile)
             if (!promoted) {
                 runCatching { tempOutputFile.delete() }
                 return ExportBackendOutcome.Failure(
@@ -224,6 +219,7 @@ class Media3ExportBackend(
                 warnings = preflight.warnings + compiled.warnings
             )
         } finally {
+            runCatching { tempOutputFile.delete() }
             runCatching { workDir.deleteRecursively() }
         }
     }
@@ -254,10 +250,13 @@ class Media3ExportBackend(
             }
         }
 
-        cancellationToken.addOnCancelListener {
-            cancelExport(jobId)
-            finishOnce(ExportBackendOutcome.Cancelled)
+        fun stopOnMain() {
+            mainHandler.post {
+                runCatching { activeTransformers.remove(jobId)?.cancel() }
+                finishOnce(ExportBackendOutcome.Cancelled)
+            }
         }
+        cancellationToken.addOnCancelListener { stopOnMain() }
 
         val listener = object : Transformer.Listener {
             override fun onCompleted(composition: androidx.media3.transformer.Composition, exportResult: ExportResult) {
@@ -337,6 +336,7 @@ class Media3ExportBackend(
                 }
                 mainHandler.postDelayed(pollRunnable, 250L)
             } catch (t: Throwable) {
+                runCatching { activeTransformers.remove(jobId)?.cancel() }
                 finishOnce(
                     ExportBackendOutcome.Failure(
                         category = "TRANSFORMER_INIT_ERROR",
@@ -346,9 +346,6 @@ class Media3ExportBackend(
             }
         }
 
-        cont.invokeOnCancellation {
-            cancelExport(jobId)
-            finishOnce(ExportBackendOutcome.Cancelled)
-        }
+        cont.invokeOnCancellation { stopOnMain() }
     }
 }

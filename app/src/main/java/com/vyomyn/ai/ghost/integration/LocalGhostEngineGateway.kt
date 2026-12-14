@@ -31,7 +31,8 @@ import kotlinx.coroutines.withContext
 class LocalGhostEngineGateway(
     private val storage: ProjectStorageManager,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    scanner: ReplayAnalyzer? = null
+    scanner: ReplayAnalyzer? = null,
+    private val policy: com.vyomyn.ai.core.performance.ResourcePolicyManager? = null
 ) : GhostEngineGateway {
 
     private val _availability = MutableStateFlow<GhostAvailabilityState>(GhostAvailabilityState.Checking)
@@ -46,8 +47,15 @@ class LocalGhostEngineGateway(
                 val job = coroutineContext.job
                 check(active.compareAndSet(null, job)) { "GHOST analysis busy" }
                 try {
-                    _operationActive.value = true
-                    delegate.analyze(project, asset, immersive, adaptive, progress)
+                    check(policy?.exportPending != true && policy?.mediaStage?.tryLock() != false) {
+                        "Wait for media processing to finish before analysis."
+                    }
+                    try {
+                        _operationActive.value = true
+                        delegate.analyze(project, asset, immersive, adaptive, progress)
+                    } finally {
+                        policy?.mediaStage?.unlock()
+                    }
                 } finally {
                     _operationActive.value = false
                     active.compareAndSet(job, null)

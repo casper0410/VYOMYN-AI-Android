@@ -106,7 +106,7 @@ object ExportOutputValidator {
                 ).distinct()
                 for (pt in samplePoints) {
                     val bmp = runCatching {
-                        retriever.getFrameAtTime(pt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        retriever.getScaledFrameAtTime(pt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
                     }.getOrNull()
                     if (bmp != null) {
                         decodedCount++

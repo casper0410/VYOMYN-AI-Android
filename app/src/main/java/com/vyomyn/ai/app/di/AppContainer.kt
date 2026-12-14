@@ -58,10 +58,14 @@ class AppContainer(context: Context) {
         storage = storageManager,
         exportBackend = exportBackend,
         resourcePolicyManager = resourcePolicyManager,
-        preferencesRepository = preferencesRepository
+        preferencesRepository = preferencesRepository,
+        prepareExport = {
+            proxyMediaManager.cancelActiveProxyGeneration()
+            mediaImportManager.clearMemoryCaches()
+        }
     )
     val ghostGateway: GhostEngineGateway = LocalGhostEngineGateway(
-        storageManager, scanner = com.vyomyn.ai.ghost.replayAnalyzer(appContext, storageManager, resourcePolicyManager)
+        storageManager, policy = resourcePolicyManager, scanner = com.vyomyn.ai.ghost.replayAnalyzer(appContext, storageManager, resourcePolicyManager)
     )
 
     private val _deviceCapabilities = MutableStateFlow(unprobedCapabilities())
