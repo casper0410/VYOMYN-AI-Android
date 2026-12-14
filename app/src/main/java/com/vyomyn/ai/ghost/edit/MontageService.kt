@@ -28,6 +28,13 @@ internal class MontageService(
     private val storage: ProjectStorageManager,
     private val policy: ResourcePolicyManager
 ) {
+    private val gemma = com.vyomyn.ai.ghost.creative.GemmaDirector(context)
+    fun gemmaInstalled() = gemma.installed()
+    suspend fun installGemma(uri: Uri) {
+        check(!policy.exportPending && policy.mediaStage.tryLock()) { "Media processing is busy." }
+        try { gemma.install(uri) } finally { policy.mediaStage.unlock() }
+    }
+
     data class Preview(val file: File, val effect: androidx.media3.common.Effect?) {
         fun delete() = file.delete()
         fun exists() = file.exists()
@@ -120,7 +127,20 @@ internal class MontageService(
                         EditNet.verifyTimeline(doc, plan)
                         plan.copy(revision = doc.revision + 1)
                     }
-                    if (sniper == null) return@withContext EditNet.assemble(doc, baseline)
+                    if (sniper == null) {
+                        val original = EditNet.assemble(doc, baseline)
+                        if (!gemma.installed()) return@withContext original
+                        val selection = try {
+                            val candidates = MontageAudio.creativeCandidates(context, original, ::checkpoint)
+                            gemma.choose(original, candidates, ::checkpoint)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            checkpoint()
+                            null
+                        }
+                        return@withContext original.copy(gemmaSelection = selection)
+                    }
                     val pts = presentationTicks()
                     val original = EditNet.assemble(doc, baseline)
                     SniperSync.validateRequest(baseline, pts, sniper)
