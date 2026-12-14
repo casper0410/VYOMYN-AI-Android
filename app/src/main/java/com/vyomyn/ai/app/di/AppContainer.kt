@@ -60,7 +60,9 @@ class AppContainer(context: Context) {
         resourcePolicyManager = resourcePolicyManager,
         preferencesRepository = preferencesRepository
     )
-    val ghostGateway: GhostEngineGateway = LocalGhostEngineGateway(storageManager)
+    val ghostGateway: GhostEngineGateway = LocalGhostEngineGateway(
+        storageManager, scanner = com.vyomyn.ai.ghost.replayAnalyzer(appContext, storageManager, resourcePolicyManager)
+    )
 
     private val _deviceCapabilities = MutableStateFlow(unprobedCapabilities())
     val deviceCapabilitiesFlow: StateFlow<DeviceMediaCapabilities> = _deviceCapabilities.asStateFlow()
@@ -110,6 +112,7 @@ class AppContainer(context: Context) {
     }
 
     fun onAppBackgrounded() {
+        ghostGateway.operationCoordinator.cancelActiveOperation()
         appScope.launch {
             projectRepository.flushAllPendingSaves()
         }

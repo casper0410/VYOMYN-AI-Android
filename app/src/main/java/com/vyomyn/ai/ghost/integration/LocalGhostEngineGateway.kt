@@ -11,6 +11,11 @@ import com.vyomyn.ai.ghost.api.GhostLifecycleManager
 import com.vyomyn.ai.ghost.api.GhostOperationCoordinator
 import com.vyomyn.ai.ghost.api.GhostOperationResult
 import com.vyomyn.ai.ghost.api.GhostVerifiedAsset
+import com.vyomyn.ai.ghost.api.ReplayAnalyzer
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,19 +24,37 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 
 /**
- * Genuine pre-integration GHOST boundary implementation.
+ * Production capabilities remain gated separately from the optional review scanner.
  * Inspects app-private files/ghost/ storage honestly. Never fabricates detections, versions,
  * model sizes, or AI progress, and never calls any third-party cloud or substitute AI model.
  */
 class LocalGhostEngineGateway(
     private val storage: ProjectStorageManager,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    scanner: ReplayAnalyzer? = null
 ) : GhostEngineGateway {
 
     private val _availability = MutableStateFlow<GhostAvailabilityState>(GhostAvailabilityState.Checking)
     private val _capabilities = MutableStateFlow<Set<GhostCapability>>(emptySet())
     private val _assets = MutableStateFlow<List<GhostVerifiedAsset>>(emptyList())
     private val _operationActive = MutableStateFlow(false)
+
+    private val active = AtomicReference<Job?>()
+    override val replayAnalyzer = scanner?.let { delegate ->
+        ReplayAnalyzer { project, asset, immersive, adaptive, progress ->
+            coroutineScope {
+                val job = coroutineContext.job
+                check(active.compareAndSet(null, job)) { "GHOST analysis busy" }
+                try {
+                    _operationActive.value = true
+                    delegate.analyze(project, asset, immersive, adaptive, progress)
+                } finally {
+                    _operationActive.value = false
+                    active.compareAndSet(job, null)
+                }
+            }
+        }
+    }
 
     override val availabilityProvider: GhostAvailabilityProvider = object : GhostAvailabilityProvider {
         override val availability: StateFlow<GhostAvailabilityState> = _availability.asStateFlow()
@@ -73,7 +96,7 @@ class LocalGhostEngineGateway(
         }
 
         override suspend fun releaseResources() {
-            _operationActive.value = false
+            active.get()?.cancel()
         }
     }
 
@@ -105,7 +128,7 @@ class LocalGhostEngineGateway(
         }
 
         override fun cancelActiveOperation() {
-            _operationActive.value = false
+            active.get()?.cancel()
         }
     }
 }

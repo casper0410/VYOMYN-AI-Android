@@ -321,6 +321,7 @@ fun AutoStudioWorkflowScreen(
                     modifier = Modifier.weight(1f)
                 )
                 3 -> AutoStepProcessAndReview(
+                    onScan = if (viewModel.canAnalyzeReplay) viewModel::toggleReplayScan else null,
                     state = state,
                     ghostAvailability = ghostAvailability,
                     showLowBatteryConfirm = showLowBatteryConfirm,
@@ -732,6 +733,7 @@ private fun AutoStepConfigure(
 
 @Composable
 private fun AutoStepProcessAndReview(
+    onScan: ((Boolean) -> Unit)?,
     state: AutoStudioUiState,
     ghostAvailability: GhostAvailabilityState,
     showLowBatteryConfirm: Boolean,
@@ -765,7 +767,7 @@ private fun AutoStepProcessAndReview(
                         text = when (ghostAvailability) {
                             is GhostAvailabilityState.Available -> "GHOST Engine Ready"
                             is GhostAvailabilityState.Incompatible -> "GHOST Runtime Incompatible"
-                            is GhostAvailabilityState.Unavailable -> "GHOST Intelligence Unavailable"
+                            is GhostAvailabilityState.Unavailable -> if (onScan == null) "GHOST Intelligence Unavailable" else "GHOST · Debug analysis"
                             GhostAvailabilityState.Checking -> "Checking GHOST Runtime..."
                         },
                         style = MaterialTheme.typography.titleMedium
@@ -774,7 +776,9 @@ private fun AutoStepProcessAndReview(
                 Text(
                     text = when (ghostAvailability) {
                         is GhostAvailabilityState.Unavailable ->
-                            "Automated gameplay analysis and AI highlight detection require the independent GHOST on-device engine, which is not installed yet. Your clips and configuration are preserved below — open in Pro Studio for full manual editing or export the ordered sequence directly."
+                            if (onScan != null) state.scanMessage ?:
+                                "One immersive 2400 × 1080 replay, same player throughout. Review only. No automatic edits."
+                            else "Automated gameplay analysis and AI highlight detection require the independent GHOST on-device engine, which is not installed yet. Your clips and configuration are preserved below — open in Pro Studio for full manual editing or export the ordered sequence directly."
                         is GhostAvailabilityState.Incompatible -> ghostAvailability.reason
                         is GhostAvailabilityState.Available -> "GHOST runtime ${ghostAvailability.runtimeVersion} verified."
                         GhostAvailabilityState.Checking -> "Inspecting local app-private GHOST storage."
@@ -782,6 +786,40 @@ private fun AutoStepProcessAndReview(
                     style = MaterialTheme.typography.bodySmall,
                     color = ObsidianColors.TextSecondary
                 )
+                if (onScan != null) {
+                    var confirm by remember { mutableStateOf(false) }
+                    if (confirm) {
+                        var adaptive by remember { mutableStateOf(false) }
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { confirm = false },
+                            title = { Text("Check replay layout") },
+                            text = {
+                                Column {
+                                    Text("Continue only for a single player in immersive mode throughout, with no seeks or player switches.")
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        androidx.compose.material3.Checkbox(adaptive, { adaptive = it })
+                                        Text("Experimental adaptive review")
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                androidx.compose.material3.TextButton(onClick = { confirm = false; onScan(adaptive) }) {
+                                    Text("Confirm and scan")
+                                }
+                            },
+                            dismissButton = {
+                                androidx.compose.material3.TextButton(onClick = { confirm = false }) { Text("Cancel") }
+                            }
+                        )
+                    }
+                    ObsidianSecondaryButton(
+                        text = if (state.scanning) "Cancel analysis" else "Analyze single-player replay",
+                        onClick = { if (state.scanning) onScan(false) else confirm = true },
+                        enabled = state.scanning || state.selectedVideos.size == 1,
+                        testTag = "auto_replay_analysis",
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
                 ObsidianSecondaryButton(
                     text = "Inspect GHOST Engine Status",
                     onClick = onOpenGhostManagement,
@@ -853,7 +891,7 @@ private fun AutoStepProcessAndReview(
                         IconButton(onClick = { onMoveClip(idx, 1) }, enabled = idx < state.selectedVideos.lastIndex, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Move clip down", tint = ObsidianColors.IconPrimary)
                         }
-                        IconButton(onClick = { onRemoveClip(clip.id) }, modifier = Modifier.size(48.dp)) {
+                        IconButton(enabled = !state.scanning, onClick = { onRemoveClip(clip.id) }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Outlined.Close, contentDescription = "Remove clip", tint = ObsidianColors.IconMuted)
                         }
                     }
@@ -865,7 +903,7 @@ private fun AutoStepProcessAndReview(
         ObsidianPrimaryButton(
             text = "Save Draft & Open in Pro Studio",
             onClick = onOpenInProStudio,
-            enabled = state.selectedVideos.isNotEmpty(),
+            enabled = !state.scanning && state.selectedVideos.isNotEmpty(),
             testTag = "auto_open_in_pro_button",
             modifier = Modifier.fillMaxWidth()
         )
@@ -873,7 +911,7 @@ private fun AutoStepProcessAndReview(
         ObsidianSecondaryButton(
             text = "Export Selected Clips Directly (Media3)",
             onClick = onDirectExport,
-            enabled = state.selectedVideos.isNotEmpty(),
+            enabled = !state.scanning && state.selectedVideos.isNotEmpty(),
             testTag = "auto_direct_export_button",
             modifier = Modifier
                 .fillMaxWidth()

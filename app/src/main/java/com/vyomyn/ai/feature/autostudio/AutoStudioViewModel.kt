@@ -23,6 +23,8 @@ import com.vyomyn.ai.domain.model.VideoClip
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
 import com.vyomyn.ai.processing.jobs.ActiveExportUiState
 import com.vyomyn.ai.processing.jobs.GlobalRunningExportInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,6 +47,8 @@ data class AutoStudioUiState(
     val style: MontageStyle = MontageStyle.HIGHLIGHT,
     val targetDurationSec: Int = 60,
     val exportSettings: ExportSettings = ExportSettings(),
+    val scanning: Boolean = false,
+    val scanMessage: String? = null,
     val isImporting: Boolean = false,
     val importError: String? = null,
     val savedProjectId: String? = null,
@@ -125,6 +129,43 @@ class AutoStudioViewModel(
         }
     }
 
+    val canAnalyzeReplay = container.ghostGateway.replayAnalyzer != null
+    private var scan: Job? = null
+
+    fun toggleReplayScan(adaptive: Boolean) {
+        scan?.takeUnless { it.isCompleted }?.let { it.cancel(); return }
+        val analyzer = container.ghostGateway.replayAnalyzer ?: return
+        val state = uiState.value
+        val video = state.selectedVideos.singleOrNull() ?: return
+        if (globalActiveExport.value != null || state.isImporting) {
+            _uiState.update { it.copy(scanMessage = "Wait for import or export to finish.") }
+            return
+        }
+        scan = viewModelScope.launch {
+            fun report(message: String) = _uiState.update {
+                if (it.draftProjectId == state.draftProjectId && it.selectedVideos == state.selectedVideos &&
+                    it.step == 3) it.copy(scanMessage = message) else it
+            }
+            _uiState.update { it.copy(scanning = true) }
+            try {
+                val result = analyzer.analyze(state.draftProjectId, video, singlePlayerImmersive = true, adaptive = adaptive) { stage, fraction ->
+                    report("$stage · ${(100 * fraction).toInt()}%")
+                }
+                val review = result.candidates.count { it.reviewRequired } + result.issues.size
+                report("${result.baseline.size} baseline + ${result.dense.size} dense · " +
+                    "${result.candidates.size} candidates · $review flagged · ${result.diagnostics.elapsedMs} ms. " +
+                    "Evidence saved in draft folder.")
+            } catch (cancel: CancellationException) {
+                report("Analysis cancelled.")
+                throw cancel
+            } catch (error: Exception) {
+                report(error.message ?: "Cannot analyze this recording.")
+            } finally {
+                _uiState.update { it.copy(scanning = false) }
+            }
+        }
+    }
+
     fun importVideoUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
         val projectId = _uiState.value.draftProjectId
@@ -173,6 +214,8 @@ class AutoStudioViewModel(
     }
 
     fun removeVideo(assetId: String) {
+        scan?.cancel()
+        _uiState.update { it.copy(scanMessage = null) }
         _uiState.update { state ->
             state.copy(selectedVideos = state.selectedVideos.filterNot { it.id == assetId })
         }
@@ -220,7 +263,8 @@ class AutoStudioViewModel(
     fun goToStep(step: Int) {
         val clamped = step.coerceIn(1, 4)
         savedStateHandle[KEY_STEP] = clamped
-        _uiState.update { it.copy(step = clamped) }
+        if (clamped != 3) scan?.cancel()
+        _uiState.update { it.copy(step = clamped, scanMessage = null) }
         viewModelScope.launch { persistIncrementalDraftIfNonEmpty() }
     }
 
@@ -269,6 +313,7 @@ class AutoStudioViewModel(
     }
 
     fun resetFlow() {
+        scan?.cancel()
         val oldId = _uiState.value.savedProjectId ?: _uiState.value.draftProjectId
         container.exportCoordinator.resetExportUiStateForProject(oldId)
         val freshId = UUID.randomUUID().toString()
