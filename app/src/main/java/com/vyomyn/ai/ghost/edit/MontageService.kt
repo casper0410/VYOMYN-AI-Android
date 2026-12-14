@@ -23,8 +23,14 @@ internal class MontageService(
     private val storage: ProjectStorageManager,
     private val policy: ResourcePolicyManager
 ) {
-    suspend fun previewMix(doc: ProjectDocument): File? {
+    data class Preview(val file: File, val effect: androidx.media3.common.Effect?) {
+        fun delete() = file.delete()
+        fun exists() = file.exists()
+    }
+
+    suspend fun previewMix(doc: ProjectDocument): Preview? {
         if (!com.vyomyn.ai.media.audio.MontageAudio.active(doc)) return null
+        var effect: androidx.media3.common.Effect? = null
         val output = File.createTempFile("ghost-preview-", ".wav", context.cacheDir)
         try {
             withContext(Dispatchers.IO) {
@@ -32,7 +38,7 @@ internal class MontageService(
                 val job = coroutineContext
                 try {
                     check(!policy.lowExportMemory()) { "Low memory. Try again later." }
-                    com.vyomyn.ai.media.audio.MontageAudio.render(context,doc,output) {
+                    com.vyomyn.ai.media.audio.MontageAudio.render(context,doc,output,{ effect = it }) {
                         job.ensureActive()
                         val state = policy.policy.value
                         check(!policy.exportPending && !state.shouldInterruptHeavyBackgroundWork &&
@@ -42,7 +48,7 @@ internal class MontageService(
                     policy.mediaStage.unlock()
                 }
             }
-            return output
+            return Preview(output,effect)
         } catch (t: Throwable) {
             output.delete()
             throw t

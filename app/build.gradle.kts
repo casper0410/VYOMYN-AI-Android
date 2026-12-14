@@ -13,8 +13,8 @@ android {
         applicationId = "com.aistudio.vyomynai.vymnkr"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.0-alpha.3"
+        versionCode = 4
+        versionName = "1.0.0-alpha.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -10,7 +10,7 @@ internal object BeatSync {
     data class Cue(val sec: Double, val kind: String, val weight: Double, val bar: Int)
     data class Pulse(val bpm: Double, val score: Double, val cues: List<Cue>)
     data class Target(val tick: Long, val candidate: Boolean)
-    data class Warp(val ticks: LongArray) {
+    data class Warp(val ticks: LongArray, val mapped: List<Cue> = emptyList()) {
         fun sourceFrame(frame: Int): Int {
             val k = frame / 24000
             val delta = ticks[k + 1] - ticks[k]
@@ -252,6 +252,13 @@ internal object BeatSync {
         val offsets = smooth(path,1.05,true)
         val ticks = LongArray(rows) { ((it*.5+offsets[it])*CLOCK).roundToLong() }
         for (i in 1 until rows) require(abs(ticks[i]-ticks[i-1]-CLOCK/2) <= 84001)
-        return Warp(ticks)
+        val mapped = cues.mapNotNull { cue ->
+            val t = (cue.sec*CLOCK).roundToLong()
+            if (t < ticks.first() || t >= ticks.last()) return@mapNotNull null
+            val i = ticks.binarySearch(t).let { if (it < 0) -it-2 else it }
+            val output = .5*(i+(t-ticks[i]).toDouble()/(ticks[i+1]-ticks[i]))
+            if (output >= duration) null else cue.copy(sec = output)
+        }
+        return Warp(ticks,mapped)
     }
 }

@@ -99,6 +99,7 @@ internal class StreamingPcm private constructor(
         }
     }
 
+    var equalPower = false
     private var cursor = 0L
     fun append(left: Float, right: Float) {
         require(cursor < frames)
@@ -175,7 +176,9 @@ internal class StreamingPcm private constructor(
                 val remaining = length * US / RATE - us
                 val fadeIn = if (us < fadeInUs) us.toFloat() / fadeInUs else 1f
                 val fadeOut = if (remaining < fadeOutUs) remaining.toFloat() / fadeOutUs else 1f
-                val scale = gain * min(fadeIn, fadeOut)
+                val envelope = min(fadeIn, fadeOut)
+                val scale = gain * if (equalPower && envelope < 1f)
+                    kotlin.math.sin(envelope * Math.PI / 2).toFloat() else envelope
                 add(start + next, (left + (l - left) * fraction) * scale, (right + (r - right) * fraction) * scale)
                 next++
             }

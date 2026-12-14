@@ -36,14 +36,14 @@ internal object GhostMix {
         }
     }
 
-    fun arrange(song: StereoBus, frames: Int, targets: List<BeatSync.Target>, check: () -> Unit): BeatSync.Warp? {
+    fun arrange(song: StereoBus, frames: Int, targets: List<BeatSync.Target>, check: () -> Unit,
+                rhythm: (List<BeatSync.Cue>) -> Unit = {}): BeatSync.Warp? {
         if (song.frames > 600*RATE || frames > 600*RATE) return null
         val p = power(song,RATE/4,false,check)
         val threshold = BeatSync.percentile(p,.70)*10.0.pow(-1.6)
         val end = p.indexOfLast { it > threshold }
         if (end < 0) return null
         val length = min(song.frames.toDouble()/RATE,(end+2)*.25)
-        if (length <= frames.toDouble()/RATE+.13) return null
         // Linear-phase FIR for the 48 -> 16 kHz analysis branch only.
         val fir = DoubleArray(49) {
             val t = it-24
@@ -54,7 +54,22 @@ internal object GhostMix {
             for (j in fir.indices) sum += fir[j]*song.mono(i*3+j-24)
             sum
         } ?: return null
-        return BeatSync.plan(pulse.cues,targets,frames.toDouble()/RATE,length,check)
+        val warp = BeatSync.plan(pulse.cues,targets,frames.toDouble()/RATE,length,check)
+        if (warp != null) rhythm(warp.mapped) else {
+            val stride = (song.frames-min(12000,song.frames/4)).toDouble()/RATE
+            val cues = mutableListOf<BeatSync.Cue>()
+            var base = 0.0
+            while (base < frames.toDouble()/RATE) {
+                for (cue in pulse.cues) {
+                    val t = cue.sec+base
+                    if (t*RATE < frames && (base == 0.0 || cue.sec >= .25) &&
+                        (t*RATE >= frames-12000 || cue.sec < stride)) cues += cue.copy(sec=t)
+                }
+                base += stride
+            }
+            rhythm(cues)
+        }
+        return warp
     }
 
     private fun ride(bus: StereoBus?, game: Boolean, check: () -> Unit): DoubleArray {
@@ -78,11 +93,16 @@ internal object GhostMix {
 
     /** Events use a maximum, never a sum. Cuts are prefiltered against protection hulls. */
     fun render(game: StereoBus?, music: StereoBus?, frames: Int, targets: List<BeatSync.Target>,
-               check: () -> Unit, emit: (Float,Float) -> Unit) {
+               check: () -> Unit, emit: (Float,Float) -> Unit) =
+        render(game,music,frames,targets,check,emit,emptySet())
+
+    fun render(game: StereoBus?, music: StereoBus?, frames: Int, targets: List<BeatSync.Target>,
+               check: () -> Unit, emit: (Float,Float) -> Unit, crossfades: Set<Long>) {
         val gm = ride(game,true,check)
         val mm = ride(music,false,check)
         val events = targets.filter { it.candidate }.map { (it.tick/125).toInt() }.sorted()
         val cuts = targets.filterNot { it.candidate }.map { (it.tick/125).toInt() }.sorted()
+        val blended = crossfades.map { (it*6/125).toInt() }.toHashSet()
         val hp = HighPass()
         val limiter = Limiter(emit)
         var e = 0; var c = 0
@@ -101,7 +121,8 @@ internal object GhostMix {
                 val distance = abs(i-cuts[c]+.5)
                 // Reference Hann dip plus a 3 ms zero-crossing ramp at a raw
                 // Android join. The input has no pre-rendered seam envelope.
-                g *= (1-.34*fade((2400-distance)/2399.5))*fade(distance/144)
+                g *= 1-.34*fade((2400-distance)/2399.5)
+                if (cuts[c] !in blended) g *= fade(distance/144)
             }
             val m = gain(mm,i,-1.15*emphasis)*fade(i/24480.0)*fade((frames-i)/88800.0)
             val left = g*hp.filter(game?.at(i,0) ?: 0.0,0)+m*(music?.at(i,0) ?: 0.0)

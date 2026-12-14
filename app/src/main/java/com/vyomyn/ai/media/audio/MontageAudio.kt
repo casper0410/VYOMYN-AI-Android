@@ -6,6 +6,8 @@ import com.vyomyn.ai.ghost.beat.*
 import com.vyomyn.ai.ghost.edit.EditNet
 import com.vyomyn.ai.ghost.edit.MontagePlan
 import java.io.File
+import com.vyomyn.ai.ghost.creative.*
+import com.vyomyn.ai.media.effects.GhostEffect
 
 internal object MontageAudio {
     fun active(doc: ProjectDocument) = doc.montagePlan?.revision == doc.revision &&
@@ -36,7 +38,7 @@ internal object MontageAudio {
         return points
     }
 
-    fun render(context: Context, doc: ProjectDocument, output: File, check: () -> Unit): File {
+    fun render(context: Context, doc: ProjectDocument, output: File, effect: (androidx.media3.common.Effect) -> Unit, check: () -> Unit): File {
         val plan = requireNotNull(doc.montagePlan)
         EditNet.verifyTimeline(doc,plan)
         val video = doc.assets.single { it.id == plan.assetId }
@@ -58,6 +60,8 @@ internal object MontageAudio {
         }
         try {
             val points = targets(plan)
+            var beats = emptyList<BeatSync.Cue>()
+            val joins = Direction.plan(doc).joins.associateBy { it.us }
             val byId = plan.candidates.associateBy { it.id }
             val blocked = mutableSetOf<Long>()
             for ((i,span) in plan.spans.withIndex()) {
@@ -70,11 +74,14 @@ internal object MontageAudio {
             }
             val safeCuts = points.filter { it.candidate || it.tick !in blocked }
             if (video.hasAudio) StreamingPcm.raw(game,doc.totalDurationUs,::guard) { bus ->
+                bus.equalPower = true
                 for (clip in doc.videoClips) {
                     guard()
+                    val l = if (clip.timelineStartUs in joins) Direction.HALF else 0L
+                    val r = if (clip.timelineEndUs in joins) Direction.HALF else 0L
                     val audio = AudioClip(assetId = video.id,label = video.displayName,
-                        timelineStartUs = clip.timelineStartUs, sourceStartUs = clip.sourceStartUs,
-                        sourceEndUs = clip.sourceEndUs,volume = 1f)
+                        timelineStartUs = clip.timelineStartUs-l, sourceStartUs = clip.sourceStartUs-l,
+                        sourceEndUs = clip.sourceEndUs+r,volume = 1f,fadeInUs = l*2,fadeOutUs = r*2)
                     VyomynMultiTrackAudioMixer.decode(context,video,audio,bus,::guard)
                 }
             }
@@ -86,19 +93,42 @@ internal object MontageAudio {
                     VyomynMultiTrackAudioMixer.decode(context,it,clip,bus,::guard)
                 }
                 StereoBus(raw,StreamingPcm.framesFor(it.durationUs).toInt()).use { source ->
-                    val warp = GhostMix.arrange(source,frames,points,::guard)
+                    val warp = GhostMix.arrange(source,frames,points,::guard) { cues -> beats = cues }
                     Wsola().write(source,music,frames,warp,::guard)
                 }
                 raw.delete()
                 music
             }
+            val creative = Direction.plan(doc,beats)
+            val visuals = if (creative.joins.isNotEmpty() || creative.accents.isNotEmpty())
+                CreativeFrames.prepare(context,doc,creative,::guard) else null
+            if (visuals != null) effect(GhostEffect(visuals))
             StreamingPcm.render(output,doc.totalDurationUs,::guard) { bus ->
                 (if (video.hasAudio) StereoBus(game,frames) else null).use { gameplay ->
                     arranged?.let { StereoBus(it,frames) }.use { music ->
-                        GhostMix.render(gameplay,music,frames,safeCuts,::guard,bus::append)
+                        GhostMix.render(gameplay,music,frames,safeCuts,::guard,bus::append,joins.keys)
                     }
                 }
             }
+            // Fail closed on a different mix or creative decision for the same revision.
+            val sha = java.security.MessageDigest.getInstance("SHA-256")
+            sha.update(creative.toString().toByteArray())
+            sha.update(visuals?.sides.toString().toByteArray())
+            output.inputStream().use { input ->
+                val bytes = ByteArray(65536)
+                while (true) {
+                    guard()
+                    val size = input.read(bytes)
+                    if (size < 0) break
+                    sha.update(bytes,0,size)
+                }
+            }
+            val fingerprint = sha.digest().joinToString("") { "%02x".format(it) }
+            val pins = context.getSharedPreferences("ghost_creative_v1",Context.MODE_PRIVATE)
+            val key = "${doc.id}/${doc.revision}/${plan.evidenceSha256}/${song?.id}"
+            val prior = pins.getString(key,null)
+            require(prior == null || prior == fingerprint) { "GHOST mix or timeline changed. Check the original media." }
+            if (prior == null) require(pins.edit().putString(key,fingerprint).commit())
             return output
         } finally {
             temps.forEach { it.delete() }

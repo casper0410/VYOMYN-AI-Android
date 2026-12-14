@@ -120,6 +120,7 @@ class Media3ExportBackend(
             if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
 
             // 3. Synchronized floating-point PCM multi-track audio mix (Audit E17, E18)
+            var creative: androidx.media3.common.Effect? = null
             var mixedAudioWav: File? = null
             if (com.vyomyn.ai.media.audio.MontageAudio.active(doc) || doc.audioClips.any { !it.muted }) {
                 onProgress(Float.NaN, "Mixing multi-track audio at exact timeline offsets...")
@@ -128,6 +129,7 @@ class Media3ExportBackend(
                     context = context,
                     doc = doc,
                     outputWavFile = wavTarget,
+                    effect = { creative = it },
                     cancellationToken = cancellationToken
                 )
                 if (mixRes.isFailure) {
@@ -147,7 +149,7 @@ class Media3ExportBackend(
                 doc = doc,
                 context = context,
                 reversedClipFiles = reversedFiles,
-                mixedAudioTrackFile = mixedAudioWav
+                mixedAudioTrackFile = mixedAudioWav, creative = creative
             )
             if (compiledResult.isFailure) {
                 return ExportBackendOutcome.Failure(

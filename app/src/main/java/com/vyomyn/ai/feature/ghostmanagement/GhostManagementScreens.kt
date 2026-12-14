@@ -64,10 +64,10 @@ private fun EngineStatus(container: AppContainer, onBack: () -> Unit) {
         },
         "LifeGuard and DamageGuard" to if (scanner) "Unqualified pixel extraction · disabled" else "Disabled in this build",
         "EditNet" to if (scanner) "Integrated · experimental montage preview" else "Disabled without replay evidence",
-        "Smooth transitions" to "Pending qualification · Auto Studio uses straight cuts",
+        "Smooth transitions" to "Experimental · guarded horizontal pan and audio overlap",
         "BeatSync" to "Experimental · automatic stereo timing with native-tempo fallback",
-        "Creative Director" to "Pending integration",
-        "Asset Intelligence" to "Pending integration"
+        "Creative Director" to "Experimental · edge titles and drop shutters",
+        "Asset Intelligence" to "Offline · CC0 particles and procedural fallback"
     )
     ObsidianScreenBackground {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()

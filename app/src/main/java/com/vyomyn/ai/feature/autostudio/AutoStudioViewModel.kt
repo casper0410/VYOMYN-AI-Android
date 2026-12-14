@@ -108,7 +108,7 @@ class AutoStudioViewModel(
     private var operation: Job? = null
     private var previewHeld = false
     private var playhead = 0L
-    private var mix: java.io.File? = null
+    private var mix: com.vyomyn.ai.ghost.edit.MontageService.Preview? = null
     private var review: ProjectDocument? = null
 
     private suspend fun buildMix(doc: ProjectDocument) {
@@ -158,7 +158,8 @@ class AutoStudioViewModel(
         previewHeld = true
         try {
             val source = review
-            previewController.setMontageAudio(if (source == null) mix else null)
+            val prepared = mix.takeIf { source == null }
+            previewController.setMontageAudio(prepared?.file,prepared?.effect)
             previewController.prepareForProject(source ?: doc, preservePlayheadUs = if (source == null) playhead else 0L)
         } catch (e: Exception) {
             releasePreview()

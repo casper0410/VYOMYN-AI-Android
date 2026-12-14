@@ -54,7 +54,8 @@ object Media3CompositionCompiler {
         doc: ProjectDocument,
         context: Context? = null,
         reversedClipFiles: Map<String, File> = emptyMap(),
-        mixedAudioTrackFile: File? = null
+        mixedAudioTrackFile: File? = null,
+        creative: Effect? = null
     ): Result<CompilationResult> {
         return runCatching {
             require(doc.videoClips.isNotEmpty()) { "Project contains no video clips to export." }
@@ -253,6 +254,7 @@ object Media3CompositionCompiler {
 
             // Global Composition-level Presentation (exact aspect ratio & resolution), Frame-rate cadence, & Timed Overlays
             val globalVideoEffects = ArrayList<Effect>()
+            creative?.let { globalVideoEffects.add(it) }
             globalVideoEffects.add(
                 Presentation.createForWidthAndHeight(
                     outW,

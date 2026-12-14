@@ -18,10 +18,11 @@ object VyomynMultiTrackAudioMixer {
         context: Context,
         doc: ProjectDocument,
         outputWavFile: File,
-        cancellationToken: ExportCancellationToken? = null
+        cancellationToken: ExportCancellationToken? = null,
+        effect: (androidx.media3.common.Effect) -> Unit = {}
     ): Result<File?> = runCatching {
         if (MontageAudio.active(doc)) {
-            return@runCatching MontageAudio.render(context, doc, outputWavFile) {
+            return@runCatching MontageAudio.render(context, doc, outputWavFile,effect) {
                 if (cancellationToken?.isCancelled == true) throw InterruptedException("Audio mix cancelled")
             }
         }
