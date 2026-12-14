@@ -18,7 +18,7 @@ Host probes use original replay presentation timestamps, raw-resolution video fo
 | Windows with a red-marker onset | 16 | 18 |
 | Windows with a uniquely corroborated impact | 0 | 1 |
 
-For HP event 4, the acoustic attack was at 42.9545 s, local recoil at 43.015711 s, and the red marker at 43.037311 s. The last old counter frame was at 43.207133 s. The first of three consecutive frames reading the new count was at 43.214989 s. The acoustic attack preceded that counter frame by 260.5 ms. The visual marker preceded it by 177.7 ms.
+For HP event 4, the acoustic attack was at 42.9545 s, local recoil at 43.015711 s, and the red marker at 43.037311 s. The last old counter frame was at 43.207133 s. The first of three consecutive frames reading the new count was at 43.214989 s. The acoustic attack preceded that counter frame by 260.5 ms. The visual marker preceded it by 177.7 ms. HP events 1 and 2 had marker-to-counter intervals of 69.5 ms and 66.9 ms and remained acoustically unresolved.
 
 The DSP host probe used the measured HP impact and a synthetic 120 BPM pulse soundtrack. The accepted cue was 15.1 ms from the impact on the output clock. The independently measured onset in the arranged PCM was 4.9 ms from the impact. Source replay timing was preserved. This fixture measures host PCM timing for one impact.
 
@@ -28,11 +28,16 @@ The DSP host probe used the measured HP impact and a synthetic 120 BPM pulse sou
 - CounterNet with the existing baseline and adaptive logic reviewed **eight windows and 930 dense observations**. EditNet retained **11 events** in **eight highlight spans**, totaling **56.109 s** and **6,747 source frames**. The frame sweep found **zero unowned frames** in those spans. The 171.160 s counter change occurred in another player's POV and was excluded. The highlight ending at 221.545 s was clipped at the POV boundary.
 - In the 12 supplied SnD candidate windows, acoustic candidate coverage was **7 → 7** and red-marker onset coverage was **11 → 11**. The old detector accepted the 97.210 s effect as an impact even though the red marker was already visible by 97.035 s. The new detector abstained. No SnD window met the full shot-attribution checks.
 
-## Qualification still in progress at this checkpoint
+## Android qualification
 
-- The Android SDK 36 and JDK 21 build is in progress. Final JVM regression totals, DSP and Small0 debug and release builds, and packaged permission inspection are pending. The static policy guard and diff check passed during development.
+- With Beat This! Small0 enabled, CI recorded **101 passing JVM and Robolectric tests**, **four skipped Step 56 cases** that require private fixtures, and **zero failures**. Debug and release compilation and lint passed. The published Small0 debug APK passed checksum, signature, manifest, model and runtime packaging, ZIP alignment, and ELF alignment checks. Its manifest omits `android.permission.INTERNET`. [CI run and APK artifact](https://github.com/casper0410/VYOMYN-AI-Android/actions/runs/49406145487)
+- The local SDK 36 and JDK 21 DSP run recorded the same regression totals across two passes. The initial run passed 66 tests. A workspace-local Robolectric resolver bypassed a read-only cache lock, and all 35 tests in the seven affected suites then passed. The DSP debug APK passed signature, manifest, asset, ZIP alignment, and ELF alignment checks. Release compiled and the instrumentation APK built. Release package inspection is still in progress.
+- The CounterNet and Small0 assets matched their existing SHA-256 pins. The static policy guard and diff check passed.
+
+## Remaining qualification
+
 - Physical-device MediaCodec, playback, and encoded AAC timing remain outside the host measurements. Many visual hits have weak, missing, or competing gameplay audio, so the detector can retain a counter-only highlight without asserting shot-to-beat alignment.
 
 ## Resume from existing workspace evidence
 
-The checkout is `/workspace/VYOMYN-AI-Android`. Completed HP measurements and native shot-window features are under `/workspace/work`, including `HP-metrics.txt`, `HP-native-vision.csv`, `HP-classified.csv`, and `beat-probe.log`. Completed SnD records are in `SnD-final-results.txt`, `SnD-metrics.txt`, `SnD-pov.csv`, and `SnD-ocr.csv`. The same directory holds the review sheets, replay probes, toolchain, and `android-dsp.log`. Resume from the existing evidence and active Android build. The next qualification work is to finish the regression suite and inspect both APK configurations.
+The checkout is `/workspace/VYOMYN-AI-Android`. Completed HP measurements and native shot-window features are under `/workspace/work`, including `HP-metrics.txt`, `HP-native-vision.csv`, `HP-classified.csv`, and `beat-probe.log`. Completed SnD records are in `SnD-final-results.txt`, `SnD-metrics.txt`, `SnD-pov.csv`, and `SnD-ocr.csv`. The same directory holds the review sheets, replay probes, toolchain, and Android build and APK verification logs. Resume from the existing evidence and any active Android build.
