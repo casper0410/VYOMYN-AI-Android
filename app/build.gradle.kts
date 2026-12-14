@@ -5,6 +5,8 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val ghostBeatThis = providers.gradleProperty("ghostBeatThis").map { it.toBooleanStrict() }.orElse(false).get()
+
 android {
     namespace = "com.vyomyn.ai"
     compileSdk = 36
@@ -54,6 +56,8 @@ android {
     }
 
     sourceSets {
+        getByName("main").kotlin.srcDir(if (ghostBeatThis) "src/beatThis/java" else "src/beatDspOnly/java")
+        if (ghostBeatThis) getByName("main").assets.srcDir("src/beatThis/assets")
         getByName("test").assets.srcDir("$projectDir/schemas")
     }
 
@@ -83,6 +87,7 @@ ksp {
 }
 
 dependencies {
+    if (ghostBeatThis) implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)

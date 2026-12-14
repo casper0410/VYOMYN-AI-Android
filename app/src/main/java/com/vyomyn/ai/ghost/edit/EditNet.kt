@@ -184,7 +184,7 @@ internal object EditNet {
             listOf(AudioClip(assetId = it.id, label = it.displayName, sourceEndUs = minOf(cursor, it.durationUs)))
         }.orEmpty()
         return draft.copy(videoClips = clips, audioClips = audio, revision = plan.revision,
-            autoConfig = draft.autoConfig.copy(targetDurationUs = cursor), montagePlan = plan, sniperSync = null,
+            autoConfig = draft.autoConfig.copy(targetDurationUs = cursor), montagePlan = plan, sniperSync = null, sniperMusicPeaks = null,
             updatedAtMs = System.currentTimeMillis())
     }
 

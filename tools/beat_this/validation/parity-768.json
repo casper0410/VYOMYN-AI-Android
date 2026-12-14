@@ -1,0 +1,288 @@
+{
+  "checkpoint": "6074be2c4d490c5f6101fcc374a1ec72ae93456e23bb6019783b849f5dc7d47b",
+  "frames": 768,
+  "context_frames": 64,
+  "precision": "INT8 constant MatMul / FP32 other operators",
+  "artifacts": {
+    "small0-768-fp32.onnx": {
+      "bytes": 9952724,
+      "sha256": "efcb7f8074ae6f87d452ee012ac0e9c056811c32e8d56ed100ecee0832949228",
+      "int8_multiplications": 0
+    },
+    "small0-768-int8.onnx": {
+      "bytes": 4794569,
+      "sha256": "740a05d5c4525514a299539fef6e76b3c3a62d152629f5daf5348e9d66035a62",
+      "int8_multiplications": 62
+    }
+  },
+  "fixtures": [
+    {
+      "name": "steady",
+      "duration_sec": 17.0,
+      "model_seconds": [
+        1.230036951998045,
+        0.979940067998541,
+        0.8775231460022042
+      ],
+      "fp32": {
+        "mae": 3.2852726690180134e-06,
+        "p95": 8.58306884765625e-06,
+        "max_abs": 0.00011348724365234375
+      },
+      "int8": {
+        "mae": 0.2834450900554657,
+        "p95": 0.8149644136428833,
+        "max_abs": 3.400662899017334
+      },
+      "int8_same_windows": {
+        "beat": {
+          "reference": 33,
+          "estimated": 33,
+          "matched": 33,
+          "f1": 1.0,
+          "max_error_ms": 19.999999999999574
+        },
+        "downbeat": {
+          "reference": 27,
+          "estimated": 29,
+          "matched": 27,
+          "f1": 0.9642857142857143,
+          "max_error_ms": 19.999999999999574
+        }
+      },
+      "mobile_context_vs_official": {
+        "beat": {
+          "reference": 33,
+          "estimated": 33,
+          "matched": 33,
+          "f1": 1.0,
+          "max_error_ms": 39.99999999999999
+        },
+        "downbeat": {
+          "reference": 33,
+          "estimated": 27,
+          "matched": 27,
+          "f1": 0.9,
+          "max_error_ms": 39.99999999999999
+        }
+      },
+      "mobile_int8_vs_official": {
+        "beat": {
+          "reference": 33,
+          "estimated": 33,
+          "matched": 33,
+          "f1": 1.0,
+          "max_error_ms": 39.99999999999999
+        },
+        "downbeat": {
+          "reference": 33,
+          "estimated": 29,
+          "matched": 29,
+          "f1": 0.9354838709677419,
+          "max_error_ms": 39.99999999999999
+        }
+      }
+    },
+    {
+      "name": "subdivision",
+      "duration_sec": 16.0,
+      "model_seconds": [
+        1.3032371570006944,
+        0.8534133759967517,
+        0.8837643990009383
+      ],
+      "fp32": {
+        "mae": 3.0480409805022646e-06,
+        "p95": 9.468189091421664e-06,
+        "max_abs": 3.123283386230469e-05
+      },
+      "int8": {
+        "mae": 0.35899341106414795,
+        "p95": 0.7215250134468079,
+        "max_abs": 2.344266414642334
+      },
+      "int8_same_windows": {
+        "beat": {
+          "reference": 38,
+          "estimated": 38,
+          "matched": 38,
+          "f1": 1.0,
+          "max_error_ms": 20.00000000000135
+        },
+        "downbeat": {
+          "reference": 18,
+          "estimated": 19,
+          "matched": 18,
+          "f1": 0.972972972972973,
+          "max_error_ms": 20.0
+        }
+      },
+      "mobile_context_vs_official": {
+        "beat": {
+          "reference": 38,
+          "estimated": 38,
+          "matched": 38,
+          "f1": 1.0,
+          "max_error_ms": 20.00000000000135
+        },
+        "downbeat": {
+          "reference": 26,
+          "estimated": 18,
+          "matched": 16,
+          "f1": 0.7272727272727273,
+          "max_error_ms": 19.999999999999574
+        }
+      },
+      "mobile_int8_vs_official": {
+        "beat": {
+          "reference": 38,
+          "estimated": 38,
+          "matched": 38,
+          "f1": 1.0,
+          "max_error_ms": 20.0
+        },
+        "downbeat": {
+          "reference": 26,
+          "estimated": 19,
+          "matched": 17,
+          "f1": 0.7555555555555555,
+          "max_error_ms": 20.0
+        }
+      }
+    },
+    {
+      "name": "slow",
+      "duration_sec": 13.0,
+      "model_seconds": [
+        1.4470876339946699,
+        0.9778138269975898,
+        0.8746259290019225
+      ],
+      "fp32": {
+        "mae": 3.4941849662573077e-06,
+        "p95": 8.58306884765625e-06,
+        "max_abs": 2.193450927734375e-05
+      },
+      "int8": {
+        "mae": 0.20740605890750885,
+        "p95": 0.6399766802787781,
+        "max_abs": 1.8055617809295654
+      },
+      "int8_same_windows": {
+        "beat": {
+          "reference": 33,
+          "estimated": 33,
+          "matched": 33,
+          "f1": 1.0,
+          "max_error_ms": 20.000000000000018
+        },
+        "downbeat": {
+          "reference": 12,
+          "estimated": 12,
+          "matched": 12,
+          "f1": 1.0,
+          "max_error_ms": 20.000000000000018
+        }
+      },
+      "mobile_context_vs_official": {
+        "beat": {
+          "reference": 33,
+          "estimated": 33,
+          "matched": 33,
+          "f1": 1.0,
+          "max_error_ms": 20.000000000000018
+        },
+        "downbeat": {
+          "reference": 13,
+          "estimated": 12,
+          "matched": 11,
+          "f1": 0.88,
+          "max_error_ms": 0.0
+        }
+      },
+      "mobile_int8_vs_official": {
+        "beat": {
+          "reference": 33,
+          "estimated": 33,
+          "matched": 33,
+          "f1": 1.0,
+          "max_error_ms": 20.000000000000018
+        },
+        "downbeat": {
+          "reference": 13,
+          "estimated": 12,
+          "matched": 11,
+          "f1": 0.88,
+          "max_error_ms": 20.000000000000018
+        }
+      }
+    },
+    {
+      "name": "phonk.wav",
+      "duration_sec": 123.04254166666666,
+      "model_seconds": [
+        6.169816338999226,
+        4.44194639500347,
+        4.017482487997768
+      ],
+      "fp32": {
+        "mae": 3.6063952393305954e-06,
+        "p95": 1.0728836059570312e-05,
+        "max_abs": 0.00017367303371429443
+      },
+      "int8": {
+        "mae": 0.1914365440607071,
+        "p95": 0.6622999906539917,
+        "max_abs": 4.344676494598389
+      },
+      "int8_same_windows": {
+        "beat": {
+          "reference": 290,
+          "estimated": 288,
+          "matched": 285,
+          "f1": 0.986159169550173,
+          "max_error_ms": 40.00000000000625
+        },
+        "downbeat": {
+          "reference": 68,
+          "estimated": 70,
+          "matched": 65,
+          "f1": 0.9420289855072463,
+          "max_error_ms": 20.000000000010232
+        }
+      },
+      "mobile_context_vs_official": {
+        "beat": {
+          "reference": 304,
+          "estimated": 290,
+          "matched": 281,
+          "f1": 0.9461279461279462,
+          "max_error_ms": 60.000000000002274
+        },
+        "downbeat": {
+          "reference": 79,
+          "estimated": 68,
+          "matched": 63,
+          "f1": 0.8571428571428571,
+          "max_error_ms": 40.00000000000625
+        }
+      },
+      "mobile_int8_vs_official": {
+        "beat": {
+          "reference": 304,
+          "estimated": 288,
+          "matched": 280,
+          "f1": 0.9459459459459459,
+          "max_error_ms": 60.000000000002274
+        },
+        "downbeat": {
+          "reference": 79,
+          "estimated": 70,
+          "matched": 65,
+          "f1": 0.87248322147651,
+          "max_error_ms": 40.00000000000625
+        }
+      }
+    }
+  ]
+}
