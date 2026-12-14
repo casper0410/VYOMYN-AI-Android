@@ -108,6 +108,20 @@ class AutoStudioViewModel(
     private var operation: Job? = null
     private var previewHeld = false
     private var playhead = 0L
+    private var mix: java.io.File? = null
+    private var review: ProjectDocument? = null
+
+    private suspend fun buildMix(doc: ProjectDocument) {
+        _uiState.update { it.copy(scanMessage = "Preparing stereo mix and music timing", measured = null) }
+        val next = container.montageService.previewMix(doc)
+        mix?.delete()
+        mix = next
+    }
+
+    fun reviewSegment(segment: ProjectDocument?) {
+        releasePreview()
+        review = segment
+    }
 
     init {
         viewModelScope.launch {
@@ -143,7 +157,9 @@ class AutoStudioViewModel(
             !policy.mediaStage.tryLock()) return false
         previewHeld = true
         try {
-            previewController.prepareForProject(doc, preservePlayheadUs = playhead)
+            val source = review
+            previewController.setMontageAudio(if (source == null) mix else null)
+            previewController.prepareForProject(source ?: doc, preservePlayheadUs = if (source == null) playhead else 0L)
         } catch (e: Exception) {
             releasePreview()
             _uiState.update { it.copy(statusNotice = e.message ?: "Preview unavailable") }
@@ -155,7 +171,7 @@ class AutoStudioViewModel(
     fun releasePreview() {
         if (!previewHeld) return
         try {
-            uiState.value.preview?.let { playhead = previewController.currentTimelinePositionUs(it) }
+            if (review == null) uiState.value.preview?.let { playhead = previewController.currentTimelinePositionUs(it) }
             previewController.release()
         } finally {
             previewHeld = false
@@ -170,6 +186,7 @@ class AutoStudioViewModel(
 
     override fun onCleared() {
         stopForegroundWork()
+        mix?.delete()
         super.onCleared()
     }
 
@@ -206,6 +223,7 @@ class AutoStudioViewModel(
     private fun launchOperation(stage: String, block: suspend () -> Unit) {
         if (uiState.value.scanning || uiState.value.isImporting) return
         releasePreview()
+        review = null
         _uiState.update { it.copy(scanning = true, scanMessage = stage, measured = null,
             startedMs = SystemClock.elapsedRealtime(), statusNotice = null) }
         step(3)
@@ -234,6 +252,7 @@ class AutoStudioViewModel(
             }
             _uiState.update { it.copy(scanMessage = "Planning and validating clips", measured = null) }
             val doc = container.montageService.resolve(draft, scan)
+            buildMix(doc)
             _uiState.update { it.copy(scanMessage = "Saving montage") }
             check(repository.loadProjectDocument(doc.id) == draft) { "Draft changed during analysis." }
             val saved = repository.commitProjectNow(doc).getOrThrow()
@@ -249,6 +268,7 @@ class AutoStudioViewModel(
             val doc = checkNotNull(repository.loadProjectDocument(state.draftProjectId))
             require(state.preview == null || state.preview == doc) { "Project changed. Open the latest version in Pro Studio." }
             container.montageService.resolve(doc)
+            if (state.preview == null || mix?.exists() == false) buildMix(doc)
             check(repository.loadProjectDocument(doc.id) == doc) { "Project changed while checking the source." }
             _uiState.update { it.copy(preview = doc) }
             ready(doc)

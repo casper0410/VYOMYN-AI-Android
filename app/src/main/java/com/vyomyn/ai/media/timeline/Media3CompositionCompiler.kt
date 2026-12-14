@@ -182,7 +182,8 @@ object Media3CompositionCompiler {
                 }
 
                 val itemBuilder = EditedMediaItem.Builder(mediaItemBuilder.build())
-                    .setRemoveAudio(clip.muted || clip.isFreezeFrame || reversedFile != null)
+                    .setRemoveAudio((mixedAudioTrackFile != null &&
+                        com.vyomyn.ai.media.audio.MontageAudio.active(doc)) || clip.muted || clip.isFreezeFrame || reversedFile != null)
                     .setEffects(Effects(audioProcessors, videoEffects))
 
                 if (clip.isFreezeFrame) {

@@ -23,6 +23,32 @@ internal class MontageService(
     private val storage: ProjectStorageManager,
     private val policy: ResourcePolicyManager
 ) {
+    suspend fun previewMix(doc: ProjectDocument): File? {
+        if (!com.vyomyn.ai.media.audio.MontageAudio.active(doc)) return null
+        val output = File.createTempFile("ghost-preview-", ".wav", context.cacheDir)
+        try {
+            withContext(Dispatchers.IO) {
+                check(!policy.exportPending && policy.mediaStage.tryLock()) { "Media processing is busy." }
+                val job = coroutineContext
+                try {
+                    check(!policy.lowExportMemory()) { "Low memory. Try again later." }
+                    com.vyomyn.ai.media.audio.MontageAudio.render(context,doc,output) {
+                        job.ensureActive()
+                        val state = policy.policy.value
+                        check(!policy.exportPending && !state.shouldInterruptHeavyBackgroundWork &&
+                            !state.lowMemoryPressure) { "Audio planning stopped for device protection." }
+                    }
+                } finally {
+                    policy.mediaStage.unlock()
+                }
+            }
+            return output
+        } catch (t: Throwable) {
+            output.delete()
+            throw t
+        }
+    }
+
     private fun digest(stream: InputStream, check: () -> Unit): String = stream.use {
         val sha = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(256 * 1024)

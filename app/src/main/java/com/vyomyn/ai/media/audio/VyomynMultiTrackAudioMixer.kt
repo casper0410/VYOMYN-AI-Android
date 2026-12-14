@@ -20,6 +20,11 @@ object VyomynMultiTrackAudioMixer {
         outputWavFile: File,
         cancellationToken: ExportCancellationToken? = null
     ): Result<File?> = runCatching {
+        if (MontageAudio.active(doc)) {
+            return@runCatching MontageAudio.render(context, doc, outputWavFile) {
+                if (cancellationToken?.isCancelled == true) throw InterruptedException("Audio mix cancelled")
+            }
+        }
         val clips = doc.audioClips.filterNot { it.muted }
         if (clips.isEmpty()) return@runCatching null
         val assets = doc.assets.associateBy { it.id }
@@ -36,7 +41,7 @@ object VyomynMultiTrackAudioMixer {
         outputWavFile
     }
 
-    private fun decode(
+    internal fun decode(
         context: Context, asset: MediaAssetRef, clip: AudioClip,
         mixer: StreamingPcm, checkpoint: () -> Unit
     ) {

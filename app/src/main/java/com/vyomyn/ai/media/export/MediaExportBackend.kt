@@ -121,7 +121,7 @@ class Media3ExportBackend(
 
             // 3. Synchronized floating-point PCM multi-track audio mix (Audit E17, E18)
             var mixedAudioWav: File? = null
-            if (doc.audioClips.any { !it.muted }) {
+            if (com.vyomyn.ai.media.audio.MontageAudio.active(doc) || doc.audioClips.any { !it.muted }) {
                 onProgress(Float.NaN, "Mixing multi-track audio at exact timeline offsets...")
                 val wavTarget = File(workDir, "mixed_audio.wav")
                 val mixRes = VyomynMultiTrackAudioMixer.mixProjectAudioClipsToWav(

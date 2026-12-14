@@ -24,10 +24,31 @@ internal class StreamingPcm private constructor(
         private const val BYTES = 8 // stereo float
         private const val US = 1_000_000L
 
+        // Continuous value and slope at the knee. Auto Studio uses a stereo-linked
+        // lookahead stage upstream and normally stays below this guard.
+        fun limit(v: Float): Float {
+            require(v.isFinite())
+            val a = abs(v)
+            if (a <= .92f) return v
+            val magnitude = .92f + .08f * tanh(((a - .92f) / .08f).toDouble()).toFloat()
+            return if (v < 0) -magnitude else magnitude
+        }
+
         fun framesFor(durationUs: Long): Long {
             val count = Math.multiplyExact(durationUs.coerceAtLeast(100_000L), RATE.toLong()) / US
             require(count <= (0xffff_ffffL - 36) / 4) { "Mix exceeds the RIFF/WAV size limit" }
             return count
+        }
+
+        fun raw(file: File, durationUs: Long, checkpoint: () -> Unit, decode: (StreamingPcm) -> Unit) {
+            val frames = framesFor(durationUs)
+            RandomAccessFile(file, "rw").use { sum ->
+                sum.setLength(0)
+                val mixer = StreamingPcm(sum, frames, checkpoint)
+                decode(mixer)
+                mixer.flush()
+                sum.setLength(frames * BYTES)
+            }
         }
 
         fun render(
@@ -76,6 +97,12 @@ internal class StreamingPcm private constructor(
         } else {
             bytes.array().fill(0)
         }
+    }
+
+    private var cursor = 0L
+    fun append(left: Float, right: Float) {
+        require(cursor < frames)
+        add(cursor++, left, right)
     }
 
     private fun add(frame: Long, left: Float, right: Float) {
@@ -180,7 +207,7 @@ internal class StreamingPcm private constructor(
             pcm.clear()
             for (i in 0 until count * 2) {
                 val v = samples[i]
-                val limited = if (abs(v) <= .92f) v else tanh(v.toDouble()).toFloat()
+                val limited = limit(v)
                 pcm.putShort((limited * 32767f).toInt().toShort())
             }
             out.write(pcm.array(), 0, pcm.position())

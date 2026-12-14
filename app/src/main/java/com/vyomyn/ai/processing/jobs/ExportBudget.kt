@@ -8,6 +8,10 @@ internal object ExportBudget {
 
     fun requiredBytes(doc: ProjectDocument): Long {
         val output = doc.exportSettings.estimateOutputBytes(doc.totalDurationUs)
+        if (com.vyomyn.ai.media.audio.MontageAudio.active(doc)) {
+            val wav = 44L + StreamingPcm.framesFor(doc.totalDurationUs)*4
+            return RESERVE + maxOf(output + wav, com.vyomyn.ai.media.audio.MontageAudio.workspace(doc))
+        }
         val frames = if (doc.audioClips.any { !it.muted }) StreamingPcm.framesFor(doc.totalDurationUs) else 0L
         val wav = if (frames == 0L) 0L else 44 + frames * 4
         // Float scratch is deleted before Transformer starts. Reverse intermediates persist.

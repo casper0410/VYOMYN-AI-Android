@@ -565,6 +565,12 @@ private fun MontageReview(
             return@Column
         }
         val plan = requireNotNull(doc.montagePlan)
+        val flagged = remember(plan) { plan.candidates.filter { it.reviewRequired } }
+        var reviewIndex by remember(doc) { mutableStateOf(-1) }
+        val candidate = flagged.getOrNull(reviewIndex)
+        val playback = remember(doc, candidate) {
+            candidate?.let { com.vyomyn.ai.ghost.edit.ReviewSegment.source(doc,it) } ?: doc
+        }
         val controller = vm.previewController
         val events by controller.events.collectAsStateWithLifecycle()
         val global by vm.globalActiveExport.collectAsStateWithLifecycle()
@@ -573,11 +579,19 @@ private fun MontageReview(
         var attached by remember { mutableStateOf(false) }
         var position by remember(doc) { mutableStateOf(0L) }
         var scrub by remember { mutableStateOf<Float?>(null) }
-        LifecycleStartEffect(doc) {
+        fun selectReview(index: Int) {
+            attached = false
+            scrub = null
+            position = 0L
+            reviewIndex = index
+        }
+        BackHandler(enabled = candidate != null && !full) { selectReview(-1) }
+        LifecycleStartEffect(playback) {
+            vm.reviewSegment(playback.takeIf { candidate != null })
             visible = true
             onStopOrDispose { visible = false; attached = false; vm.releasePreview() }
         }
-        LaunchedEffect(visible, global?.jobId, doc) {
+        LaunchedEffect(visible, global?.jobId, playback) {
             if (!visible || global != null) {
                 attached = false
                 return@LaunchedEffect
@@ -585,8 +599,7 @@ private fun MontageReview(
             while (true) {
                 attached = vm.preparePreview(doc)
                 if (attached) {
-                    position = controller.currentTimelinePositionUs(doc)
-                    controller.syncMusic(doc)
+                    position = controller.currentTimelinePositionUs(playback)
                 }
                 delay(if (attached) 120 else 600)
             }
@@ -599,9 +612,9 @@ private fun MontageReview(
                         onRelease = { it.player = null },
                         modifier = if (full) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
                 } else Text("Waiting for playback resources", Modifier.padding(12.dp))
-                Slider(value = scrub ?: (position.toFloat() / doc.totalDurationUs).coerceIn(0f, 1f),
+                Slider(value = scrub ?: (position.toFloat() / playback.totalDurationUs).coerceIn(0f, 1f),
                     onValueChange = { scrub = it }, onValueChangeFinished = {
-                        scrub?.let { controller.seekToTimelineUs((it * doc.totalDurationUs).toLong(), doc) }
+                        scrub?.let { controller.seekToTimelineUs((it * playback.totalDurationUs).toLong(), playback) }
                         scrub = null
                     }, colors = SliderDefaults.colors(thumbColor = ObsidianColors.OrangeCore,
                         activeTrackColor = ObsidianColors.OrangeCore))
@@ -610,7 +623,7 @@ private fun MontageReview(
                     TextButton(onClick = { controller.togglePlayPause() }, enabled = attached) {
                         Text(if (events.isPlaying) "Pause" else "Play")
                     }
-                    Text("${FormatUtils.formatDurationUs(position)} / ${FormatUtils.formatDurationUs(doc.totalDurationUs)}",
+                    Text("${FormatUtils.formatDurationUs(position)} / ${FormatUtils.formatDurationUs(playback.totalDurationUs)}",
                         style = MaterialTheme.typography.labelMedium)
                     TextButton(onClick = { full = !full }) { Text(if (full) "Exit" else "Full screen") }
                 }
@@ -621,8 +634,35 @@ private fun MontageReview(
             Box(Modifier.fillMaxSize().background(Color.Black)) { player() }
         } else player()
         events.errorMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
-        Text("${doc.videoClips.size} clips · ${plan.candidates.size} candidates · ${plan.candidates.count { it.reviewRequired }} unresolved",
-            style = MaterialTheme.typography.titleMedium)
+        if (candidate != null) {
+            val prefs = androidx.compose.ui.platform.LocalContext.current.getSharedPreferences(
+                "ghost_candidate_reviews",android.content.Context.MODE_PRIVATE)
+            val key = com.vyomyn.ai.ghost.edit.ReviewSegment.key(plan,candidate)
+            var confirmed by remember(key) { mutableStateOf(prefs.getBoolean(key,false)) }
+            Text("Source · %.3f s".format(candidate.firstChangedTick/6_000_000.0))
+            Text("Counter ${candidate.before} → ${candidate.after} · ${candidate.supportFrames} supporting frames")
+            Text(when (candidate.status) {
+                "adaptive_recovery_review" -> "Recovered by dense sampling. The displayed change needs verification."
+                "gap_review" -> "A gap separates the counter observations."
+                "multi_kill_review" -> "The counter increased by multiple steps."
+                "counter_reversal" -> "The counter decreased."
+                else -> "Unverified change"
+            })
+            Text(if (confirmed) "Confirmed by you · Scanner flag retained" else "Unresolved · Retained by default")
+            TextButton(onClick = {
+                confirmed = !confirmed
+                prefs.edit().putBoolean(key,confirmed).apply()
+            }) { Text(if (confirmed) "Mark uncertain" else "Confirm candidate") }
+            if (flagged.size > 1) TextButton(onClick = { selectReview((reviewIndex+1)%flagged.size) }) {
+                Text("Next flagged candidate")
+            }
+            TextButton(onClick = { selectReview(-1) }) { Text("Back to montage") }
+            return@Column
+        }
+        Text("${doc.videoClips.size} clips · ${plan.candidates.size} candidates",style = MaterialTheme.typography.titleMedium)
+        TextButton(enabled = flagged.isNotEmpty(),onClick = { selectReview(0) }) {
+            Text("${flagged.size} flagged · Review source")
+        }
         Text("Review only · All candidate brackets retained", color = ObsidianColors.TextSecondary)
         ObsidianPrimaryButton("Export Montage", export, Modifier.fillMaxWidth())
         ObsidianSecondaryButton("Edit in Pro Studio", { vm.usePlan { pro(it.id) } }, Modifier.fillMaxWidth())

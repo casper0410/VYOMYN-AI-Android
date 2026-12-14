@@ -1,6 +1,9 @@
 package com.vyomyn.ai.media.playback
 
 import android.content.Context
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.FilteringMediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import com.vyomyn.ai.media.timeline.mediaRange
 import android.net.Uri
 import androidx.media3.common.AudioAttributes
@@ -39,7 +42,7 @@ interface MediaPreviewController {
     fun togglePlayPause(): Boolean
     fun applyClipPlaybackParams(clip: VideoClip)
     fun currentTimelinePositionUs(doc: ProjectDocument): Long
-    fun syncMusic(doc: ProjectDocument) = Unit
+    fun setMontageAudio(file: File?) = Unit
     fun release()
 }
 
@@ -48,7 +51,11 @@ class ExoPlayerPreviewController(
     private val context: Context, private val montage: Boolean = false
 ) : MediaPreviewController {
 
-    private var music: ExoPlayer? = null
+    private var mix: File? = null
+    override fun setMontageAudio(file: File?) {
+        if (mix != file) lastPreparedSignature = null
+        mix = file
+    }
     private var exoPlayer: ExoPlayer? = null
     private var lastPreparedSignature: String? = null
     private var orderedClips: List<VideoClip> = emptyList()
@@ -151,7 +158,26 @@ class ExoPlayerPreviewController(
 
         val wasPlaying = p.isPlaying
         _events.value = _events.value.copy(errorMessage = null, ended = false)
-        p.setMediaItems(mediaItems, /* resetPosition = */ true)
+        val wav = mix
+        if (montage && wav != null) {
+            require(wav.length() > 44 && primary.size == mediaItems.size) { "Reopen montage to rebuild audio." }
+            val factory = DefaultMediaSourceFactory(context)
+            // One clock, one audio renderer, one focus owner. ClippingMediaSource
+            // exposes a negative period offset for each independent source trim.
+            val sources = mediaItems.mapIndexed { index, item ->
+                val clip = primary[index]
+                val audio = MediaItem.Builder().setUri(Uri.fromFile(wav))
+                    .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionUs(clip.timelineStartUs)
+                        .setEndPositionUs(clip.timelineEndUs).build()).build()
+                MergingMediaSource(true, false,
+                    FilteringMediaSource(factory.createMediaSource(item), C.TRACK_TYPE_VIDEO),
+                    factory.createMediaSource(audio))
+            }
+            p.setMediaSources(sources, true)
+        } else {
+            p.setMediaItems(mediaItems, true)
+        }
         p.prepare()
         if (preservePlayheadUs != null && preservePlayheadUs > 0L) {
             seekToTimelineUs(preservePlayheadUs, doc)
@@ -159,20 +185,6 @@ class ExoPlayerPreviewController(
             primary.firstOrNull()?.let { applyClipPlaybackParams(it) }
         }
         p.playWhenReady = wasPlaying
-        if (montage) {
-            val clip = doc.audioClips.singleOrNull { !it.muted } ?: return
-            val asset = assetsById.getValue(clip.assetId)
-            val uri = asset.managedCopyPath?.let { Uri.fromFile(File(it)) } ?: Uri.parse(asset.uriString)
-            music = ExoPlayer.Builder(context).setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                .setTargetBufferBytes(2 * 1024 * 1024).build()).build()
-            music?.apply {
-                volume = clip.volume.coerceIn(0f, 1f)
-                setMediaItem(MediaItem.Builder().setUri(uri).setClippingConfiguration(
-                    MediaItem.ClippingConfiguration.Builder().setStartPositionUs(clip.sourceStartUs)
-                        .setEndPositionUs(clip.sourceEndUs).build()).build())
-                prepare()
-            }
-        }
     }
 
     override fun seekToTimelineUs(timelineUs: Long, doc: ProjectDocument) {
@@ -245,19 +257,8 @@ class ExoPlayerPreviewController(
         return (clip.timelineStartUs + timelineOffsetUs).coerceIn(0L, doc.totalDurationUs.coerceAtLeast(0L))
     }
 
-    // Music follows the video clock through clip changes, stalls and scrubs. Export uses the PCM mixer.
-    override fun syncMusic(doc: ProjectDocument) {
-        val audio = music ?: return
-        val clip = doc.audioClips.single()
-        val offset = currentTimelinePositionUs(doc) - clip.timelineStartUs
-        val active = offset in 0 until clip.timelineDurationUs
-        if (active && kotlin.math.abs(audio.currentPosition - offset / 1000) > 120) audio.seekTo(offset / 1000)
-        audio.playWhenReady = active && exoPlayer?.isPlaying == true
-    }
-
     override fun release() {
-        runCatching { music?.release() }
-        music = null
+        mix = null
         runCatching {
             exoPlayer?.removeListener(playerListener)
             exoPlayer?.release()
