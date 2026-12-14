@@ -7,6 +7,9 @@ import com.vyomyn.ai.data.storage.ProjectStorageManager
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.ReplayEvidence
 import com.vyomyn.ai.ghost.verifyReplay
+import com.vyomyn.ai.ghost.sniper.SniperRequest
+import com.vyomyn.ai.ghost.sniper.SniperSync
+import com.vyomyn.ai.media.audio.MontageAudio
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -69,14 +72,17 @@ internal class MontageService(
     }
 
     @OptIn(ExperimentalSerializationApi::class)
-    suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null): ProjectDocument =
+    suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null,
+                        sniper: SniperRequest? = null): ProjectDocument =
         withContext(Dispatchers.IO) {
             check(!policy.exportPending && policy.mediaStage.tryLock()) { "Wait for media processing to finish." }
             try {
                 val job = coroutineContext
                 fun checkpoint() {
                     job.ensureActive()
-                    check(!policy.policy.value.shouldInterruptHeavyBackgroundWork && !policy.exportPending) {
+                    val state = policy.policy.value
+                    check(!state.shouldInterruptHeavyBackgroundWork && !policy.exportPending &&
+                        (sniper == null || !state.lowMemoryPressure)) {
                         "Planning stopped for device protection or another export."
                     }
                 }
@@ -101,9 +107,28 @@ internal class MontageService(
                 val plan = EditNet.fromScan(video.id, source, evidenceHash, evidence,
                     if (fresh == null) doc.revision else doc.revision + 1, ::checkpoint)
                 checkpoint()
-                val result = if (fresh != null) EditNet.assemble(doc, plan) else doc
-                EditNet.verifyTimeline(result, plan)
-                result
+                fun presentationTicks() = LongArray(evidence.framePtsUs.size + 1) { index ->
+                    evidence.framePtsUs.getOrElse(index) { evidence.durationUs } * 6L
+                }
+                if (fresh != null || sniper != null) {
+                    val baseline = if (fresh != null) plan else {
+                        require(doc.sniperSync == null) { "Start from a validated Normal Montage." }
+                        EditNet.verifyTimeline(doc, plan)
+                        plan.copy(revision = doc.revision + 1)
+                    }
+                    if (sniper == null) return@withContext EditNet.assemble(doc, baseline)
+                    val pts = presentationTicks()
+                    val original = EditNet.assemble(doc, baseline)
+                    val decision = MontageAudio.prepareSniper(context, original, pts, sniper, ::checkpoint)
+                    val adjusted = SniperSync.apply(baseline, pts, decision)
+                    val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision)
+                    EditNet.verifyTimeline(result, adjusted)
+                    result
+                } else {
+                    val expected = doc.sniperSync?.let { SniperSync.apply(plan, presentationTicks(), it) } ?: plan
+                    EditNet.verifyTimeline(doc, expected)
+                    doc
+                }
             } finally {
                 policy.mediaStage.unlock()
             }
