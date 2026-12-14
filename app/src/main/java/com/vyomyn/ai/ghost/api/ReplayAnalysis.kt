@@ -5,6 +5,13 @@ import kotlinx.serialization.Serializable
 
 /** Separate from verified montage capabilities. Only accepts an explicitly scoped local replay. */
 fun interface ReplayAnalyzer {
+    val calibration: ReplayCalibration? get() = null
+
+    suspend fun analyzeCalibrated(
+        projectId: String, asset: MediaAssetRef, profile: ReplayHudProfile, adaptive: Boolean,
+        progress: (String, Float) -> Unit
+    ): ReplayEvidence = error("Replay calibration is unavailable")
+
     suspend fun analyze(
         projectId: String,
         asset: MediaAssetRef,
@@ -75,5 +82,6 @@ data class ReplayEvidence(
     val schema: String = "ghost.replay/1",
     val clockHz: Int = 6_000_000,
     val ptsTimeBase: String = "1/1000000",
-    val authority: String = "review_only"
+    val authority: String = "review_only",
+    val counterRegion: HudRegion? = null
 )

@@ -1,5 +1,6 @@
 package com.vyomyn.ai.ghost
 
+import com.vyomyn.ai.ghost.api.HudRegion
 import kotlin.math.*
 
 /** Offline qualification surface only. Original display RGB, 2400 x 1080.
@@ -9,18 +10,23 @@ internal object GuardPixels {
         fun evidence(life: String) = AdvisoryGuards.damage(arc,isolated,life)
     }
 
+    // The shared region contract also describes advisory HUD regions. Counter
+    // calibration does not move HP or damage evidence with the kill counter.
+    private val hpRegion = HudRegion(1068.0 / 2400, 988.0 / 1080, 1632.0 / 2400, 1069.0 / 1080)
+
     private fun sat(c: Int,delta: Int) = if (c==0) 0 else
         (delta*round(255.0*4096/c).toInt()+2048) shr 12
 
     fun life(rgb: IntArray,tick: Long,hud: Double): AdvisoryGuards.Sample {
         require(rgb.size==2400*1080)
         // HP_ROI after numpy ties-to-even coordinate conversion.
-        val w = 564
-        val h = 81
+        val box = hpRegion.pixels(2400, 1080)
+        val w = box.width
+        val h = box.height
         val gray = IntArray(w*h)
         val saturation = IntArray(w*h)
         for (i in gray.indices) {
-            val p = rgb[(988+i/w)*2400+1068+i%w]
+            val p = rgb[(box.top+i/w)*2400+box.left+i%w]
             val r = (p shr 16) and 255
             val g = (p shr 8) and 255
             val b = p and 255

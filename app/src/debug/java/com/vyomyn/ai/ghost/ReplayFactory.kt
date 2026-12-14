@@ -27,6 +27,7 @@ internal fun replayAnalyzer(context: Context, storage: ProjectStorageManager, po
 private class AndroidReplayAnalyzer(
     val context: Context, val storage: ProjectStorageManager, val policy: ResourcePolicyManager
 ) : ReplayAnalyzer {
+    override val calibration = AdaptiveReplayCalibration(context, policy)
     private val busy = Mutex()
     private val json = Json { encodeDefaults = true }
 
@@ -49,6 +50,16 @@ private class AndroidReplayAnalyzer(
     override suspend fun analyze(
         projectId: String, asset: MediaAssetRef, singlePlayerImmersive: Boolean, adaptive: Boolean,
         progress: (String, Float) -> Unit
+    ): ReplayEvidence = analyzeReplay(projectId, asset, singlePlayerImmersive, null, adaptive, progress)
+
+    override suspend fun analyzeCalibrated(
+        projectId: String, asset: MediaAssetRef, profile: ReplayHudProfile, adaptive: Boolean,
+        progress: (String, Float) -> Unit
+    ): ReplayEvidence = analyzeReplay(projectId, asset, true, profile.counter, adaptive, progress)
+
+    private suspend fun analyzeReplay(
+        projectId: String, asset: MediaAssetRef, singlePlayerImmersive: Boolean, counter: HudRegion?,
+        adaptive: Boolean, progress: (String, Float) -> Unit
     ): ReplayEvidence = withContext(Dispatchers.IO) {
         require(singlePlayerImmersive && asset.kind == MediaAssetKind.VIDEO && !asset.isMissing)
         require(asset.managedCopyPath != null || Uri.parse(asset.uriString).scheme == "content")
@@ -67,14 +78,17 @@ private class AndroidReplayAnalyzer(
             checkpoint()
             progress("Checking recording", Float.NaN)
             val source = hash(asset, ::checkpoint)
-            val decoder = ReplayDecoder(context, asset, ::checkpoint)
+            val decoder = ReplayDecoder(context, asset, ::checkpoint, counter)
             val result = CounterNet(context.assets).use { model ->
                 scan(decoder, model, source, adaptive, start, progress)
             }
             progress("Verifying source", Float.NaN)
             check(hash(asset, ::checkpoint) == source) { "Recording changed during analysis" }
             checkpoint()
-            val final = result.copy(diagnostics = result.diagnostics.copy(elapsedMs = SystemClock.elapsedRealtime() - start))
+            val final = result.copy(
+                counterRegion = counter,
+                diagnostics = result.diagnostics.copy(elapsedMs = SystemClock.elapsedRealtime() - start)
+            )
             progress("Saving evidence", Float.NaN)
             writeEvidence(projectId, final, ::checkpoint)
             final

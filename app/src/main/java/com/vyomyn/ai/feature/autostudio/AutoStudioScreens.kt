@@ -258,6 +258,9 @@ fun AutoStudioWorkflowScreen(
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         else viewModel.startDirectMedia3Export()
     }
+    if (state.calibrationOpen) state.selectedVideos.singleOrNull()?.let { asset ->
+        ReplayCalibrationDialog(asset, state, viewModel)
+    }
     if (showLowBatteryConfirm) AlertDialog(
         onDismissRequest = { showLowBatteryConfirm = false },
         title = { Text("Low battery") },
@@ -299,6 +302,7 @@ fun AutoStudioWorkflowScreen(
                         )
                     },
                     onPickFiles = { safVideoPicker.launch(arrayOf("video/*")) },
+                    onCalibrate = if (viewModel.canCalibrateReplay) viewModel::openCalibration else null,
                     onRemoveVideo = { viewModel.clearAllVideos() },
                     onNext = viewModel::next,
                     modifier = Modifier.weight(1f)
@@ -396,13 +400,14 @@ private fun AutoStepImport(
     state: AutoStudioUiState,
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
+    onCalibrate: (() -> Unit)?,
     onRemoveVideo: (String) -> Unit,
     onNext: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("Import gameplay", style = MaterialTheme.typography.headlineSmall)
-        Text("One continuous single-player CODM recording · 2400 × 1080 immersive HUD. Exclude replay seeks and player changes.")
+        Text("Import Match Replay", style = MaterialTheme.typography.headlineSmall)
+        Text("Choose a continuous single-player CODM Match Replay. Keep the HUD visible and avoid replay seeks or player changes.")
         val video = state.selectedVideos.singleOrNull()
         if (state.isImporting) CircularProgressIndicator(color = ObsidianColors.OrangeCore)
         else if (video == null) {
@@ -416,7 +421,15 @@ private fun AutoStepImport(
                     TextButton(onClick = { onRemoveVideo(video.id) }) { Text("Remove") }
                 }
             }
-            ObsidianPrimaryButton("Continue", onNext, Modifier.fillMaxWidth(), testTag = "auto_step1_next")
+            if (onCalibrate != null) {
+                if (state.calibrating) Text("Checking saved HUD placements…")
+                else TextButton(onClick = onCalibrate) {
+                    Text(state.replayProfile?.let { "Correct or reset HUD placement ${it.slot}" } ?: "Calibrate kill counter")
+                }
+                if (!state.calibrationOpen) state.calibrationMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
+            }
+            ObsidianPrimaryButton("Continue", onNext, Modifier.fillMaxWidth(), enabled = !state.calibrating,
+                testTag = "auto_step1_next")
         }
         state.importError?.let { Text(it, color = ObsidianColors.StatusWarning) }
     }

@@ -10,27 +10,33 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import com.vyomyn.ai.domain.model.MediaAssetRef
+import com.vyomyn.ai.ghost.api.HudRegion
 import java.nio.ByteBuffer
-import kotlin.math.round
 
 internal data class Plane(val bytes: ByteBuffer, val row: Int, val pixel: Int) {
     private val start = bytes.position()
     fun read(x: Int, y: Int) = bytes.get(start + row * y + pixel * x).toInt() and 255
 }
 
-internal class ReplayCrop(val width: Int, val height: Int, val rotation: Int) {
-    private val left = round(0.9458 * 2400).toInt()
-    private val top = round(0.9120 * 1080).toInt()
-    private val right = round(0.9875 * 2400).toInt()
-    private val bottom = round(0.9519 * 1080).toInt()
+internal val DEFAULT_COUNTER_REGION = HudRegion(0.9458, 0.9120, 0.9875, 0.9519)
+
+internal class ReplayCrop(
+    val width: Int, val height: Int, val rotation: Int, region: HudRegion? = null
+) {
+    private val sideways = rotation == 90 || rotation == 270
+    private val displayWidth = if (sideways) height else width
+    private val displayHeight = if (sideways) width else height
+    private val box = (region ?: DEFAULT_COUNTER_REGION).pixels(displayWidth, displayHeight)
     private val rgb = ByteArray(RGB_SIZE)
+    private val xs = IntArray(100) { box.left + (2 * it + 1) * box.width / 200 }
+    private val ys = IntArray(43) { box.top + (2 * it + 1) * box.height / 86 }
 
     init {
-        require(when (rotation) {
-            0, 180 -> width == 2400 && height == 1080
-            90, 270 -> width == 1080 && height == 2400
-            else -> false
-        }) { "Requires a 2400 × 1080 display with a supported rotation" }
+        require(rotation in listOf(0, 90, 180, 270))
+        require(region != null || (displayWidth == 2400 && displayHeight == 1080)) {
+            "Requires a 2400 × 1080 display or a calibrated HUD region."
+        }
+        require(box.width >= 12 && box.height >= 7) { "Select a larger counter region." }
     }
 
     fun extract(image: Image): ByteArray {
@@ -44,7 +50,7 @@ internal class ReplayCrop(val width: Int, val height: Int, val rotation: Int) {
     // MediaFormat rotation is clockwise. Decode unrotated and map display pixels back to storage.
     fun extract(y: Plane, u: Plane, v: Plane, dx: Int, dy: Int): ByteArray {
         var i = 0
-        for (j in top until bottom) for (k in left until right) {
+        for (j in ys) for (k in xs) {
             val sx = dx + when (rotation) {
                 0 -> k
                 90 -> j
@@ -75,7 +81,8 @@ internal class ReplayCrop(val width: Int, val height: Int, val rotation: Int) {
 internal class ReplayDecoder(
     private val context: Context,
     private val asset: MediaAssetRef,
-    private val checkpoint: () -> Unit
+    private val checkpoint: () -> Unit,
+    private val counterRegion: HudRegion? = null
 ) {
     lateinit var crop: ReplayCrop
         private set
@@ -88,7 +95,7 @@ internal class ReplayDecoder(
 
     private var rotation = 0
 
-    private fun open(format: MediaFormat, counterLayout: Boolean): MediaCodec {
+    private fun open(format: MediaFormat, counterLayout: Boolean, checkFixedLayout: Boolean): MediaCodec {
         val mime = format.getString(MediaFormat.KEY_MIME)!!
         require(mime == MediaFormat.MIMETYPE_VIDEO_AVC || mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
             "Only AVC and HEVC replays are supported"
@@ -103,7 +110,11 @@ internal class ReplayDecoder(
                 range == MediaFormat.COLOR_RANGE_LIMITED && transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
                 "Requires tagged limited-range BT.601 SDR gameplay"
             }
-            crop = ReplayCrop(format.getInteger(MediaFormat.KEY_WIDTH), format.getInteger(MediaFormat.KEY_HEIGHT), sourceRotation)
+            if (checkFixedLayout) {
+                val width = format.getInteger(MediaFormat.KEY_WIDTH)
+                val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+                crop = ReplayCrop(width, height, sourceRotation, counterRegion)
+            }
         }
         val duration = format.getLong(MediaFormat.KEY_DURATION)
         require(duration > 0)
@@ -136,8 +147,29 @@ internal class ReplayDecoder(
 
     /** A cropped image is borrowed only on demand, and never escapes the output buffer lifetime. */
     fun decode(fromUs: Long = 0, throughUs: Long? = null, onFrame: (Long, () -> ByteArray) -> Unit) {
-        decodeFrames(fromUs, throughUs, counterLayout = true) { time, image, _ ->
-            onFrame(time) { image.read { crop.extract(it) } }
+        decodeFrames(fromUs, throughUs, counterLayout = true) { time, image, displayRotation ->
+            onFrame(time) {
+                image.read {
+                    if (counterRegion != null) {
+                        val rect = it.cropRect
+                        if (rect.width() != crop.width || rect.height() != crop.height) {
+                            crop = ReplayCrop(rect.width(), rect.height(), displayRotation, counterRegion)
+                        }
+                    }
+                    crop.extract(it)
+                }
+            }
+        }
+    }
+
+    /** Calibration uses the scanner's color checks and borrows each sampled frame once. */
+    fun decodeCalibration(fromUs: Long, throughUs: Long, sampleUs: Long, onFrame: (Long, Image, Int) -> Unit) {
+        var next = fromUs
+        decodeFrames(fromUs, throughUs, counterLayout = true, boundedSeek = true) { time, read, displayRotation ->
+            if (time >= next) {
+                next = time + sampleUs
+                read.read { onFrame(time, it, displayRotation) }
+            }
         }
     }
 
@@ -152,7 +184,7 @@ internal class ReplayDecoder(
         }
     }
 
-    private fun decodeFrames(fromUs: Long, throughUs: Long?, counterLayout: Boolean,
+    private fun decodeFrames(fromUs: Long, throughUs: Long?, counterLayout: Boolean, boundedSeek: Boolean = false,
                              onFrame: (Long, ImageReader, Int) -> Unit) {
         val extractor = MediaExtractor()
         try {
@@ -168,7 +200,9 @@ internal class ReplayDecoder(
                     "Previous video keyframe is outside the sniper decode budget"
                 }
             }
-            val codec = open(extractor.getTrackFormat(track), counterLayout)
+            if (boundedSeek && fromUs > 0 &&
+                (extractor.sampleTime < 0 || fromUs - extractor.sampleTime > 5_000_000)) return
+            val codec = open(extractor.getTrackFormat(track), counterLayout, !boundedSeek)
             try {
                 pump(codec, extractor, throughUs, onFrame)
             } finally {

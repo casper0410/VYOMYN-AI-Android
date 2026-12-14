@@ -1,6 +1,8 @@
 package com.vyomyn.ai.ghost.integration
 
 import com.vyomyn.ai.data.storage.ProjectStorageManager
+import com.vyomyn.ai.domain.model.MediaAssetRef
+import com.vyomyn.ai.ghost.api.ReplayHudProfile
 import com.vyomyn.ai.ghost.api.GhostAssetManager
 import com.vyomyn.ai.ghost.api.GhostAvailabilityProvider
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
@@ -42,25 +44,35 @@ class LocalGhostEngineGateway(
 
     private val active = AtomicReference<Job?>()
     override val replayAnalyzer = scanner?.let { delegate ->
-        ReplayAnalyzer { project, asset, immersive, adaptive, progress ->
-            coroutineScope {
-                val job = coroutineContext.job
-                check(active.compareAndSet(null, job)) { "GHOST analysis busy" }
-                try {
-                    check(policy?.exportPending != true && policy?.mediaStage?.tryLock() != false) {
-                        "Wait for media processing to finish before analysis."
-                    }
-                    try {
-                        _operationActive.value = true
-                        delegate.analyze(project, asset, immersive, adaptive, progress)
-                    } finally {
-                        policy?.mediaStage?.unlock()
-                    }
-                } finally {
-                    _operationActive.value = false
-                    active.compareAndSet(job, null)
-                }
+        object : ReplayAnalyzer {
+            override val calibration = delegate.calibration
+
+            override suspend fun analyze(projectId: String, asset: MediaAssetRef, singlePlayerImmersive: Boolean,
+                                         adaptive: Boolean, progress: (String, Float) -> Unit) =
+                runReplayScan { delegate.analyze(projectId, asset, singlePlayerImmersive, adaptive, progress) }
+
+            override suspend fun analyzeCalibrated(projectId: String, asset: MediaAssetRef, profile: ReplayHudProfile,
+                                                    adaptive: Boolean, progress: (String, Float) -> Unit) =
+                runReplayScan { delegate.analyzeCalibrated(projectId, asset, profile, adaptive, progress) }
+        }
+    }
+
+    private suspend fun <T> runReplayScan(block: suspend () -> T): T = coroutineScope {
+        val job = coroutineContext.job
+        check(active.compareAndSet(null, job)) { "GHOST analysis busy" }
+        try {
+            check(policy?.exportPending != true && policy?.mediaStage?.tryLock() != false) {
+                "Wait for media processing to finish before analysis."
             }
+            try {
+                _operationActive.value = true
+                block()
+            } finally {
+                policy?.mediaStage?.unlock()
+            }
+        } finally {
+            _operationActive.value = false
+            active.compareAndSet(job, null)
         }
     }
 

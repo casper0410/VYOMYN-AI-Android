@@ -1,6 +1,8 @@
 package com.vyomyn.ai.feature.autostudio
 
 import android.net.Uri
+import com.vyomyn.ai.ghost.api.HudRegion
+import com.vyomyn.ai.ghost.api.ReplayHudProfile
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -51,7 +53,12 @@ data class AutoStudioUiState(
     val isImporting: Boolean = false,
     val importError: String? = null,
     val savedProjectId: String? = null,
-    val statusNotice: String? = null
+    val statusNotice: String? = null,
+    val replayProfile: ReplayHudProfile? = null,
+    val replayProfiles: List<ReplayHudProfile> = emptyList(),
+    val calibrationOpen: Boolean = false,
+    val calibrating: Boolean = false,
+    val calibrationMessage: String? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -100,12 +107,15 @@ class AutoStudioViewModel(
         .map { it.lowBatteryWarningRequired }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
+    private val calibration = container.ghostGateway.replayAnalyzer?.calibration
+    val canCalibrateReplay = calibration != null
     val canAnalyzeReplay = container.ghostGateway.replayAnalyzer != null
     val previewController = container.createPreviewController(montage = true)
     private val policy = container.resourcePolicyManager
     private val repository = container.projectRepository
     private val writes = Mutex()
     private var operation: Job? = null
+    private var calibrationJob: Job? = null
     private var previewHeld = false
     private var playhead = 0L
     private var mix: com.vyomyn.ai.ghost.edit.MontageService.Preview? = null
@@ -140,6 +150,7 @@ class AutoStudioViewModel(
                 selectedMusic = existing?.assets?.firstOrNull { a -> a.id == existing.autoConfig.musicAssetId },
                 exportSettings = existing?.exportSettings ?: defaults) }
             if (saved && step == 3) usePlan {}
+            else if (!saved) _uiState.value.selectedVideos.singleOrNull()?.let(::verifyPlacement)
         }
         viewModelScope.launch {
             globalActiveExport.collect { if (it != null) releasePreview() }
@@ -183,6 +194,7 @@ class AutoStudioViewModel(
     fun stopForegroundWork() {
         releasePreview()
         operation?.cancel()
+        calibrationJob?.cancel()
     }
 
     override fun onCleared() {
@@ -219,7 +231,77 @@ class AutoStudioViewModel(
         }
     }
 
-    fun next() = step(2)
+    fun next() {
+        if (canCalibrateReplay && uiState.value.replayProfile == null) openCalibration()
+        else step(2)
+    }
+
+    private fun calibrationTask(block: suspend () -> Unit) {
+        if (uiState.value.calibrating || uiState.value.scanning) return
+        _uiState.update { it.copy(calibrating = true, calibrationMessage = null) }
+        calibrationJob = viewModelScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(calibrationMessage = e.message ?: "Calibration is unavailable.") }
+            } finally {
+                _uiState.update { it.copy(calibrating = false) }
+            }
+        }
+    }
+
+    private fun verifyPlacement(asset: MediaAssetRef) {
+        val service = calibration ?: return
+        calibrationTask {
+            val saved = service.profiles()
+            _uiState.update { it.copy(replayProfiles = saved) }
+            val profile = service.verify(asset)
+            if (uiState.value.selectedVideos.singleOrNull()?.id != asset.id) return@calibrationTask
+            _uiState.update {
+                it.copy(replayProfile = profile, calibrationOpen = profile == null)
+            }
+        }
+    }
+
+    fun openCalibration() {
+        if (!canCalibrateReplay || uiState.value.calibrating || uiState.value.selectedVideos.isEmpty()) return
+        _uiState.update { it.copy(calibrationOpen = true, calibrationMessage = null) }
+    }
+
+    fun closeCalibration() {
+        calibrationJob?.cancel()
+        _uiState.update { it.copy(calibrationOpen = false, calibrationMessage = null) }
+    }
+
+    suspend fun calibrationPreview(asset: MediaAssetRef, timeUs: Long) = calibration?.preview(asset, timeUs)
+
+    fun confirmCalibration(timeUs: Long, region: HudRegion, slot: Int) {
+        val service = calibration ?: return
+        val asset = uiState.value.selectedVideos.singleOrNull() ?: return
+        calibrationTask {
+            val profile = service.confirm(asset, timeUs, region, slot)
+            if (profile != null) {
+                val saved = service.profiles()
+                _uiState.update { it.copy(replayProfile = profile, replayProfiles = saved, calibrationOpen = false) }
+            } else {
+                _uiState.update {
+                    it.copy(calibrationMessage = "The counter was not consistently readable. Scrub to visible gameplay and draw a tighter box.")
+                }
+            }
+        }
+    }
+
+    fun resetCalibration() {
+        val service = calibration ?: return
+        calibrationTask {
+            service.reset()
+            _uiState.update {
+                it.copy(replayProfiles = emptyList(), replayProfile = null, calibrationOpen = true)
+            }
+        }
+    }
 
     private fun launchOperation(stage: String, block: suspend () -> Unit) {
         if (uiState.value.scanning || uiState.value.isImporting) return
@@ -246,11 +328,19 @@ class AutoStudioViewModel(
         val state = uiState.value
         val video = state.selectedVideos.singleOrNull() ?: return
         val analyzer = container.ghostGateway.replayAnalyzer ?: return
+        if (state.calibrating) return
+        val profile = state.replayProfile
+        if (canCalibrateReplay && profile == null) {
+            openCalibration()
+            return
+        }
         launchOperation("Preparing gameplay") {
             val draft = writes.withLock { saveInputs() }
-            val scan = analyzer.analyze(draft.id, video, singlePlayerImmersive = true, adaptive = true) { name, n ->
+            val progress: (String, Float) -> Unit = { name, n ->
                 _uiState.update { it.copy(scanMessage = name, measured = n.takeIf { v -> v.isFinite() }) }
             }
+            val scan = if (profile != null) analyzer.analyzeCalibrated(draft.id, video, profile, true, progress)
+            else analyzer.analyze(draft.id, video, singlePlayerImmersive = true, adaptive = true, progress = progress)
             _uiState.update { it.copy(scanMessage = "Planning and validating clips", measured = null) }
             val doc = container.montageService.resolve(draft, scan)
             buildMix(doc)
@@ -286,16 +376,20 @@ class AutoStudioViewModel(
 
     private fun importAsset(uri: Uri, kind: MediaAssetKind) {
         val state = uiState.value
-        if (state.isImporting || state.scanning || state.preview != null) return
+        if (state.isImporting || state.calibrating || state.scanning || state.preview != null) return
         viewModelScope.launch {
             _uiState.update { it.copy(isImporting = true, importError = null) }
             try {
                 val asset = container.mediaImportManager.importMediaUri(state.draftProjectId, uri, kind).getOrThrow()
                 _uiState.update {
-                    if (kind == MediaAssetKind.VIDEO) it.copy(selectedVideos = listOf(asset))
+                    if (kind == MediaAssetKind.VIDEO) it.copy(selectedVideos = listOf(asset), replayProfile = null,
+                        calibrationMessage = null, calibrationOpen = false)
                     else it.copy(selectedMusic = asset)
                 }
                 writes.withLock { saveInputs() }
+                if (kind == MediaAssetKind.VIDEO) verifyPlacement(asset)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(importError = e.message ?: "Cannot import media.") }
             } finally {
@@ -312,8 +406,9 @@ class AutoStudioViewModel(
     }
 
     fun clearAllVideos() {
-        if (uiState.value.isImporting) return
-        _uiState.update { it.copy(selectedVideos = emptyList(), importError = null) }
+        if (uiState.value.isImporting || uiState.value.calibrating) return
+        _uiState.update { it.copy(selectedVideos = emptyList(), importError = null,
+            replayProfile = null, calibrationOpen = false, calibrationMessage = null) }
         persist()
     }
 
