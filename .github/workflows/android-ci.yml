@@ -52,7 +52,17 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run JVM & Robolectric Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: |
+          ./gradlew :app:testDebugUnitTest --stacktrace
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in pathlib.Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
+          assert suites
+          print("JVM totals", {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")})
+          for s in suites:
+              if any(k in s.get("name", "") for k in ("BeatSync", "Counter", "EditNet", "StreamingPcm", "Step56")):
+                  print("Suite", s.get("name"), s.get("tests"), "skipped", s.get("skipped"))
+          PY
 
       - name: Run Android Lint (Debug & Release)
         run: ./gradlew :app:lintDebug :app:lintRelease --stacktrace
@@ -138,6 +148,9 @@ jobs:
           ./gradlew :app:assembleDebug --stacktrace
           cd app/build/outputs/apk/debug
           test -s app-debug.apk
+          signer="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)"
+          "$signer" verify --print-certs app-debug.apk
+          sha256sum app-debug.apk
           sha256sum app-debug.apk > app-debug.apk.sha256
 
       - name: Upload Verified Debug APK Artifact

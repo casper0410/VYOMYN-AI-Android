@@ -1,0 +1,202 @@
+package com.vyomyn.ai.ghost
+
+import android.content.Context
+import android.net.Uri
+import android.os.SystemClock
+import android.util.AtomicFile
+import com.vyomyn.ai.core.performance.ResourcePolicyManager
+import com.vyomyn.ai.core.performance.ThermalTier
+import com.vyomyn.ai.data.storage.ProjectStorageManager
+import com.vyomyn.ai.domain.model.MediaAssetKind
+import com.vyomyn.ai.domain.model.MediaAssetRef
+import com.vyomyn.ai.ghost.api.*
+import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToStream
+
+internal fun replayAnalyzer(context: Context, storage: ProjectStorageManager, policy: ResourcePolicyManager): ReplayAnalyzer =
+    AndroidReplayAnalyzer(context.applicationContext, storage, policy)
+
+private class AndroidReplayAnalyzer(
+    val context: Context, val storage: ProjectStorageManager, val policy: ResourcePolicyManager
+) : ReplayAnalyzer {
+    override val calibration = AdaptiveReplayCalibration(context, policy)
+    private val busy = Mutex()
+    private val json = Json { encodeDefaults = true }
+
+    private fun hash(asset: MediaAssetRef, checkpoint: () -> Unit): String {
+        val stream = asset.managedCopyPath?.let { File(it).inputStream() }
+            ?: context.contentResolver.openInputStream(Uri.parse(asset.uriString))
+        val sha = MessageDigest.getInstance("SHA-256")
+        checkNotNull(stream).use {
+            val chunk = ByteArray(256 * 1024)
+            while (true) {
+                checkpoint()
+                val count = it.read(chunk)
+                if (count < 0) break
+                sha.update(chunk, 0, count)
+            }
+        }
+        return sha.digest().hex()
+    }
+
+    override suspend fun analyze(
+        projectId: String, asset: MediaAssetRef, singlePlayerImmersive: Boolean, adaptive: Boolean,
+        progress: (String, Float) -> Unit
+    ): ReplayEvidence = analyzeReplay(projectId, asset, singlePlayerImmersive, null, adaptive, progress)
+
+    override suspend fun analyzeCalibrated(
+        projectId: String, asset: MediaAssetRef, profile: ReplayHudProfile, adaptive: Boolean,
+        progress: (String, Float) -> Unit
+    ): ReplayEvidence = analyzeReplay(projectId, asset, true, profile.counter, adaptive, progress)
+
+    private suspend fun analyzeReplay(
+        projectId: String, asset: MediaAssetRef, singlePlayerImmersive: Boolean, counter: HudRegion?,
+        adaptive: Boolean, progress: (String, Float) -> Unit
+    ): ReplayEvidence = withContext(Dispatchers.IO) {
+        require(singlePlayerImmersive && asset.kind == MediaAssetKind.VIDEO && !asset.isMissing)
+        require(asset.managedCopyPath != null || Uri.parse(asset.uriString).scheme == "content")
+        require(projectId.matches(Regex("[A-Za-z0-9_-]+")))
+        val lease = UUID.randomUUID().toString()
+        check(busy.tryLock()) { "Analysis is already active" }
+        try {
+            storage.acquireProjectLease(projectId, lease)
+            check(storage.hasEnoughStorage(8L * 1024 * 1024)) { "Insufficient storage for analysis" }
+            val start = SystemClock.elapsedRealtime()
+            val job = coroutineContext
+            fun checkpoint() {
+                job.ensureActive()
+                check(!policy.policy.value.shouldInterruptHeavyBackgroundWork) { "Analysis stopped for critical heat" }
+            }
+            checkpoint()
+            progress("Checking recording", Float.NaN)
+            val source = hash(asset, ::checkpoint)
+            val decoder = ReplayDecoder(context, asset, ::checkpoint, counter)
+            val result = CounterNet(context.assets).use { model ->
+                scan(decoder, model, source, adaptive, start, progress)
+            }
+            progress("Verifying source", Float.NaN)
+            check(hash(asset, ::checkpoint) == source) { "Recording changed during analysis" }
+            checkpoint()
+            val final = result.copy(
+                counterRegion = counter,
+                diagnostics = result.diagnostics.copy(elapsedMs = SystemClock.elapsedRealtime() - start)
+            )
+            progress("Saving evidence", Float.NaN)
+            writeEvidence(projectId, final, ::checkpoint)
+            final
+        } finally {
+            try { storage.releaseProjectLease(projectId, lease) } finally { busy.unlock() }
+        }
+    }
+
+    private fun scan(
+        decoder: ReplayDecoder, model: CounterNet, source: String, adaptive: Boolean, start: Long,
+        progress: (String, Float) -> Unit
+    ): ReplayEvidence {
+        val sampler = BaselineSampler()
+        val pixels = CounterPixels()
+        val times = ArrayList<Long>()
+        val rows = mutableListOf<CounterObservation>()
+        var inferenceNs = 0L
+        var calls = 0
+        fun observe(frame: Int, us: Long, rgb: ByteArray, window: Int?): CounterObservation {
+            val ratio = pixels.ratio(rgb)
+            val hit = if (ratio > HUD_THRESHOLD) {
+                val begin = System.nanoTime()
+                val pair = model.infer(rgb)
+                inferenceNs += System.nanoTime() - begin
+                calls++
+                pair
+            } else null
+            return CounterObservation(frame, us, ticks(us), ratio, hit?.first, hit?.second, window = window)
+        }
+        val baselineStart = SystemClock.elapsedRealtime()
+        decoder.decode { us, read ->
+            val index = times.size
+            times += us
+            if (index % 60 == 0) {
+                val snapshot = policy.policy.value
+                if (snapshot.thermalTier.severityRank >= ThermalTier.SEVERE.severityRank) SystemClock.sleep(40)
+                progress("Scanning", us.toFloat() / decoder.durationUs)
+            }
+            if (sampler.due(ticks(us))) {
+                val rgb = read()
+                if (sampler.fresh(rgb)) rows += observe(index, us, rgb, null)
+            }
+        }
+        val pts = times.toLongArray()
+        val timeline = CounterTimeline(source, pts, decoder.durationUs)
+        val baseline = correct(rows)
+        val candidates = timeline.baseline(baseline)
+        val windows = windows(baseline, ticks(decoder.durationUs))
+        val dense = mutableListOf<CounterObservation>()
+        val adaptiveStart = SystemClock.elapsedRealtime()
+        if (adaptive) windows.forEachIndexed { index, window ->
+            progress("Reviewing window ${index + 1} of ${windows.size}", index.toFloat() / windows.size)
+            decoder.decode(window.start / 6, window.endInclusive / 6) { us, read ->
+                if (ticks(us) >= window.start) {
+                    val frame = pts.binarySearch(us)
+                    check(frame >= 0) { "Dense frame absent from baseline clock" }
+                    dense += observe(frame, us, read(), index + 1)
+                }
+            }
+        }
+        val (events, issues) = if (adaptive) timeline.recover(candidates, windows, dense)
+            else candidates to emptyList()
+        val end = SystemClock.elapsedRealtime()
+        return ReplayEvidence(
+            source, CounterNet.SHA, decoder.crop.rotation, decoder.durationUs, pts, baseline, windows,
+            adaptive, dense, events.mapIndexed { index, event ->
+                event.copy(id = "$source:${index + 1}")
+            }, issues, ReplayDiagnostics(
+                decoder.name, decoder.hardware, "BT.601 limited SDR", sampler.duplicates, calls,
+                inferenceNs / 1_000_000, adaptiveStart - baselineStart, end - adaptiveStart, end - start
+            )
+        )
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun writeEvidence(project: String, result: ReplayEvidence, checkpoint: () -> Unit) {
+        check(storage.hasEnoughStorage(8L * 1024 * 1024)) { "Insufficient storage for evidence" }
+        val mode = if (result.adaptiveEnabled) "adaptive" else "baseline"
+        val file = AtomicFile(File(storage.projectDir(project), "ghost-$mode-${result.sourceSha256}.json"))
+        val output = file.startWrite()
+        try {
+            val buffered = output.buffered()
+            json.encodeToStream(result, buffered)
+            buffered.flush()
+            checkpoint()
+            file.finishWrite(output)
+        } catch (failure: Throwable) {
+            file.failWrite(output)
+            throw failure
+        }
+    }
+}
+
+// Rebuild registry membership from observations before allowing any timeline conversion.
+internal fun verifyReplay(scan: ReplayEvidence) {
+    require(scan.modelSha256 == CounterNet.SHA && scan.adaptiveEnabled)
+    for (rows in listOf(scan.baseline, scan.dense)) {
+        var previous = -1
+        for (r in rows) {
+            require(r.frame > previous && scan.framePtsUs[r.frame] == r.ptsUs && ticks(r.ptsUs) == r.tick)
+            previous = r.frame
+        }
+    }
+    require(correct(scan.baseline.map { it.copy(corrected = it.raw) }) == scan.baseline)
+    require(windows(scan.baseline, ticks(scan.durationUs)) == scan.windows)
+    val timeline = CounterTimeline(scan.sourceSha256, scan.framePtsUs, scan.durationUs)
+    val (events, issues) = timeline.recover(timeline.baseline(scan.baseline), scan.windows, scan.dense)
+    require(issues == scan.issues && events.mapIndexed { i, event ->
+        event.copy(id = "${scan.sourceSha256}:${i + 1}")
+    } == scan.candidates) { "Evidence registry does not match the scanner observations." }
+}

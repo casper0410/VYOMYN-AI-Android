@@ -1,0 +1,213 @@
+package com.vyomyn.ai.ghost.edit
+
+import com.vyomyn.ai.domain.model.*
+import com.vyomyn.ai.ghost.api.CounterChange
+import com.vyomyn.ai.ghost.api.ReplayEvidence
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class MontageSpan(val start: Long, val endExclusive: Long, val eventIds: List<String>)
+
+@Serializable
+data class MontagePlan(
+    val assetId: String, val sourceSha256: String, val evidenceSha256: String,
+    val modelSha256: String, val sourceEnd: Long, val revision: Long,
+    val candidates: List<CounterChange>, val spans: List<MontageSpan>,
+    val policy: String = "editnet/52.4.2", val clockHz: Int = 6_000_000
+)
+
+/** Port of ghost.py short_policy, generate, decide and the independent frame sweep.
+ * Only trusted callers may supply verified sequence locks, partitions or positive context.
+ * No music, duration target, predicted action time or frame-rate assumption enters the policy.
+ */
+internal object EditNet {
+    const val MODEL = "bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
+    const val H = 6_000_000L
+    private val sha = Regex("[a-f0-9]{64}")
+    data class Event(
+        val id: String, val prior: Long, val change: Long, val last: Long?, val review: Boolean,
+        val protectStart: Long = prior, val protectEnd: Long = (last ?: change) + 1
+    )
+    data class Window(val start: Long, val end: Long)
+    data class Context(
+        val alive: List<LongRange> = emptyList(), val dead: Set<String> = emptySet(),
+        val cues: List<Long> = emptyList(), val barriers: Set<Int> = emptySet(),
+        val locks: List<Window> = emptyList(), val partitions: Set<Long> = emptySet()
+    )
+
+    fun plan(pts: LongArray, events: List<Event>, context: Context = Context(),
+             check: () -> Unit = {}): List<MontageSpan> {
+        require(pts.size >= 2 && pts[0] == 0L)
+        val end = pts.last()
+        require(end <= Long.MAX_VALUE - 4 * H)
+        for (i in 1..pts.lastIndex) {
+            if (i % 4096 == 0) check()
+            require(pts[i] > pts[i - 1]) { "Invalid presentation index" }
+        }
+        require(events.map { it.id }.toSet().size == events.size)
+        require(context.alive.all { it.first >= 0 && it.last <= end && it.first < it.last })
+        require(context.partitions.all { it in 1 until end && pts.binarySearch(it) >= 0 })
+        require(context.cues.all { it in 0 until end })
+        var priorEligible = false
+        val guards = events.mapIndexed { i, e ->
+            check()
+            val last = e.last ?: e.change
+            require(e.id.isNotBlank() && e.prior in 0 until e.change && last in e.change until end)
+            require(e.protectStart in 0..e.prior && e.protectEnd in (last + 1)..end)
+            val prev = events.getOrNull(i - 1)
+            require(prev == null || prev.change <= e.change)
+            val hull = context.alive.firstOrNull { e.change in it }
+            val eligible = !e.review && hull != null && e.id !in context.dead && e.change - e.prior <= H
+            var start = e.change - 4 * H
+            if (eligible) {
+                start = e.prior - 9_000_000
+                val cap = e.change - 3 * H
+                val cue = context.cues.filter { it in maxOf(cap, hull.first) until start }.minOrNull()
+                if (cue != null) start = maxOf(cap, cue - H / 4)
+                if (priorEligible && prev != null && prev.change >= hull.first &&
+                    e.change - prev.change <= 4 * H && i - 1 !in context.barriers &&
+                    context.partitions.none { it > prev.change && it <= e.change }) {
+                    start = minOf(start, prev.change)
+                }
+            }
+            priorEligible = eligible
+            val tail = e.change + if (eligible) H else 2 * H
+            Window(minOf(maxOf(0, start), e.protectStart), maxOf(minOf(end, tail), e.protectEnd))
+        }
+        val ranges = (guards + context.locks).sortedWith(compareBy(Window::start, Window::end))
+        val blocks = mutableListOf<Window>()
+        for (range in ranges) {
+            require(range.start >= 0 && range.end <= end && range.start < range.end)
+            require(context.partitions.none { it > range.start && it < range.end }) { "Partition conflict" }
+            val lo = pts.binarySearch(range.start).let { pts[if (it >= 0) it else -it - 2] }
+            val hi = pts.binarySearch(range.end).let { pts[if (it >= 0) it else -it - 1] }
+            val edge = blocks.lastOrNull()
+            // Reference lexicographic optimum: omit a positive gap, cohabit overlap or
+            // touching guards unless a verified partition divides touching frames.
+            if (edge == null || edge.end < lo || (edge.end == lo && lo in context.partitions)) {
+                blocks += Window(lo, hi)
+            } else {
+                blocks[blocks.lastIndex] = Window(edge.start, maxOf(edge.end, hi))
+            }
+        }
+        // Independent half-open frame intersection oracle.
+        var cursor = 0
+        var live = -1L
+        var block = -1
+        var kept = false
+        for (i in 0 until pts.lastIndex) {
+            if (i % 4096 == 0) check()
+            val a = pts[i]
+            val b = pts[i + 1]
+            while (cursor < ranges.size && ranges[cursor].start < b) live = maxOf(live, ranges[cursor++].end)
+            val include = live > a
+            if (kept && (!include || a in context.partitions)) require(blocks[block].end == a)
+            if (include && (!kept || a in context.partitions)) require(blocks[++block].start == a)
+            kept = include
+        }
+        require(block + 1 == blocks.size && (!kept || blocks[block].end == end))
+        var event = 0
+        val spans = blocks.map { w ->
+            val ids = mutableListOf<String>()
+            while (event < events.size && events[event].change < w.end) {
+                val e = events[event++]
+                require(w.start <= e.protectStart && e.protectEnd <= w.end)
+                ids += e.id
+            }
+            MontageSpan(w.start, w.end, ids)
+        }
+        require(event == events.size)
+        return spans
+    }
+
+    fun fromScan(assetId: String, expectedSource: String, evidenceHash: String,
+                 scan: ReplayEvidence, revision: Long, checkpoint: () -> Unit = {}): MontagePlan {
+        require(assetId.isNotBlank() && expectedSource.matches(sha) && expectedSource == scan.sourceSha256)
+        require(evidenceHash.matches(sha) && revision > 0 && scan.modelSha256 == MODEL)
+        require(scan.schema == "ghost.replay/1" && scan.clockHz == H.toInt() && scan.ptsTimeBase == "1/1000000")
+        require(scan.authority == "review_only" && scan.adaptiveEnabled && scan.baseline.isNotEmpty())
+        require(scan.issues.isEmpty()) { "Unresolved scanner conflicts require review before assembly." }
+        val pts = LongArray(scan.framePtsUs.size + 1) { i ->
+            Math.multiplyExact(scan.framePtsUs.getOrElse(i) { scan.durationUs }, 6L)
+        }
+        val end = pts.last()
+        val events = scan.candidates.mapIndexed { i, c ->
+            require(c.id == "$expectedSource:${i + 1}" && c.supportFrames > 0)
+            require(c.status in setOf("kill_candidate", "gap_review", "multi_kill_review",
+                "counter_reversal", "adaptive_recovery_review") && c.reviewRequired == (c.status != "kill_candidate"))
+            val last = c.lastSupportTick ?: c.firstChangedTick
+            val at = pts.binarySearch(last)
+            require(at in 0 until pts.lastIndex && pts.binarySearch(c.previousReadTick) >= 0 &&
+                pts.binarySearch(c.firstChangedTick) >= 0)
+            require(c.protectStartTick == maxOf(0, c.previousReadTick - 6) &&
+                c.protectEndExclusiveTick == Math.addExact(pts[at + 1], 6L))
+            Event(c.id, c.previousReadTick, c.firstChangedTick, c.lastSupportTick,
+                c.reviewRequired, c.protectStartTick, minOf(end, c.protectEndExclusiveTick))
+        }
+        // No live qualified life hulls. Never infer them from HUD presence.
+        val spans = plan(pts, events, check = checkpoint)
+        return MontagePlan(assetId, expectedSource, evidenceHash, MODEL, end, revision,
+            scan.candidates.toList(), spans)
+    }
+
+    private fun validate(plan: MontagePlan) {
+        require(plan.spans.isNotEmpty()) { "No validated highlights for this recording" }
+        require(plan.policy == "editnet/52.4.2" && plan.clockHz == H.toInt() &&
+            plan.sourceSha256.matches(sha) && plan.evidenceSha256.matches(sha) && plan.modelSha256 == MODEL)
+        require(plan.candidates.map { it.id }.distinct().size == plan.candidates.size)
+        require(plan.spans.flatMap { it.eventIds } == plan.candidates.map { it.id })
+        var end = 0L
+        val byId = plan.candidates.associateBy { it.id }
+        for (s in plan.spans) {
+            require(s.start >= end && s.endExclusive <= plan.sourceEnd && s.endExclusive - s.start >= 600_000L)
+            require(s.start % 6 == 0L && s.endExclusive % 6 == 0L && s.eventIds.isNotEmpty())
+            for (id in s.eventIds) {
+                val c = byId.getValue(id)
+                require(s.start <= c.protectStartTick && s.endExclusive >= minOf(plan.sourceEnd, c.protectEndExclusiveTick))
+            }
+            end = s.endExclusive
+        }
+    }
+
+    fun assemble(draft: ProjectDocument, plan: MontagePlan): ProjectDocument {
+        validate(plan)
+        val source = draft.assets.single { it.kind == MediaAssetKind.VIDEO }
+        require(source.id == plan.assetId && !source.isMissing && plan.revision == draft.revision + 1)
+        var cursor = 0L
+        val clips = plan.spans.mapIndexed { index, s ->
+            VideoClip(id = "ghost-${plan.revision}-$index", assetId = source.id, timelineStartUs = cursor,
+                sourceStartUs = s.start / 6, sourceEndUs = s.endExclusive / 6).also { cursor = it.timelineEndUs }
+        }
+        val music = draft.assets.singleOrNull { it.id == draft.autoConfig.musicAssetId && it.kind == MediaAssetKind.AUDIO }
+        val audio = music?.let {
+            require(!it.isMissing && it.durationUs >= 100_000)
+            listOf(AudioClip(assetId = it.id, label = it.displayName, sourceEndUs = minOf(cursor, it.durationUs)))
+        }.orEmpty()
+        return draft.copy(videoClips = clips, audioClips = audio, revision = plan.revision,
+            autoConfig = draft.autoConfig.copy(targetDurationUs = cursor), montagePlan = plan, sniperSync = null, gemmaSelection = null,
+            updatedAtMs = System.currentTimeMillis())
+    }
+
+    fun verifyTimeline(doc: ProjectDocument, expected: MontagePlan) {
+        val saved = requireNotNull(doc.montagePlan)
+        require(saved == expected) { "Evidence or montage revision changed." }
+        validate(saved)
+        require(doc.revision == saved.revision && !doc.hasMissingAssets)
+        require(doc.videoClips.size == saved.spans.size)
+        var time = 0L
+        doc.videoClips.forEachIndexed { i, clip ->
+            val s = saved.spans[i]
+            require(clip == VideoClip(id = "ghost-${saved.revision}-$i", assetId = saved.assetId,
+                timelineStartUs = time, sourceStartUs = s.start / 6, sourceEndUs = s.endExclusive / 6))
+            time = clip.timelineEndUs
+        }
+        require(time == doc.totalDurationUs && doc.textOverlays.isEmpty() && doc.imageOverlays.isEmpty())
+        val music = doc.autoConfig.musicAssetId
+        if (music == null) require(doc.audioClips.isEmpty()) else {
+            val a = doc.assets.single { it.id == music && it.kind == MediaAssetKind.AUDIO }
+            val clip = requireNotNull(doc.audioClips.singleOrNull()) { "Music track changed" }
+            require(clip == AudioClip(id = clip.id, assetId = a.id, label = a.displayName,
+                sourceEndUs = minOf(time, a.durationUs)))
+        }
+    }
+}

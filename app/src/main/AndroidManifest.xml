@@ -4,6 +4,8 @@
 
     <!-- Strictly offline-first: NO INTERNET permission declared. -->
     <!-- Media selection uses zero-permission Android Photo Picker & SAF. -->
+    <!-- Strip INTERNET even if a runtime dependency declares it. -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -30,6 +32,9 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.VyomynAI"
         tools:targetApi="36">
+
+        <uses-native-library android:name="libvndksupport.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
 
         <activity
             android:name=".app.MainActivity"

@@ -1,13 +1,23 @@
 package com.vyomyn.ai.feature.autostudio
 
 import android.Manifest
+import android.os.SystemClock
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -17,7 +27,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,37 +37,27 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.MusicNote
-import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,10 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -95,9 +91,7 @@ import com.vyomyn.ai.core.designsystem.ObsidianPrimaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianScreenBackground
 import com.vyomyn.ai.core.designsystem.ObsidianSecondaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianTopBar
-import com.vyomyn.ai.core.designsystem.obsidianPressable
 import com.vyomyn.ai.domain.model.ExportResolution
-import com.vyomyn.ai.domain.model.MontageStyle
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
 import com.vyomyn.ai.media.export.ExportOutputValidator
 import com.vyomyn.ai.processing.jobs.ActiveExportUiState
@@ -153,17 +147,17 @@ fun AutoStudioLandingScreen(
                     StudioFeatureRowCard(
                         icon = Icons.Outlined.Bolt,
                         title = "Auto Analysis",
-                        subtitle = "Detects key gameplay moments when GHOST runtime is installed"
+                        subtitle = "Single-player CODM replay analysis"
                     )
                     StudioFeatureRowCard(
                         icon = Icons.Outlined.Layers,
                         title = "Smart Edit",
-                        subtitle = "Non-destructive timeline cuts, transitions, and local music"
+                        subtitle = "Chronological highlights and optional music"
                     )
                     StudioFeatureRowCard(
                         icon = Icons.Outlined.Tune,
                         title = "Custom Output",
-                        subtitle = "Duration, style, and hardware-accelerated export"
+                        subtitle = "Preview before hardware-accelerated export"
                     )
                 }
 
@@ -185,7 +179,7 @@ fun AutoStudioLandingScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "GHOST runtime not installed. You can still import clips, configure drafts, open in Pro Studio, or export directly.",
+                                text = "Check GHOST Engine features available in this build.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ObsidianColors.TextSecondary
                             )
@@ -214,10 +208,6 @@ fun AutoStudioLandingScreen(
     }
 }
 
-/**
- * 4-Step Auto Studio Workflow matching 02_auto_and_pro_studios.png:
- * Step 1: Import Media -> Step 2: Configure Montage -> Step 3: Process & Highlight Review (truthful GHOST check) -> Step 4: Export Complete with real playable preview.
- */
 @Composable
 fun AutoStudioWorkflowScreen(
     viewModel: AutoStudioViewModel,
@@ -227,22 +217,26 @@ fun AutoStudioWorkflowScreen(
     onOpenGhostManagement: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val ghostAvailability by viewModel.ghostAvailability.collectAsStateWithLifecycle()
+    LifecycleStartEffect(viewModel) {
+        viewModel.resumePreview()
+        onStopOrDispose { viewModel.stopForegroundWork() }
+    }
+    BackHandler { viewModel.back(onBack) }
     val activeExport by viewModel.activeExport.collectAsStateWithLifecycle()
     val lowBatteryWarning by viewModel.lowBatteryWarning.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showLowBatteryConfirm by remember { mutableStateOf(false) }
 
     val galleryPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 12)
-    ) { uris: List<Uri> ->
-        viewModel.importVideoUris(uris)
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        uri?.let(viewModel::importVideo)
     }
 
     val safVideoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris: List<Uri> ->
-        viewModel.importVideoUris(uris)
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let(viewModel::importVideo)
     }
 
     val safMusicPicker = rememberLauncherForActivityResult(
@@ -251,25 +245,35 @@ fun AutoStudioWorkflowScreen(
         uri?.let { viewModel.importMusicUri(it) }
     }
 
+    val gemmaPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        uri?.let(viewModel::importGemma)
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         viewModel.startDirectMedia3Export()
     }
 
+    fun requestExport() {
+        showLowBatteryConfirm = false
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context,
+                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else viewModel.startDirectMedia3Export()
+    }
+    if (state.calibrationOpen) state.selectedVideos.singleOrNull()?.let { asset ->
+        ReplayCalibrationDialog(asset, state, viewModel)
+    }
+    if (showLowBatteryConfirm) AlertDialog(
+        onDismissRequest = { showLowBatteryConfirm = false },
+        title = { Text("Low battery") },
+        text = { Text("Connect power before a long export if possible.") },
+        confirmButton = { TextButton(onClick = ::requestExport) { Text("Export") } },
+        dismissButton = { TextButton(onClick = { showLowBatteryConfirm = false }) { Text("Cancel") } }
+    )
     val launchExportWithGuards: () -> Unit = {
-        if (lowBatteryWarning && !showLowBatteryConfirm) {
-            showLowBatteryConfirm = true
-        } else {
-            showLowBatteryConfirm = false
-            val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            if (needsNotifPerm) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                viewModel.startDirectMedia3Export()
-            }
-        }
+        if (lowBatteryWarning) showLowBatteryConfirm = true else requestExport()
     }
 
     ObsidianScreenBackground {
@@ -284,15 +288,12 @@ fun AutoStudioWorkflowScreen(
         ) {
             ObsidianTopBar(
                 title = "Auto Studio",
-                onBack = {
-                    if (state.step > 1 && !activeExport.isRunning) {
-                        viewModel.goToStep(state.step - 1)
-                    } else {
-                        onBack()
-                    }
-                }
+                onBack = { viewModel.back(onBack) }
             )
-
+            if (state.restoring) {
+                CircularProgressIndicator(color = ObsidianColors.OrangeCore)
+                return@Column
+            }
             AutoStudioStepper(currentStep = state.step)
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -305,33 +306,22 @@ fun AutoStudioWorkflowScreen(
                         )
                     },
                     onPickFiles = { safVideoPicker.launch(arrayOf("video/*")) },
-                    onRemoveVideo = viewModel::removeVideo,
-                    onClearAll = viewModel::clearAllVideos,
-                    onNext = { viewModel.goToStep(2) },
+                    onCalibrate = if (viewModel.canCalibrateReplay) viewModel::openCalibration else null,
+                    onRemoveVideo = { viewModel.clearAllVideos() },
+                    onNext = viewModel::next,
                     modifier = Modifier.weight(1f)
                 )
                 2 -> AutoStepConfigure(
                     state = state,
-                    onSelectStyle = viewModel::setStyle,
-                    onSelectDuration = viewModel::setTargetDurationSec,
                     onPickMusic = { safMusicPicker.launch(arrayOf("audio/*")) },
                     onClearMusic = viewModel::clearMusic,
+                    onPickGemma = { gemmaPicker.launch(arrayOf("*/*")) },
                     onSelectOutput = viewModel::setExportOutput,
-                    onNext = { viewModel.goToStep(3) },
+                    onNext = if (viewModel.canAnalyzeReplay) viewModel::analyze else onOpenGhostManagement,
+                    enabled = viewModel.canAnalyzeReplay,
                     modifier = Modifier.weight(1f)
                 )
-                3 -> AutoStepProcessAndReview(
-                    state = state,
-                    ghostAvailability = ghostAvailability,
-                    showLowBatteryConfirm = showLowBatteryConfirm,
-                    onDismissLowBattery = { showLowBatteryConfirm = false },
-                    onMoveClip = viewModel::moveVideo,
-                    onRemoveClip = viewModel::removeVideo,
-                    onOpenGhostManagement = onOpenGhostManagement,
-                    onOpenInProStudio = { viewModel.saveDraftAndOpenInPro(onOpenInProStudio) },
-                    onDirectExport = launchExportWithGuards,
-                    modifier = Modifier.weight(1f)
-                )
+                3 -> MontageReview(state, viewModel, launchExportWithGuards, onOpenInProStudio, onOpenProjects)
                 4 -> AutoStepExport(
                     state = state,
                     exportState = activeExport,
@@ -348,7 +338,7 @@ fun AutoStudioWorkflowScreen(
 
 @Composable
 private fun AutoStudioStepper(currentStep: Int) {
-    val labels = listOf("Import", "Configure", "Process", "Export")
+    val labels = listOf("Import", "Music", "Montage", "Export")
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -415,240 +405,64 @@ private fun AutoStepImport(
     state: AutoStudioUiState,
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
+    onCalibrate: (() -> Unit)?,
     onRemoveVideo: (String) -> Unit,
-    onClearAll: () -> Unit,
     onNext: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(modifier = modifier.fillMaxWidth()) {
-        Text(
-            text = "Import Media",
-            style = MaterialTheme.typography.headlineSmall,
-            color = ObsidianColors.TextPrimary
-        )
-        Text(
-            text = "Select gameplay recordings from device storage",
-            style = MaterialTheme.typography.bodyMedium,
-            color = ObsidianColors.TextSecondary
-        )
-        Spacer(modifier = Modifier.height(14.dp))
-
-        ObsidianCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("auto_add_recordings_card"),
-            onClick = onPickGallery,
-            contentPadding = PaddingValues(vertical = 22.dp, horizontal = 16.dp)
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.CloudUpload,
-                    contentDescription = "Add recordings",
-                    tint = ObsidianColors.IconPrimary,
-                    modifier = Modifier.size(34.dp)
-                )
-                Text("Add Recordings", style = MaterialTheme.typography.titleMedium)
-                Text("(MP4 • MOV • 3GP)", style = MaterialTheme.typography.bodySmall)
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            ImportSourceTile(
-                icon = Icons.Outlined.PhotoLibrary,
-                label = "Gallery",
-                onClick = onPickGallery,
-                modifier = Modifier.weight(1f)
-            )
-            ImportSourceTile(
-                icon = Icons.Outlined.FolderOpen,
-                label = "Files (SAF)",
-                onClick = onPickFiles,
-                modifier = Modifier.weight(1f)
-            )
-        }
-
-        if (state.isImporting) {
-            Spacer(modifier = Modifier.height(12.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
-                    color = ObsidianColors.OrangeCore
-                )
-                Text("Inspecting local media metadata...", style = MaterialTheme.typography.bodySmall)
-            }
-        }
-
-        state.importError?.let { err ->
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(text = err, style = MaterialTheme.typography.bodySmall, color = ObsidianColors.StatusError)
-        }
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Selected (${state.selectedVideos.size})",
-                style = MaterialTheme.typography.titleSmall,
-                color = ObsidianColors.TextPrimary
-            )
-            if (state.selectedVideos.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .obsidianPressable(onClick = onClearAll)
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Clear All",
-                        style = MaterialTheme.typography.labelLarge.copy(color = ObsidianColors.OrangeCore)
-                    )
+    Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Text("Import Match Replay", style = MaterialTheme.typography.headlineSmall)
+        Text("Choose a continuous single-player CODM Match Replay. Keep the HUD visible and avoid replay seeks or player changes.")
+        val video = state.selectedVideos.singleOrNull()
+        if (state.isImporting) CircularProgressIndicator(color = ObsidianColors.OrangeCore)
+        else if (video == null) {
+            ObsidianPrimaryButton("Choose gameplay", onPickGallery, Modifier.fillMaxWidth())
+            ObsidianSecondaryButton("Browse files", onPickFiles, Modifier.fillMaxWidth())
+        } else {
+            ObsidianCard(Modifier.fillMaxWidth()) {
+                Column {
+                    Text(video.displayName, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(FormatUtils.formatDurationUs(video.durationUs), color = ObsidianColors.OrangeBright)
+                    TextButton(onClick = { onRemoveVideo(video.id) }) { Text("Remove") }
                 }
             }
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            itemsIndexed(state.selectedVideos, key = { _, item -> item.id }) { _, asset ->
-                ObsidianCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = asset.displayName,
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${FormatUtils.formatDurationUs(asset.durationUs)} • ${FormatUtils.formatFileSize(asset.sizeBytes)} • ${asset.width}x${asset.height}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        IconButton(onClick = { onRemoveVideo(asset.id) }, modifier = Modifier.size(48.dp)) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = "Remove clip",
-                                tint = ObsidianColors.IconMuted
-                            )
-                        }
-                    }
+            if (onCalibrate != null) {
+                if (state.calibrating) Text("Checking saved HUD placements…")
+                else TextButton(onClick = onCalibrate) {
+                    Text(state.replayProfile?.let { "Correct or reset HUD placement ${it.slot}" } ?: "Calibrate kill counter")
                 }
+                if (!state.calibrationOpen) state.calibrationMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
             }
+            ObsidianPrimaryButton("Continue", onNext, Modifier.fillMaxWidth(), enabled = !state.calibrating,
+                testTag = "auto_step1_next")
         }
-
-        ObsidianPrimaryButton(
-            text = "Next",
-            onClick = onNext,
-            enabled = state.selectedVideos.isNotEmpty(),
-            testTag = "auto_step1_next",
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 8.dp, bottom = 16.dp),
-            trailingContent = {
-                Icon(Icons.AutoMirrored.Outlined.ArrowForward, contentDescription = null, tint = ObsidianColors.TextPrimary)
-            }
-        )
+        state.importError?.let { Text(it, color = ObsidianColors.StatusWarning) }
     }
 }
 
 @Composable
 private fun AutoStepConfigure(
     state: AutoStudioUiState,
-    onSelectStyle: (MontageStyle) -> Unit,
-    onSelectDuration: (Int) -> Unit,
     onPickMusic: () -> Unit,
     onClearMusic: () -> Unit,
+    onPickGemma: () -> Unit,
     onSelectOutput: (ExportResolution, Int) -> Unit,
     onNext: () -> Unit,
+    enabled: Boolean,
     modifier: Modifier = Modifier
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
-        Text("Configure Montage", style = MaterialTheme.typography.headlineSmall)
-        Text("Set your edit preferences", style = MaterialTheme.typography.bodyMedium)
-        Spacer(modifier = Modifier.height(14.dp))
-
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            item {
-                ObsidianCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(Icons.Outlined.AutoAwesome, contentDescription = null, tint = ObsidianColors.IconPrimary)
-                            Text("Montage Style", style = MaterialTheme.typography.titleMedium)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            MontageStyle.entries.forEach { st ->
-                                ObsidianFilterPill(
-                                    text = st.label,
-                                    selected = state.style == st,
-                                    onClick = { onSelectStyle(st) },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            item {
-                ObsidianCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(Icons.Outlined.Schedule, contentDescription = null, tint = ObsidianColors.IconPrimary)
-                            Text("Target Duration", style = MaterialTheme.typography.titleMedium)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf(30 to "30s", 60 to "1 min", 120 to "2 min", 0 to "Full").forEach { (sec, lbl) ->
-                                ObsidianFilterPill(
-                                    text = lbl,
-                                    selected = state.targetDurationSec == sec,
-                                    onClick = { onSelectDuration(sec) },
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
+        Text("Music and output", style = MaterialTheme.typography.headlineSmall)
+        Text("Music is optional. GHOST sets the length from gameplay.")
+        TextButton(onClick = onPickGemma, enabled = !state.isImporting) {
+            Text(if (state.gemmaInstalled) "Replace local GHOST E4B model" else "Import local GHOST E4B model")
+        }
+        if (state.gemmaInstalled) Text("Local model installed; native fallback if unavailable.",
+            style = MaterialTheme.typography.bodySmall)
+        state.importError?.let { Text(it, color = ObsidianColors.StatusWarning) }
+        if (state.isImporting) CircularProgressIndicator(color = ObsidianColors.OrangeCore)
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(vertical = 12.dp)) {
             item {
                 ObsidianCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -699,9 +513,9 @@ private fun AutoStepConfigure(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(
-                                Triple("1080p 30fps", ExportResolution.FHD_1080, 30),
-                                Triple("1080p 60fps", ExportResolution.FHD_1080, 60),
-                                Triple("4K 30fps", ExportResolution.UHD_4K, 30)
+                                Triple("1080p30", ExportResolution.FHD_1080, 30),
+                                Triple("1080p60", ExportResolution.FHD_1080, 60),
+                                Triple("4K30", ExportResolution.UHD_4K, 30)
                             ).forEach { (lbl, res, fps) ->
                                 ObsidianFilterPill(
                                     text = lbl,
@@ -717,7 +531,8 @@ private fun AutoStepConfigure(
         }
 
         ObsidianPrimaryButton(
-            text = "Next",
+            text = if (enabled) "Analyze single-player replay" else "Check GHOST Engine",
+            enabled = !state.isImporting,
             onClick = onNext,
             testTag = "auto_step2_next",
             modifier = Modifier
@@ -731,154 +546,151 @@ private fun AutoStepConfigure(
 }
 
 @Composable
-private fun AutoStepProcessAndReview(
-    state: AutoStudioUiState,
-    ghostAvailability: GhostAvailabilityState,
-    showLowBatteryConfirm: Boolean,
-    onDismissLowBattery: () -> Unit,
-    onMoveClip: (Int, Int) -> Unit,
-    onRemoveClip: (String) -> Unit,
-    onOpenGhostManagement: () -> Unit,
-    onOpenInProStudio: () -> Unit,
-    onDirectExport: () -> Unit,
-    modifier: Modifier = Modifier
+private fun StagePulse(stage: String, measured: Float?, started: Long) {
+    var elapsed by remember(started) { mutableStateOf(0L) }
+    LaunchedEffect(started) {
+        while (started > 0) {
+            elapsed = SystemClock.elapsedRealtime() - started
+            delay(1000)
+        }
+    }
+    val glow by rememberInfiniteTransition(label = "Processing").animateFloat(
+        .6f, 1f, infiniteRepeatable(tween(1100), RepeatMode.Reverse), label = "Orange pulse")
+    val progress by animateFloatAsState(measured ?: 0f, tween(220), label = "Stage progress")
+    Column(Modifier.fillMaxWidth().padding(vertical = 20.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        val color = ObsidianColors.OrangeBright.copy(alpha = glow)
+        if (measured == null) CircularProgressIndicator(color = color)
+        else CircularProgressIndicator(progress = { progress }, color = color)
+        Text(stage, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        if (measured != null) Text("${(100 * measured).toInt()}% of stage", color = color)
+        if (started > 0) Text("Elapsed ${FormatUtils.formatDurationUs(elapsed * 1000)}")
+    }
+}
+
+@Composable
+private fun MontageReview(
+    state: AutoStudioUiState, vm: AutoStudioViewModel, export: () -> Unit,
+    pro: (String) -> Unit, projects: () -> Unit
 ) {
-    Column(modifier = modifier.fillMaxWidth()) {
-        ObsidianCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("auto_ghost_status_card"),
-            warmHighlight = false,
-            accentGlow = true
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.WarningAmber,
-                        contentDescription = "GHOST Engine status",
-                        tint = ObsidianColors.OrangeCore
-                    )
-                    Text(
-                        text = when (ghostAvailability) {
-                            is GhostAvailabilityState.Available -> "GHOST Engine Ready"
-                            is GhostAvailabilityState.Incompatible -> "GHOST Runtime Incompatible"
-                            is GhostAvailabilityState.Unavailable -> "GHOST Intelligence Unavailable"
-                            GhostAvailabilityState.Checking -> "Checking GHOST Runtime..."
-                        },
-                        style = MaterialTheme.typography.titleMedium
-                    )
+    val doc = state.preview
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (state.scanning) {
+            StagePulse(state.scanMessage.orEmpty(), state.measured, state.startedMs)
+            ObsidianSecondaryButton("Cancel", vm::stopForegroundWork, Modifier.fillMaxWidth())
+            return@Column
+        }
+        state.statusNotice?.let { Text(it, color = ObsidianColors.StatusWarning) }
+        if (doc == null) {
+            Text("No validated preview", style = MaterialTheme.typography.titleMedium)
+            ObsidianSecondaryButton("Back to inputs", vm::next, Modifier.fillMaxWidth())
+            ObsidianSecondaryButton("Projects", projects, Modifier.fillMaxWidth())
+            return@Column
+        }
+        val plan = requireNotNull(doc.montagePlan)
+        val flagged = remember(plan) { plan.candidates.filter { it.reviewRequired } }
+        var reviewIndex by remember(doc) { mutableStateOf(-1) }
+        val candidate = flagged.getOrNull(reviewIndex)
+        val playback = remember(doc, candidate) {
+            candidate?.let { com.vyomyn.ai.ghost.edit.ReviewSegment.source(doc,it) } ?: doc
+        }
+        val controller = vm.previewController
+        val events by controller.events.collectAsStateWithLifecycle()
+        val global by vm.globalActiveExport.collectAsStateWithLifecycle()
+        var visible by remember { mutableStateOf(false) }
+        var full by remember { mutableStateOf(false) }
+        var attached by remember { mutableStateOf(false) }
+        var position by remember(doc) { mutableStateOf(0L) }
+        var scrub by remember { mutableStateOf<Float?>(null) }
+        fun selectReview(index: Int) {
+            attached = false
+            scrub = null
+            position = 0L
+            reviewIndex = index
+        }
+        BackHandler(enabled = candidate != null && !full) { selectReview(-1) }
+        LifecycleStartEffect(playback) {
+            vm.reviewSegment(playback.takeIf { candidate != null })
+            visible = true
+            onStopOrDispose { visible = false; attached = false; vm.releasePreview() }
+        }
+        LaunchedEffect(visible, global?.jobId, playback) {
+            if (!visible || global != null) {
+                attached = false
+                return@LaunchedEffect
+            }
+            while (true) {
+                attached = vm.preparePreview(doc)
+                if (attached) {
+                    position = controller.currentTimelinePositionUs(playback)
                 }
-                Text(
-                    text = when (ghostAvailability) {
-                        is GhostAvailabilityState.Unavailable ->
-                            "Automated gameplay analysis and AI highlight detection require the independent GHOST on-device engine, which is not installed yet. Your clips and configuration are preserved below — open in Pro Studio for full manual editing or export the ordered sequence directly."
-                        is GhostAvailabilityState.Incompatible -> ghostAvailability.reason
-                        is GhostAvailabilityState.Available -> "GHOST runtime ${ghostAvailability.runtimeVersion} verified."
-                        GhostAvailabilityState.Checking -> "Inspecting local app-private GHOST storage."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ObsidianColors.TextSecondary
-                )
-                ObsidianSecondaryButton(
-                    text = "Inspect GHOST Engine Status",
-                    onClick = onOpenGhostManagement,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                delay(if (attached) 120 else 600)
             }
         }
-
-        if (showLowBatteryConfirm) {
-            Spacer(modifier = Modifier.height(10.dp))
-            ObsidianCard(modifier = Modifier.fillMaxWidth(), accentGlow = true) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "Low Battery Warning (< 15% Unplugged)",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = ObsidianColors.StatusWarning
-                    )
-                    Text(
-                        text = "Continue hardware export on low battery?",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ObsidianColors.TextSecondary
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ObsidianSecondaryButton("Cancel", onClick = onDismissLowBattery, modifier = Modifier.weight(1f))
-                        ObsidianPrimaryButton("Export Anyway", onClick = onDirectExport, modifier = Modifier.weight(1f))
+        val player: @Composable () -> Unit = {
+            Column(Modifier.fillMaxWidth().background(Color.Black)) {
+                if (attached && visible && global == null && controller.player != null) {
+                    AndroidView(factory = { PlayerView(it).apply { useController = false } },
+                        update = { it.player = controller.player },
+                        onRelease = { it.player = null },
+                        modifier = if (full) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                } else Text("Waiting for playback resources", Modifier.padding(12.dp))
+                Slider(value = scrub ?: (position.toFloat() / playback.totalDurationUs).coerceIn(0f, 1f),
+                    onValueChange = { scrub = it }, onValueChangeFinished = {
+                        scrub?.let { controller.seekToTimelineUs((it * playback.totalDurationUs).toLong(), playback) }
+                        scrub = null
+                    }, colors = SliderDefaults.colors(thumbColor = ObsidianColors.OrangeCore,
+                        activeTrackColor = ObsidianColors.OrangeCore))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { controller.togglePlayPause() }, enabled = attached) {
+                        Text(if (events.isPlaying) "Pause" else "Play")
                     }
+                    Text("${FormatUtils.formatDurationUs(position)} / ${FormatUtils.formatDurationUs(playback.totalDurationUs)}",
+                        style = MaterialTheme.typography.labelMedium)
+                    TextButton(onClick = { full = !full }) { Text(if (full) "Exit" else "Full screen") }
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(14.dp))
-        Text(
-            text = "Clip Order & Review (${state.selectedVideos.size})",
-            style = MaterialTheme.typography.titleSmall
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            itemsIndexed(state.selectedVideos, key = { _, item -> item.id }) { idx, clip ->
-                ObsidianCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${idx + 1}",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = ObsidianColors.OrangeCore,
-                            modifier = Modifier.width(24.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = clip.displayName,
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = FormatUtils.formatDurationUs(clip.durationUs),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        IconButton(onClick = { onMoveClip(idx, -1) }, enabled = idx > 0, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = "Move clip up", tint = ObsidianColors.IconPrimary)
-                        }
-                        IconButton(onClick = { onMoveClip(idx, 1) }, enabled = idx < state.selectedVideos.lastIndex, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Move clip down", tint = ObsidianColors.IconPrimary)
-                        }
-                        IconButton(onClick = { onRemoveClip(clip.id) }, modifier = Modifier.size(48.dp)) {
-                            Icon(Icons.Outlined.Close, contentDescription = "Remove clip", tint = ObsidianColors.IconMuted)
-                        }
-                    }
-                }
+        if (full) Dialog(onDismissRequest = { full = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Box(Modifier.fillMaxSize().background(Color.Black)) { player() }
+        } else player()
+        events.errorMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
+        if (candidate != null) {
+            val prefs = androidx.compose.ui.platform.LocalContext.current.getSharedPreferences(
+                "ghost_candidate_reviews",android.content.Context.MODE_PRIVATE)
+            val key = com.vyomyn.ai.ghost.edit.ReviewSegment.key(plan,candidate)
+            var confirmed by remember(key) { mutableStateOf(prefs.getBoolean(key,false)) }
+            Text("Source · %.3f s".format(candidate.firstChangedTick/6_000_000.0))
+            Text("Counter ${candidate.before} → ${candidate.after} · ${candidate.supportFrames} supporting frames")
+            Text(when (candidate.status) {
+                "adaptive_recovery_review" -> "Recovered by dense sampling. The displayed change needs verification."
+                "gap_review" -> "A gap separates the counter observations."
+                "multi_kill_review" -> "The counter increased by multiple steps."
+                "counter_reversal" -> "The counter decreased."
+                else -> "Unverified change"
+            })
+            Text(if (confirmed) "Confirmed by you · Scanner flag retained" else "Unresolved · Retained by default")
+            TextButton(onClick = {
+                confirmed = !confirmed
+                prefs.edit().putBoolean(key,confirmed).apply()
+            }) { Text(if (confirmed) "Mark uncertain" else "Confirm candidate") }
+            if (flagged.size > 1) TextButton(onClick = { selectReview((reviewIndex+1)%flagged.size) }) {
+                Text("Next flagged candidate")
             }
+            TextButton(onClick = { selectReview(-1) }) { Text("Back to montage") }
+            return@Column
         }
-
-        Spacer(modifier = Modifier.height(10.dp))
-        ObsidianPrimaryButton(
-            text = "Save Draft & Open in Pro Studio",
-            onClick = onOpenInProStudio,
-            enabled = state.selectedVideos.isNotEmpty(),
-            testTag = "auto_open_in_pro_button",
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        ObsidianSecondaryButton(
-            text = "Export Selected Clips Directly (Media3)",
-            onClick = onDirectExport,
-            enabled = state.selectedVideos.isNotEmpty(),
-            testTag = "auto_direct_export_button",
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 16.dp)
-        )
+        Text("${doc.videoClips.size} clips · ${plan.candidates.size} candidates",style = MaterialTheme.typography.titleMedium)
+        TextButton(enabled = flagged.isNotEmpty(),onClick = { selectReview(0) }) {
+            Text("${flagged.size} flagged · Review source")
+        }
+        Text("Review only · All candidate brackets retained", color = ObsidianColors.TextSecondary)
+        ObsidianPrimaryButton("Export Montage", export, Modifier.fillMaxWidth())
+        ObsidianSecondaryButton("Edit in Pro Studio", { vm.usePlan { pro(it.id) } }, Modifier.fillMaxWidth())
+        Spacer(Modifier.height(10.dp))
     }
 }
 
@@ -898,45 +710,13 @@ private fun AutoStepExport(
     var shareErrorMsg by remember { mutableStateOf<String?>(null) }
 
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        if (exportState.isRunning) {
-            Spacer(modifier = Modifier.height(24.dp))
-            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(168.dp)) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    drawArc(
-                        color = Color(0xFF22242B),
-                        startAngle = 0f,
-                        sweepAngle = 360f,
-                        useCenter = false,
-                        style = Stroke(width = 12.dp.toPx(), cap = StrokeCap.Round)
-                    )
-                    drawArc(
-                        brush = Brush.sweepGradient(
-                            colors = listOf(ObsidianColors.OrangeDeep, ObsidianColors.OrangeBright, ObsidianColors.OrangeCore)
-                        ),
-                        startAngle = -90f,
-                        sweepAngle = 360f * exportState.progress.coerceIn(0.02f, 1f),
-                        useCenter = false,
-                        style = Stroke(width = 12.dp.toPx(), cap = StrokeCap.Round)
-                    )
-                }
-                Text(
-                    text = "${(exportState.progress * 100).toInt()}%",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = ObsidianColors.TextPrimary
-                )
-            }
-            Spacer(modifier = Modifier.height(20.dp))
-            Text("Exporting Montage", style = MaterialTheme.typography.headlineSmall)
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = exportState.statusMessage,
-                style = MaterialTheme.typography.bodyMedium,
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.weight(1f))
+        if (exportState.state == "IDLE") {
+            StagePulse("Preparing export", null, state.startedMs)
+        } else if (exportState.isRunning) {
+            StagePulse(exportState.statusMessage, exportState.measuredStage, state.startedMs)
             ObsidianSecondaryButton(
                 text = "Cancel Export",
                 onClick = onCancel,
@@ -948,19 +728,13 @@ private fun AutoStepExport(
             )
         } else if (exportState.state == "COMPLETED" && exportState.outputPath != null) {
             val completedFile = File(exportState.outputPath)
-            val previewPlayer = remember(context, exportState.outputPath) {
-                if (completedFile.exists()) {
-                    runCatching {
-                        ExoPlayer.Builder(context).build().apply {
-                            setMediaItem(MediaItem.fromUri(Uri.fromFile(completedFile)))
-                            prepare()
-                            playWhenReady = false
-                        }
-                    }.getOrNull()
-                } else null
-            }
-            DisposableEffect(previewPlayer) {
-                onDispose { previewPlayer?.release() }
+            var previewPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+            LifecycleStartEffect(exportState.outputPath) {
+                if (completedFile.exists()) previewPlayer = ExoPlayer.Builder(context).build().apply {
+                    setMediaItem(MediaItem.fromUri(Uri.fromFile(completedFile)))
+                    prepare()
+                }
+                onStopOrDispose { previewPlayer?.release(); previewPlayer = null }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -1006,8 +780,11 @@ private fun AutoStepExport(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     val (w, h) = state.exportSettings.aspectRatio.resolveDimensions(state.exportSettings.resolution.shortEdge)
                     ExportSpecRow("Resolution", "${state.exportSettings.resolution.label} (${w}x${h})")
-                    ExportSpecRow("Frame Rate", "${state.exportSettings.frameRate} fps")
+                    ExportSpecRow("Requested cadence", "${state.exportSettings.frameRate} fps")
                     ExportSpecRow("Verified Size", FormatUtils.formatFileSize(exportState.outputSizeBytes))
+                    exportState.warnings.forEach { message ->
+                        Text(message,style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
 
@@ -1022,19 +799,15 @@ private fun AutoStepExport(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ObsidianSecondaryButton(
                     text = "Share",
                     onClick = {
                         val res = FormatUtils.shareExportedVideo(context, exportState.outputPath, "VYOMYN Montage")
                         shareErrorMsg = if (res.isFailure) res.exceptionOrNull()?.message else null
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     leadingContent = { Icon(Icons.Outlined.Share, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp)) }
                 )
                 ObsidianSecondaryButton(
@@ -1046,16 +819,16 @@ private fun AutoStepExport(
                                 completedFile,
                                 "VYOMYN_Montage"
                             )
-                            savedGalleryMsg = if (res.isSuccess) "Saved to Movies/VYOMYN AI" else "Save failed: ${res.exceptionOrNull()?.message}"
+                            savedGalleryMsg = if (res.isSuccess) "Saved to Movies/VYOMYN Studio" else "Save failed: ${res.exceptionOrNull()?.message}"
                         }
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     leadingContent = { Icon(Icons.Outlined.Download, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp)) }
                 )
                 ObsidianSecondaryButton(
                     text = "Projects",
                     onClick = onOpenProjects,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     leadingContent = { Icon(Icons.Outlined.Folder, contentDescription = null, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(18.dp)) }
                 )
             }
@@ -1099,29 +872,6 @@ private fun ExportSpecRow(label: String, value: String) {
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = ObsidianColors.TextSecondary)
         Text(value, style = MaterialTheme.typography.titleSmall, color = ObsidianColors.TextPrimary)
-    }
-}
-
-@Composable
-private fun ImportSourceTile(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    ObsidianCard(
-        modifier = modifier,
-        onClick = onClick,
-        contentPadding = PaddingValues(vertical = 14.dp, horizontal = 10.dp)
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Icon(icon, contentDescription = label, tint = ObsidianColors.IconPrimary, modifier = Modifier.size(22.dp))
-            Text(label, style = MaterialTheme.typography.labelLarge)
-        }
     }
 }
 
