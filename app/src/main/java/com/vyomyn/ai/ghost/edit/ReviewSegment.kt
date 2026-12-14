@@ -14,7 +14,7 @@ internal object ReviewSegment {
         val end = minOf(plan.sourceEnd/6,(event.protectEndExclusiveTick+5)/6+2_000_000L)
         val clip = VideoClip(id = "source-review",assetId = plan.assetId,timelineStartUs = 0L,
             sourceStartUs = start,sourceEndUs = end)
-        return doc.copy(videoClips = listOf(clip), audioClips = emptyList(), montagePlan = null, sniperSync = null)
+        return doc.copy(videoClips = listOf(clip), audioClips = emptyList(), montagePlan = null, sniperSync = null, gemmaSelection = null)
     }
 
     fun key(plan: MontagePlan, event: CounterChange): String {
