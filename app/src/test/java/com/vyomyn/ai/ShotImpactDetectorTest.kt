@@ -88,6 +88,30 @@ class ShotImpactDetectorTest {
         assertTrue(result.impacts.isEmpty())
     }
 
+    @Test fun redOnsetStillRequiresAudioAndWeaponMotion() {
+        val p = plan(event("kill", 1230))
+        val f = frames(emptySet(), setOf(990)).map {
+            if (it.tick == ms(1020)) it.copy(redMarker = 18.0) else it
+        }
+        assertEquals(ms(1020), detect(p, listOf(995), f).impacts.single().sourceTick)
+        assertTrue(detect(p, emptyList(), f).impacts.isEmpty())
+        assertTrue(detect(p, listOf(995), f.map { it.copy(flash = false, localMotion = false) }).impacts.isEmpty())
+    }
+
+    @Test fun fourRedRidgesRequireChromaContrastAndRejectUniformRed() {
+        val vision = ShotVision()
+        val w = 960
+        val h = 432
+        val hit = vision.observe(ms(1000), w, h, redChroma = { x, y ->
+            val dx = kotlin.math.abs(x - 479)
+            val dy = kotlin.math.abs(y - 215)
+            if (dx in 9..18 && dy in 9..18 && kotlin.math.abs(dx-dy) <= 1) 220 else 128
+        }) { _, _ -> 80 }
+        assertTrue(hit.redMarker >= 10)
+        val blank = vision.observe(ms(1010), w, h, redChroma = { _, _ -> 220 }) { _, _ -> 80 }
+        assertEquals(0.0, blank.redMarker, 0.001)
+    }
+
     @Test fun pcmTransientUsesPresentationTimeAndSuppressesGapArtifacts() {
         val audio = ShotAudio()
         fun chunk(startUs: Long, impulseAt: Int?): ByteBuffer {

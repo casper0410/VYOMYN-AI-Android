@@ -99,7 +99,8 @@ internal data class ShotVisualFrame(
     val flash: Boolean,
     val localMotion: Boolean,
     val cut: Boolean,
-    val armCount: Int = 0
+    val armCount: Int = 0,
+    val redMarker: Double = 0.0
 )
 
 /** Raw display-relative luma features. Marker geometry is independent of the counter HUD. */
@@ -119,7 +120,8 @@ internal class ShotVision(private val layout: Layout = Layout()) {
     private var priorTick: Long? = null
 
     /** Luma callback borrows a decoder frame. The caller supplies upright display dimensions. */
-    fun observe(tick: Long, displayWidth: Int, displayHeight: Int, luma: (Int, Int) -> Int): ShotVisualFrame {
+    fun observe(tick: Long, displayWidth: Int, displayHeight: Int, redChroma: ((Int, Int) -> Int)? = null,
+                luma: (Int, Int) -> Int): ShotVisualFrame {
         fun sample(x: Double, y: Double) = luma(
             (x * (displayWidth - 1)).roundToInt().coerceIn(0, displayWidth - 1),
             (y * (displayHeight - 1)).roundToInt().coerceIn(0, displayHeight - 1))
@@ -181,7 +183,44 @@ internal class ShotVision(private val layout: Layout = Layout()) {
         val scratch = previous
         previous = current
         current = scratch
-        return ShotVisualFrame(tick, marker, flash, movement, cut, arms)
+        val red = redChroma?.let { redHitMarker(displayWidth, displayHeight, it) } ?: 0.0
+        return ShotVisualFrame(tick, marker, flash, movement, cut, arms, red)
+    }
+    /** Four symmetric chroma ridges. Wider than the legacy white hitmarker.
+     * The 432-high coordinate system matches the review images, not a new HUD profile.
+     * Absolute Cr and adjacent-side contrast both must support each of four arms. */
+    private fun redHitMarker(w: Int, h: Int, cr: (Int, Int) -> Int): Double {
+        val scale = minOf(w, h) / 432.0
+        val centerX = (w - 1) * layout.reticleX
+        val centerY = (h - 1) * layout.reticleY
+        val radius = 25
+        val size = 2 * radius + 1
+        // Read a single bounded chroma patch, not the whole video frame.
+        val patch = IntArray(size * size) { i ->
+            val x = (centerX + (i % size - radius) * scale).roundToInt().coerceIn(0, w - 1)
+            val y = (centerY + (i / size - radius) * scale).roundToInt().coerceIn(0, h - 1)
+            cr(x, y)
+        }
+        fun sample(x: Int, y: Int) = patch[(y + radius) * size + x + radius]
+        var best = 0.0
+        for (cy in -3..3 step 2) for (cx in -3..3 step 2) {
+            for (start in intArrayOf(4, 7, 10, 13, 16)) {
+                var weakest = Double.POSITIVE_INFINITY
+                for (sy in intArrayOf(-1, 1)) for (sx in intArrayOf(-1, 1)) {
+                    var score = 0.0
+                    for (r in start until start + 5) {
+                        val x = cx + sx*r
+                        val y = cy + sy*r
+                        val v = sample(x, y)
+                        val side = maxOf(sample(x + sx*3, y - sy*3), sample(x - sx*3, y + sy*3))
+                        score += minOf(v - 145, v - side)
+                    }
+                    weakest = minOf(weakest, score / 5)
+                }
+                best = maxOf(best, weakest)
+            }
+        }
+        return best
     }
 }
 
@@ -220,8 +259,9 @@ internal object ShotImpactDetector {
             val frame = frames[index]
             val prior = frames[index - 1]
             val spacing = frame.tick - prior.tick
-            if (frame.cut || prior.cut || spacing > 50 * TICKS_PER_MS ||
-                frame.armCount < 3 || frame.marker < 28 || prior.marker >= 22) continue
+            val whiteOnset = frame.armCount >= 3 && frame.marker >= 28 && prior.marker < 22
+            val redOnset = frame.redMarker >= 10 && prior.redMarker < 6
+            if (frame.cut || prior.cut || spacing > 50 * TICKS_PER_MS || (!whiteOnset && !redOnset)) continue
             val impulses = audio.filter { frame.tick - it.tick in -15 * TICKS_PER_MS..95 * TICKS_PER_MS }
             if (impulses.isEmpty()) continue
             if (impulses.size > 1) return Result(emptyList(), "ambiguous-acoustic-impulses")
@@ -233,7 +273,7 @@ internal object ShotImpactDetector {
             val firing = neighborhood.filter {
                 (it.flash || it.localMotion) && it.tick - impulse.tick in -43 * TICKS_PER_MS..43 * TICKS_PER_MS
             }.minByOrNull { abs(it.tick - impulse.tick) } ?: continue
-            val confidence = 60 + (if (frame.armCount == 4) 10 else 0) +
+            val confidence = 60 + (if (frame.armCount == 4 || redOnset) 10 else 0) +
                 (if (firing.flash) 10 else 0) + (if (firing.localMotion) 10 else 0) +
                 (if (impulse.strength >= 8) 10 else 0)
             if (confidence >= 80) hits += Hit(frame, impulse, firing, maxOf(10 * TICKS_PER_MS, spacing), confidence)

@@ -72,10 +72,12 @@ private fun observe(vision: ShotVision, tick: Long, image: Image, rotation: Int)
     val rect = image.cropRect
     val y = image.planes[0]
     val plane = Plane(y.buffer, y.rowStride, y.pixelStride)
+    val v = image.planes[2]
+    val chroma = Plane(v.buffer, v.rowStride, v.pixelStride)
     val width = rect.width()
     val height = rect.height()
     val sideways = rotation == 90 || rotation == 270
-    return vision.observe(tick, if (sideways) height else width, if (sideways) width else height) { x, row ->
+    fun storage(x: Int, row: Int): Pair<Int, Int> {
         val sx = when (rotation) {
             0 -> x
             90 -> row
@@ -88,6 +90,16 @@ private fun observe(vision: ShotVision, tick: Long, image: Image, rotation: Int)
             180 -> height - 1 - row
             else -> x
         }
-        plane.read(rect.left + sx, rect.top + sy)
+        return (rect.left + sx) to (rect.top + sy)
+    }
+    val dw = if (sideways) height else width
+    val dh = if (sideways) width else height
+    return vision.observe(tick, dw, dh, redChroma = { x, row ->
+        val (sx, sy) = storage(x, row)
+        // Standard limited-range YUV to full-range Cr, centered at 128.
+        (128 + (chroma.read(sx / 2, sy / 2) - 128) * 255 / 224).coerceIn(0, 255)
+    }) { x, row ->
+        val (sx, sy) = storage(x, row)
+        plane.read(sx, sy)
     }
 }
