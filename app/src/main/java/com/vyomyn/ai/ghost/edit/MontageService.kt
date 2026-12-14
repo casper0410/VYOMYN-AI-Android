@@ -18,6 +18,7 @@ import java.io.InputStream
 import java.security.MessageDigest
 
 /** The scanner owns decoding. Only immutable evidence crosses this boundary. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class MontageService(
     private val context: Context,
     private val storage: ProjectStorageManager,

@@ -32,6 +32,7 @@ data class PreviewPlaybackEvents(
  * Isolated media preview interface supporting proxy-backed smooth preview, canonical TimelineTimeMap
  * seeking, frame stepping, playhead preservation across edits, and real ExoPlayer events (Audit E10, D2, P1).
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 interface MediaPreviewController {
     val player: Player?
     val events: StateFlow<PreviewPlaybackEvents>

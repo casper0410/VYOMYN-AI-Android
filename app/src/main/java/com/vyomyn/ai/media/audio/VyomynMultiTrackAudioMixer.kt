@@ -13,6 +13,7 @@ import com.vyomyn.ai.media.export.ExportCancellationToken
 import java.io.File
 import java.nio.ByteOrder
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 object VyomynMultiTrackAudioMixer {
     fun mixProjectAudioClipsToWav(
         context: Context,

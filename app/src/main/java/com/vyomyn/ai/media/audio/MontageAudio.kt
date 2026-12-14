@@ -9,6 +9,7 @@ import java.io.File
 import com.vyomyn.ai.ghost.creative.*
 import com.vyomyn.ai.media.effects.GhostEffect
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal object MontageAudio {
     fun active(doc: ProjectDocument) = doc.montagePlan?.revision == doc.revision &&
         (doc.audioClips.isNotEmpty() || doc.assets.any { it.id == doc.montagePlan?.assetId && it.hasAudio })
