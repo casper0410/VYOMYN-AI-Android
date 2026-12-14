@@ -41,12 +41,18 @@ internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: M
             if (impulses.isEmpty()) continue
             val vision = ShotVision()
             val frames = mutableListOf<ShotVisualFrame>()
+            val start = presentation.binarySearch(window.startTick).let { if (it < 0) -it - 1 else it }
+            var cursor = start
             decoder.decodeVisual(fromUs, throughUs) { us, image, rotation ->
-                val tick = Math.multiplyExact(us, 6)
-                require(presentation.binarySearch(tick) in 0 until presentation.lastIndex)
+                val tick = Math.multiplyExact(us, 6L)
+                require(cursor in start until presentation.lastIndex && presentation[cursor] == tick) {
+                    "Sniper decode did not match the pinned video presentation index"
+                }
                 require(frames.size < 2400) { "Sniper evidence window has too many decoded frames" }
+                cursor++
                 frames += observe(vision, tick, image, rotation)
             }
+            if (cursor < presentation.lastIndex && presentation[cursor] <= window.endTick) continue
             impacts += ShotImpactDetector.analyze(window, impulses, frames, plan).impacts
         } catch (cancellation: CancellationException) {
             throw cancellation

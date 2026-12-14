@@ -162,7 +162,12 @@ internal class ReplayDecoder(
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             }
             extractor.selectTrack(track)
-            if (fromUs > 0) extractor.seekTo(fromUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            if (fromUs > 0) {
+                extractor.seekTo(fromUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                if (!counterLayout) require(extractor.sampleTime >= 0 && fromUs - extractor.sampleTime <= 5_000_000) {
+                    "Previous video keyframe is outside the sniper decode budget"
+                }
+            }
             val codec = open(extractor.getTrackFormat(track), counterLayout)
             try {
                 pump(codec, extractor, throughUs, onFrame)

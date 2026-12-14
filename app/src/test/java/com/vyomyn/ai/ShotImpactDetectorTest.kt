@@ -81,6 +81,13 @@ class ShotImpactDetectorTest {
         assertTrue(flagged.impacts.isEmpty())
     }
 
+    @Test fun anAmbiguousLaterMarkerCannotBeDiscardedToMakeAnEarlierHitFit() {
+        val p = plan(event("kill", 1230))
+        val result = detect(p, listOf(995, 1045), frames(setOf(1020, 1070), setOf(990, 1040)))
+        assertEquals("ambiguous-acoustic-impulses", result.reason)
+        assertTrue(result.impacts.isEmpty())
+    }
+
     @Test fun pcmTransientUsesPresentationTimeAndSuppressesGapArtifacts() {
         val audio = ShotAudio()
         fun chunk(startUs: Long, impulseAt: Int?): ByteBuffer {

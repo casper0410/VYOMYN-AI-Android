@@ -223,7 +223,8 @@ internal object ShotImpactDetector {
             if (frame.cut || prior.cut || spacing > 50 * TICKS_PER_MS ||
                 frame.armCount < 3 || frame.marker < 28 || prior.marker >= 22) continue
             val impulses = audio.filter { frame.tick - it.tick in -15 * TICKS_PER_MS..95 * TICKS_PER_MS }
-            if (impulses.size != 1) continue
+            if (impulses.isEmpty()) continue
+            if (impulses.size > 1) return Result(emptyList(), "ambiguous-acoustic-impulses")
             val impulse = impulses.single()
             val from = minOf(impulse.tick, frame.tick) - 43 * TICKS_PER_MS
             val through = maxOf(impulse.tick, frame.tick) + 16 * TICKS_PER_MS
@@ -237,9 +238,9 @@ internal object ShotImpactDetector {
                 (if (impulse.strength >= 8) 10 else 0)
             if (confidence >= 80) hits += Hit(frame, impulse, firing, maxOf(10 * TICKS_PER_MS, spacing), confidence)
         }
-        val shotCounts = hits.groupingBy { it.audio.tick }.eachCount()
-        val unique = hits.filter { shotCounts[it.audio.tick] == 1 }
-        if (unique.isEmpty()) return Result(emptyList(), "no-unique-hit")
+        if (hits.isEmpty()) return Result(emptyList(), "no-corroborated-hit")
+        if (hits.distinctBy { it.audio.tick }.size != hits.size)
+            return Result(emptyList(), "multiple-markers-for-one-impulse")
 
         val events = window.events.filter(::eligible)
         // A flagged increment in the same group may claim the same independent impact.
@@ -251,8 +252,8 @@ internal object ShotImpactDetector {
         val owners = plan.spans.flatMap { span -> span.eventIds.map { it to span } }.toMap()
         val compatible = events.map { event ->
             val span = owners.getValue(event.id)
-            unique.indices.filter { i ->
-                val hit = unique[i]
+            hits.indices.filter { i ->
+                val hit = hits[i]
                 val tick = hit.frame.tick
                 tick in (event.firstChangedTick - lookback)..event.firstChangedTick &&
                     tick - hit.uncertainty >= span.start && tick + hit.uncertainty < span.endExclusive
@@ -261,7 +262,7 @@ internal object ShotImpactDetector {
         // Count ordered one-to-one assignments, capped at two. Extra non-lethal hits
         // are allowed only when their timing cannot explain a counter increment.
         val eventCount = compatible.size
-        val hitCount = unique.size
+        val hitCount = hits.size
         val ways = Array(eventCount + 1) { IntArray(hitCount + 1) }
         ways[eventCount].fill(1)
         for (e in eventCount - 1 downTo 0) {
@@ -275,7 +276,7 @@ internal object ShotImpactDetector {
         val impacts = events.mapIndexed { e, event ->
             val index = compatible[e].first { it >= nextHit && ways[e + 1][it + 1] == 1 }
             nextHit = index + 1
-            val signal = unique[index]
+            val signal = hits[index]
             SniperImpact(event.id, signal.frame.tick, signal.uncertainty,
                 "ghost-av-impact/1:${signal.confidence}:${signal.audio.tick}:${signal.fire.tick}")
         }
