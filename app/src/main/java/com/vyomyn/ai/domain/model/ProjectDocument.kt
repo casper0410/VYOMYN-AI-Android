@@ -425,7 +425,8 @@ data class ProjectDocument(
     val thumbnailPath: String? = null,
     val montagePlan: com.vyomyn.ai.ghost.edit.MontagePlan? = null,
     val sniperSync: com.vyomyn.ai.ghost.sniper.SniperSyncPlan? = null,
-    val gemmaSelection: com.vyomyn.ai.ghost.creative.GemmaSelection? = null
+    val gemmaSelection: com.vyomyn.ai.ghost.creative.GemmaSelection? = null,
+    val sniperMusicPeaks: List<com.vyomyn.ai.ghost.beat.Small0Peak>? = null
 ) {
     val totalDurationUs: Long
         get() {

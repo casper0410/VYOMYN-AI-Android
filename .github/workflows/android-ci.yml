@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+# Combined integration APK enables Small0; standalone Gradle default remains DSP-only.
+env:
+  ORG_GRADLE_PROJECT_ghostBeatThis: ${{ github.head_ref == 'integration/ghost-v2' && 'true' || 'false' }}
+
 concurrency:
   group: vyomyn-android-ci-${{ github.ref }}
   cancel-in-progress: true

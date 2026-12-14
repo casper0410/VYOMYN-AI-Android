@@ -65,10 +65,12 @@ internal object MontageAudio {
         return sha.digest().joinToString("") { "%02x".format(it) }
     }
 
+    data class SniperRhythm(val plan: SniperSyncPlan, val musicPeaks: List<Small0Peak>?)
+
     /** Called while MontageService holds the heavy-media lock. Same BeatSync and decoder
      * as preview/export, with a pinned original target clock and bounded scratch storage. */
     fun prepareSniper(context: Context, doc: ProjectDocument, pts: LongArray,
-                      request: SniperRequest, check: () -> Unit): SniperSyncPlan {
+                      request: SniperRequest, check: () -> Unit): SniperRhythm {
         val base = requireNotNull(doc.montagePlan)
         EditNet.verifyTimeline(doc, base)
         SniperSync.validateRequest(base, pts, request)
@@ -95,11 +97,13 @@ internal object MontageAudio {
             decodeSong(context, doc, song, raw, ::guard)
             val hash = pcmHash(raw, ::guard)
             var cues = emptyList<BeatSync.Cue>()
+            var peaks: List<Small0Peak>? = null
             StereoBus(raw, StreamingPcm.framesFor(song.durationUs).toInt()).use { bus ->
+                peaks = Small0Music.analyze(context, bus, hash, ::guard)
                 GhostMix.arrange(bus, StreamingPcm.framesFor(doc.totalDurationUs).toInt(),
-                    SniperSync.targets(base, request.impacts), ::guard) { cues = it }
+                    SniperSync.targets(base, request.impacts), ::guard, peaks) { cues = it }
             }
-            return SniperSync.compile(base, pts, request, song.id, hash, cues, ::guard)
+            return SniperRhythm(SniperSync.compile(base, pts, request, song.id, hash, cues, ::guard), peaks)
         } finally {
             raw.delete()
         }
@@ -117,8 +121,12 @@ internal object MontageAudio {
             decodeSong(context, doc, song, raw, check)
             var cues = emptyList<BeatSync.Cue>()
             StereoBus(raw, StreamingPcm.framesFor(song.durationUs).toInt()).use { bus ->
+                val pins = context.getSharedPreferences("ghost_creative_v1", Context.MODE_PRIVATE)
+                val legacyKey = "${doc.id}/${doc.revision}/${plan.evidenceSha256}/${song.id}"
+                val peaks = if (Small0Music.enabled && !pins.contains(legacyKey))
+                    Small0Music.analyze(context, bus, pcmHash(raw, check), check) else null
                 GhostMix.arrange(bus, StreamingPcm.framesFor(doc.totalDurationUs).toInt(),
-                    targets(plan), check) { cues = it }
+                    targets(plan), check, peaks) { cues = it }
             }
             return Direction.plan(doc, cues)
         } finally { raw.delete() }
@@ -129,6 +137,9 @@ internal object MontageAudio {
         EditNet.verifyTimeline(doc,plan)
         val video = doc.assets.single { it.id == plan.assetId }
         val song = doc.assets.singleOrNull { it.id == doc.autoConfig.musicAssetId }
+        val pins = context.getSharedPreferences("ghost_creative_v1", Context.MODE_PRIVATE)
+        val legacyKey = "${doc.id}/${doc.revision}/${plan.evidenceSha256}/${song?.id}"
+        val experimentalNormal = song != null && doc.sniperSync == null && Small0Music.enabled && !pins.contains(legacyKey)
         val dir = requireNotNull(output.parentFile)
         require(dir.usableSpace > workspace(doc)+64L*1024*1024) { "Free more space for stereo mixing." }
         val game = File.createTempFile("game-", ".f32", dir)
@@ -184,7 +195,9 @@ internal object MontageAudio {
                 decodeSong(context, doc, it, raw, ::guard)
                 if (sniper != null) require(pcmHash(raw, ::guard) == sniper.pcmSha256) { "Sniper soundtrack changed." }
                 StereoBus(raw,StreamingPcm.framesFor(it.durationUs).toInt()).use { source ->
-                    val warp = GhostMix.arrange(source,frames,musicTargets,::guard) { cues -> beats = cues }
+                    val peaks = if (sniper != null) doc.sniperMusicPeaks else if (experimentalNormal)
+                        Small0Music.analyze(context, source, pcmHash(raw, ::guard), ::guard) else null
+                    val warp = GhostMix.arrange(source, frames, musicTargets, ::guard, peaks) { cues -> beats = cues }
                     Wsola().write(source,music,frames,warp,::guard)
                 }
                 raw.delete()
@@ -205,6 +218,7 @@ internal object MontageAudio {
             val sha = java.security.MessageDigest.getInstance("SHA-256")
             sha.update(creative.toString().toByteArray())
             if (sniper != null) sha.update(sniper.toString().toByteArray())
+            doc.sniperMusicPeaks?.let { sha.update(it.toString().toByteArray()) }
             sha.update(visuals?.sides.toString().toByteArray())
             output.inputStream().use { input ->
                 val bytes = ByteArray(65536)
@@ -216,9 +230,11 @@ internal object MontageAudio {
                 }
             }
             val fingerprint = sha.digest().joinToString("") { "%02x".format(it) }
-            val pins = context.getSharedPreferences("ghost_creative_v1",Context.MODE_PRIVATE)
-            val key = "${doc.id}/${doc.revision}/${plan.evidenceSha256}/${song?.id}" +
-                if (sniper != null) "/sniper-v1" else ""
+            val key = legacyKey + when {
+                sniper != null -> "/sniper-v1"
+                experimentalNormal -> "/small0-v1"
+                else -> ""
+            }
             val prior = pins.getString(key,null)
             require(prior == null || prior == fingerprint) { "GHOST mix or timeline changed. Check the original media." }
             if (prior == null) require(pins.edit().putString(key,fingerprint).commit())

@@ -153,8 +153,8 @@ internal class MontageService(
                         sniper.copy(impacts = automatic)
                     } else sniper
                     val decision = MontageAudio.prepareSniper(context, original, pts, request, ::checkpoint)
-                    val adjusted = SniperSync.apply(baseline, pts, decision)
-                    val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision)
+                    val adjusted = SniperSync.apply(baseline, pts, decision.plan)
+                    val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision.plan, sniperMusicPeaks = decision.musicPeaks)
                     EditNet.verifyTimeline(result, adjusted)
                     result
                 } else {
