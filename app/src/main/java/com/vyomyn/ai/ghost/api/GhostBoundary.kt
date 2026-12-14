@@ -120,6 +120,8 @@ interface GhostOperationCoordinator {
 
 /** 6. Top-level application gateway */
 interface GhostEngineGateway {
+    /** Debug-only evidence collection, independent of approved editing capabilities. */
+    val replayAnalyzer: ReplayAnalyzer? get() = null
     val availabilityProvider: GhostAvailabilityProvider
     val capabilityProvider: GhostCapabilityProvider
     val lifecycleManager: GhostLifecycleManager

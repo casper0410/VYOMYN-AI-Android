@@ -189,6 +189,9 @@ class ProStudioViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     private var playbackTickerJob: Job? = null
+    private var projectLoadJob: Job? = null
+    private var mediaVisualsJob: Job? = null
+    private val loadGate = ProjectLoadGate()
 
     init {
         // Observe live user preferences (snap & autosave toggles — Audit G4)
@@ -199,6 +202,19 @@ class ProStudioViewModel(
                         snapEnabled = prefs.snapToTimelineEnabled,
                         autosaveEnabled = prefs.autosaveEnabled
                     )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            globalActiveExport.collect { job ->
+                val doc = _uiState.value.document ?: return@collect
+                val prepared = ghostPreview ?: return@collect
+                if (!doc.hasPinnedMontage) return@collect
+                if (job != null) previewController.release()
+                else if (previewController.player == null && prepared.exists()) {
+                    previewController.setMontageAudio(prepared.file,prepared.effect)
+                    previewController.prepareForProject(doc,preservePlayheadUs = _uiState.value.playheadUs)
                 }
             }
         }
@@ -232,17 +248,59 @@ class ProStudioViewModel(
         }
     }
 
+    private var ghostPreview: com.vyomyn.ai.ghost.edit.MontageService.Preview? = null
+
     fun openProject(projectId: String) {
+        val ticket = loadGate.begin(projectId)
+        projectLoadJob?.cancel()
+        mediaVisualsJob?.cancel()
         savedStateHandle[KEY_PROJECT_ID] = projectId
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, statusNotice = null) }
-            history.clear()
-            val doc = container.projectRepository.loadProjectDocument(projectId)
-            if (doc == null) {
-                _uiState.update { it.copy(isLoading = false, statusNotice = "Project could not be loaded.") }
-                return@launch
+        stopPlaybackTicker()
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_SCRUB)
+        previewController.release()
+        previewController.setMontageAudio(null)
+        ghostPreview?.delete()
+        ghostPreview = null
+        history.clear()
+        // Clear the old project synchronously, before any suspend point.
+        _uiState.update { it.copy(isLoading = true, document = null, statusNotice = null,
+            isPlaying = false, playheadUs = 0, activeSelection = null,
+            selectedVideoClipId = null, selectedAudioClipId = null,
+            selectedTextOverlayId = null, selectedImageOverlayId = null,
+            activeProxyAssetIds = emptySet(), thumbnailsByAssetId = emptyMap(),
+            waveformsByAssetId = emptyMap(), canUndo = false, canRedo = false) }
+        projectLoadJob = viewModelScope.launch {
+            var prepared: com.vyomyn.ai.ghost.edit.MontageService.Preview? = null
+            try {
+                val doc = container.projectRepository.loadProjectDocument(projectId)
+                    ?: error("Project could not be loaded.")
+                if (!loadGate.accepts(ticket)) return@launch
+                check(doc.id == projectId) { "Loaded project identity mismatch." }
+                if (doc.hasPinnedMontage) {
+                    container.montageService.resolve(doc)
+                    if (!loadGate.accepts(ticket)) return@launch
+                    prepared = container.montageService.previewMix(doc)
+                    if (!loadGate.accepts(ticket)) return@launch
+                }
+                ghostPreview = prepared
+                previewController.setMontageAudio(prepared?.file, prepared?.effect)
+                prepared = null
+                applyLoadedDocument(doc)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (loadGate.accepts(ticket)) {
+                    previewController.release()
+                    previewController.setMontageAudio(null)
+                    ghostPreview?.delete()
+                    ghostPreview = null
+                    _uiState.update { it.copy(isLoading = false, document = null,
+                        statusNotice = e.message ?: "Project could not be opened.") }
+                }
+            } finally {
+                prepared?.delete()
             }
-            applyLoadedDocument(doc)
         }
     }
 
@@ -302,7 +360,7 @@ class ProStudioViewModel(
     private fun applyLoadedDocument(doc: ProjectDocument) {
         val proxyMap = container.proxyMediaManager.proxiesByAssetId.value
         previewController.prepareForProject(doc, proxyMap)
-        container.proxyMediaManager.requestProxiesForAssets(doc.assets)
+        if (ghostPreview == null) container.proxyMediaManager.requestProxiesForAssets(doc.assets)
 
         val firstVideoId = doc.videoClips.firstOrNull()?.id
         _uiState.update {
@@ -320,16 +378,20 @@ class ProStudioViewModel(
                 canRedo = history.canRedo
             )
         }
-        loadMediaVisualsAsync(doc)
+        if (ghostPreview == null) loadMediaVisualsAsync(doc)
     }
 
     private fun loadMediaVisualsAsync(doc: ProjectDocument) {
         val policy = container.resourcePolicyManager.policy.value
         if (!policy.allowSpeculativeThumbnails) return
-        viewModelScope.launch {
+        mediaVisualsJob?.cancel()
+        val ticket = loadGate.current ?: return
+        mediaVisualsJob = viewModelScope.launch {
             doc.assets.filter { !it.isMissing }.take(MAX_UI_THUMBS).forEach { asset ->
+                if (!loadGate.accepts(ticket)) return@launch
                 if (asset.kind == MediaAssetKind.VIDEO || asset.kind == MediaAssetKind.IMAGE) {
                     val bmp = container.mediaImportManager.getScaledThumbnail(asset)
+                    if (!loadGate.accepts(ticket)) return@launch
                     if (bmp != null) {
                         _uiState.update { s ->
                             val nextMap = (s.thumbnailsByAssetId + (asset.id to bmp))
@@ -340,6 +402,7 @@ class ProStudioViewModel(
                 }
                 if (asset.hasAudio || asset.kind == MediaAssetKind.AUDIO) {
                     val peaks = container.mediaImportManager.extractAudioWaveformPeaks(asset, bucketCount = 48)
+                    if (!loadGate.accepts(ticket)) return@launch
                     _uiState.update { s ->
                         s.copy(waveformsByAssetId = s.waveformsByAssetId + (asset.id to peaks))
                     }
@@ -934,7 +997,7 @@ class ProStudioViewModel(
         val start = _uiState.value.playheadUs
         val end = start + 3_000_000L
         val item = TextOverlayItem(
-            text = text.ifBlank { if (isWatermark) "VYOMYN AI" else "Title" },
+            text = text.ifBlank { if (isWatermark) "VYOMYN Studio" else "Title" },
             isCaption = isCaption,
             isWatermark = isWatermark,
             startUs = start,
@@ -1099,23 +1162,28 @@ class ProStudioViewModel(
                 },
                 codec = codec ?: d.exportSettings.codec
             )
-            d.copy(
-                aspectRatio = aspectRatio ?: d.aspectRatio,
-                exportSettings = updatedSettings,
-                revision = d.revision + 1L,
-                updatedAtMs = System.currentTimeMillis()
-            )
+            d.withExportSettings(updatedSettings, aspectRatio ?: d.aspectRatio)
         }
     }
 
     fun startExport() {
+        if (_uiState.value.isLoading) return
         val doc = _uiState.value.document ?: return
+        if (loadGate.current?.projectId != doc.id) return
         stopPlaybackTicker()
         previewController.setPlaying(false)
         container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
         _uiState.update { it.copy(isPlaying = false, statusNotice = null) }
-        val admittedJobId = container.exportCoordinator.startExport(doc)
+        val pinned = doc.hasPinnedMontage
+        if (pinned) previewController.release()
+        // Encoding-only descendants retain the editorial plan but need their own exact export snapshot.
+        val admittedJobId = container.exportCoordinator.startExport(doc,
+            fromPreview = pinned && doc.montageEncodingRevision != doc.revision)
         if (admittedJobId == null) {
+            if (pinned && globalActiveExport.value == null) ghostPreview?.let {
+                previewController.setMontageAudio(it.file,it.effect)
+                previewController.prepareForProject(doc,preservePlayheadUs = _uiState.value.playheadUs)
+            }
             _uiState.update {
                 it.copy(statusNotice = "Another project export is currently running. Wait for it to finish.")
             }
@@ -1140,10 +1208,14 @@ class ProStudioViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        loadGate.invalidate()
+        projectLoadJob?.cancel()
+        mediaVisualsJob?.cancel()
         stopPlaybackTicker()
         container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
         container.resourcePolicyManager.releaseRefreshLease(LEASE_SCRUB)
         previewController.release()
+        ghostPreview?.delete()
         container.voiceOverRecorder.cancelRecording()
     }
 }

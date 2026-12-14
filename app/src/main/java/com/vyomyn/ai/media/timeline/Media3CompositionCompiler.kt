@@ -54,7 +54,8 @@ object Media3CompositionCompiler {
         doc: ProjectDocument,
         context: Context? = null,
         reversedClipFiles: Map<String, File> = emptyMap(),
-        mixedAudioTrackFile: File? = null
+        mixedAudioTrackFile: File? = null,
+        creative: Effect? = null
     ): Result<CompilationResult> {
         return runCatching {
             require(doc.videoClips.isNotEmpty()) { "Project contains no video clips to export." }
@@ -92,12 +93,7 @@ object Media3CompositionCompiler {
                 val mediaItemBuilder = MediaItem.Builder().setUri(mediaUri)
                 // Reversed temp MP4 is already trimmed to [sourceStartUs, sourceEndUs]
                 if (!clip.isFreezeFrame && reversedFile == null) {
-                    mediaItemBuilder.setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionUs(clip.sourceStartUs)
-                            .setEndPositionUs(clip.sourceEndUs)
-                            .build()
-                    )
+                    mediaItemBuilder.setClippingConfiguration(clip.mediaRange())
                 }
 
                 val videoEffects = ArrayList<Effect>()
@@ -187,7 +183,8 @@ object Media3CompositionCompiler {
                 }
 
                 val itemBuilder = EditedMediaItem.Builder(mediaItemBuilder.build())
-                    .setRemoveAudio(clip.muted || clip.isFreezeFrame || reversedFile != null)
+                    .setRemoveAudio((mixedAudioTrackFile != null &&
+                        com.vyomyn.ai.media.audio.MontageAudio.active(doc)) || clip.muted || clip.isFreezeFrame || reversedFile != null)
                     .setEffects(Effects(audioProcessors, videoEffects))
 
                 if (clip.isFreezeFrame) {
@@ -257,6 +254,7 @@ object Media3CompositionCompiler {
 
             // Global Composition-level Presentation (exact aspect ratio & resolution), Frame-rate cadence, & Timed Overlays
             val globalVideoEffects = ArrayList<Effect>()
+            creative?.let { globalVideoEffects.add(it) }
             globalVideoEffects.add(
                 Presentation.createForWidthAndHeight(
                     outW,

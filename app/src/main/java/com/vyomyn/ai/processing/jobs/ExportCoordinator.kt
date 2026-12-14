@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -46,6 +47,7 @@ data class ActiveExportUiState(
     val state: String = "IDLE",
     val progress: Float = 0f,
     val statusMessage: String = "",
+    val measuredStage: Float? = null,
     val outputPath: String? = null,
     val outputSizeBytes: Long = 0L,
     val warnings: List<String> = emptyList(),
@@ -83,7 +85,8 @@ class ExportCoordinator(
     private val exportBackend: MediaExportBackend,
     private val resourcePolicyManager: ResourcePolicyManager,
     private val preferencesRepository: VyomynPreferencesRepository? = null,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val prepareExport: () -> Unit = {}
 ) {
     companion object {
         private val TERMINAL_STATES = setOf("COMPLETED", "CANCELLED", "FAILED")
@@ -145,7 +148,7 @@ class ExportCoordinator(
      * Atomically admits at most one heavy export at a time (Audit D3).
      * Returns the admitted jobId, or null if another export is already running.
      */
-    fun startExport(doc: ProjectDocument): String? {
+    fun startExport(doc: ProjectDocument, fromPreview: Boolean = false): String? {
         if (!admissionLock.compareAndSet(false, true)) {
             return null
         }
@@ -178,7 +181,7 @@ class ExportCoordinator(
                 projectNameAtExport = doc.name,
                 pinnedRevision = doc.revision,
                 state = "PREPARING",
-                progress = 0.01f,
+                progress = 0f,
                 statusMessage = "Pinning immutable project revision ${doc.revision}..."
             )
         )
@@ -186,10 +189,12 @@ class ExportCoordinator(
             jobId = jobId,
             projectId = doc.id,
             projectName = doc.name,
-            progress = 0.01f
+            progress = 0f
         )
 
         runningCoroutine = scope.launch {
+            var stageHeld = false
+            var monitor: Job? = null
             var pinnedSnapshotId = 0L
             val prefs = runCatching { preferencesRepository?.preferences?.firstOrNull() }.getOrNull() ?: UserPreferences()
             try {
@@ -199,7 +204,7 @@ class ExportCoordinator(
                 }
 
                 // 1. Pin immutable snapshot before encoding (Audit C1, D4)
-                val pinnedRes = projectRepository.pinSnapshotForExport(doc)
+                val pinnedRes = if (fromPreview) projectRepository.pinPreview(doc) else projectRepository.pinSnapshotForExport(doc)
                 if (pinnedRes.isFailure) {
                     val msg = pinnedRes.exceptionOrNull()?.message ?: "Unable to commit & pin project snapshot before export."
                     recordFailureSerialized(jobCtx, doc.revision, 0L, 0L, null, null, tempFile.absolutePath, "SNAPSHOT_PIN_FAILED", msg, now)
@@ -216,7 +221,7 @@ class ExportCoordinator(
                 }
 
                 // 2. Storage headroom preflight
-                val estBytes = pinnedDoc.exportSettings.estimateOutputBytes(pinnedDoc.totalDurationUs)
+                val estBytes = ExportBudget.requiredBytes(pinnedDoc)
                 if (!storage.hasEnoughStorage(estBytes)) {
                     val msg = "Insufficient device storage for estimated export size (${estBytes / (1024 * 1024)} MB required)."
                     recordFailureSerialized(
@@ -242,6 +247,37 @@ class ExportCoordinator(
                     startForegroundServiceOnce(jobId, pinnedDoc.name, 1, "Preparing export...")
                 }
 
+                resourcePolicyManager.exportPending = true
+                prepareExport()
+                // The scanner exits its model/codec use blocks before releasing the stage.
+                while (!token.isCancelled && !stageHeld) {
+                    stageHeld = resourcePolicyManager.mediaStage.tryLock()
+                    if (!stageHeld) delay(100)
+                }
+                if (token.isCancelled) {
+                    finalizeCancelled(jobCtx, tempFile, workDir)
+                    return@launch
+                }
+                resourcePolicyManager.refreshSystemConditions()
+                fun checkResources() {
+                    when {
+                        resourcePolicyManager.policy.value.shouldInterruptHeavyBackgroundWork ->
+                            cancelJob(jobId, ExportCancelReason.THERMAL_CRITICAL)
+                        resourcePolicyManager.lowExportMemory() -> cancelJob(jobId, ExportCancelReason.LOW_MEMORY)
+                        !storage.hasEnoughStorage(0L, ExportBudget.RESERVE) -> cancelJob(jobId, ExportCancelReason.LOW_STORAGE)
+                    }
+                }
+                checkResources()
+                if (token.isCancelled) {
+                    finalizeCancelled(jobCtx, tempFile, workDir)
+                    return@launch
+                }
+                monitor = launch {
+                    while (!token.isCancelled) {
+                        delay(1000)
+                        checkResources()
+                    }
+                }
                 // 4. Execute export on immutable pinnedDoc with per-job cancellation token
                 val outcome = exportBackend.exportProject(
                     doc = pinnedDoc,
@@ -250,16 +286,17 @@ class ExportCoordinator(
                     cancellationToken = token,
                     onProgress = { progress, message ->
                         if (token.isCancelled || jobCtx.terminalReached) return@exportProject
-                        val clamped = progress.coerceIn(0.01f, 0.99f)
-                        val phase = if (clamped >= 0.94f) "FINALIZING" else "RUNNING"
+                        val measured = progress.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+                        val clamped = measured ?: 0f
+                        val phase = if (message.startsWith("Validating exported") || message.startsWith("Export validated")) "FINALIZING" else "RUNNING"
                         scope.launch {
-                            transitionNonTerminal(jobCtx, phase, clamped, message)
+                            transitionNonTerminal(jobCtx, phase, clamped, message, measuredStage = measured)
                             if (prefs.exportProgressNotifications && !jobCtx.terminalReached) {
                                 ExportForegroundService.updateProgressNotification(
                                     context = context,
                                     jobId = jobId,
                                     title = pinnedDoc.name,
-                                    progress = (clamped * 100).toInt(),
+                                    progress = measured?.let { (it * 100).toInt() } ?: 0,
                                     status = message
                                 )
                             }
@@ -267,6 +304,7 @@ class ExportCoordinator(
                     }
                 )
 
+                monitor.cancel()
                 // 5. Settle terminal state atomically (terminal states cannot be overwritten)
                 when (outcome) {
                     is ExportBackendOutcome.Success -> {
@@ -356,17 +394,20 @@ class ExportCoordinator(
                     )
                 }
             } finally {
-                stopForegroundServiceSafe()
-                resourcePolicyManager.releaseRefreshLease(REFRESH_LEASE_EXPORT)
+                monitor?.cancel()
+                runCatching { stopForegroundServiceSafe() }
+                runCatching { resourcePolicyManager.releaseRefreshLease(REFRESH_LEASE_EXPORT) }
                 if (pinnedSnapshotId > 0L) {
-                    projectRepository.unpinSnapshot(doc.id, pinnedSnapshotId)
+                    runCatching { projectRepository.unpinSnapshot(doc.id, pinnedSnapshotId) }
                 }
                 runCatching { tempFile.delete() }
                 runCatching { workDir.deleteRecursively() }
-                storage.releaseTempLease(tempFile.absolutePath)
-                storage.releaseTempLease(workDir.absolutePath)
-                storage.releaseProjectLease(doc.id, jobId)
-                projectRepository.onProjectLeaseReleased(doc.id)
+                runCatching { storage.releaseTempLease(tempFile.absolutePath) }
+                runCatching { storage.releaseTempLease(workDir.absolutePath) }
+                runCatching { storage.releaseProjectLease(doc.id, jobId) }
+                runCatching { projectRepository.onProjectLeaseReleased(doc.id) }
+                if (stageHeld) resourcePolicyManager.mediaStage.unlock()
+                resourcePolicyManager.exportPending = false
                 activeJobs.remove(jobId)
                 if (currentRunningJobId == jobId) {
                     currentRunningJobId = null
@@ -402,6 +443,8 @@ class ExportCoordinator(
         if (!firstCancel) return
 
         val statusMsg = when (reason) {
+            ExportCancelReason.LOW_MEMORY -> "Stopping export for low memory..."
+            ExportCancelReason.LOW_STORAGE -> "Stopping export for low storage..."
             ExportCancelReason.USER_CANCEL -> "Cancelling export & releasing codecs..."
             ExportCancelReason.THERMAL_CRITICAL -> "Pausing export for device thermal protection..."
             ExportCancelReason.SYSTEM_FGS_TIMEOUT -> "Stopping export due to Android foreground timeout..."
@@ -437,7 +480,7 @@ class ExportCoordinator(
     ) {
         val seq = jobCtx.seq.incrementAndGet()
         jobCtx.currentState = "PREPARING"
-        jobCtx.currentProgress = 0.01f
+        jobCtx.currentProgress = 0f
         val entity = ProcessingJobEntity(
             jobId = jobCtx.jobId,
             projectId = jobCtx.projectId,
@@ -449,7 +492,7 @@ class ExportCoordinator(
             operationType = "EXPORT",
             state = "PREPARING",
             stateSeq = seq,
-            progress = 0.01f,
+            progress = 0f,
             statusMessage = "Preparing export (rev ${pinned.revision})...",
             tempOutputPath = tempPath,
             finalOutputPath = null,
@@ -467,7 +510,8 @@ class ExportCoordinator(
         nextState: String,
         progress: Float,
         statusMessage: String,
-        cancelReason: String? = null
+        cancelReason: String? = null,
+        measuredStage: Float? = null
     ) {
         jobCtx.stateMutex.withLock {
             if (jobCtx.terminalReached) return
@@ -495,6 +539,7 @@ class ExportCoordinator(
                     projectNameAtExport = jobCtx.projectName,
                     state = nextState,
                     progress = progress,
+                    measuredStage = measuredStage,
                     statusMessage = statusMessage
                 )
             )
@@ -569,6 +614,15 @@ class ExportCoordinator(
         runCatching { workDir.deleteRecursively() }
         val reason = jobCtx.token.reason ?: ExportCancelReason.USER_CANCEL
         when (reason) {
+            ExportCancelReason.LOW_MEMORY, ExportCancelReason.LOW_STORAGE -> {
+                val message = if (reason == ExportCancelReason.LOW_MEMORY) "Low memory. Close other apps and retry."
+                    else "Low storage. Free up device space and retry."
+                transitionTerminal(
+                    jobCtx = jobCtx, terminalState = "WAITING_FOR_RESOURCES", progress = jobCtx.currentProgress,
+                    statusMessage = message, cancelReason = reason.name, failureCategory = reason.name,
+                    failureDetail = message, errorMessage = message
+                )
+            }
             ExportCancelReason.THERMAL_CRITICAL -> {
                 transitionTerminal(
                     jobCtx = jobCtx,

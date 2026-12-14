@@ -480,6 +480,8 @@ fun ObsidianPrimaryButton(
             }
             Text(
                 text = text,
+                modifier = Modifier.weight(1f, fill = false),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 style = MaterialTheme.typography.titleMedium.copy(
                     fontWeight = FontWeight.SemiBold,
                     color = if (enabled) ObsidianColors.TextPrimary else ObsidianColors.TextMuted
@@ -533,6 +535,8 @@ fun ObsidianSecondaryButton(
             if (leadingContent != null) leadingContent()
             Text(
                 text = text,
+                modifier = Modifier.weight(1f, fill = false),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 style = MaterialTheme.typography.labelLarge.copy(
                     color = when {
                         !enabled -> ObsidianColors.TextMuted

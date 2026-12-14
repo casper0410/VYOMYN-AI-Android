@@ -1,6 +1,11 @@
 package com.vyomyn.ai
 
 import android.content.Context
+import com.vyomyn.ai.ghost.edit.*
+import com.vyomyn.ai.ghost.api.CounterChange
+import com.vyomyn.ai.domain.model.MediaAssetKind
+import com.vyomyn.ai.domain.model.MediaAssetRef
+import com.vyomyn.ai.media.timeline.mediaRange
 import android.content.pm.PackageManager
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -224,9 +229,15 @@ class ExportAndGhostBoundaryTest {
         assertTrue(repo.commitProjectNow(docA).isSuccess)
         assertTrue(repo.commitProjectNow(docB).isSuccess)
 
+        // Simulate a scanner in its finally block. The backend must wait for release.
+        policy.mediaStage.lock()
         val firstJob = coordinator.startExport(docA)
         assertNotNull(firstJob)
+        withTimeout(5_000L) { while (!policy.exportPending) delay(10L) }
+        assertFalse(startedSignal.isCompleted)
+        policy.mediaStage.unlock()
         withTimeout(5_000L) { startedSignal.await() }
+        assertTrue(policy.mediaStage.isLocked)
 
         // Double-tap admission lock MUST reject a second simultaneous export (Audit D3)
         assertNull(coordinator.startExport(docA))
@@ -247,6 +258,8 @@ class ExportAndGhostBoundaryTest {
             delay(25L)
         }
         assertEquals("CANCELLED", coordinator.observeExportForProject(docA.id).first().state)
+        withTimeout(5_000L) { while (policy.exportPending) delay(10L) }
+        assertFalse(policy.mediaStage.isLocked)
         assertNotNull(repo.loadProjectDocument(docA.id))
     }
 
@@ -330,5 +343,33 @@ class ExportAndGhostBoundaryTest {
         assertNotNull(reloaded)
         assertEquals("Edited While Exporting", reloaded!!.name)
         assertEquals(2L, reloaded.revision)
+    }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun editNetRoundTripPinsExactPreviewAndRejectsStaleRevision() = runBlocking {
+        val repo = ProjectRepository(db.projectDao(), db.processingJobDao(), storage, Dispatchers.IO)
+        val file = File(context.cacheDir, "preview-binding.mp4").apply { writeText("metadata test only") }
+        val video = MediaAssetRef(uriString = "file://$file", displayName = "clip", kind = MediaAssetKind.VIDEO,
+            managedCopyPath = file.path, durationUs = 12_000_000L)
+        val source = "a".repeat(64)
+        val event = CounterChange("$source:1", 0, 1, 28_000_002, 30_000_006, null, 1,
+            "kill_candidate", false, 27_999_996, 30_060_012)
+        val plan = MontagePlan(video.id,source,"d".repeat(64),EditNet.MODEL,72_000_000,2,
+            listOf(event),listOf(MontageSpan(6_000_006,42_000_012,listOf(event.id))))
+        val raw = ProjectDocument(name="Preview", assets=listOf(video))
+        val preview = repo.commitProjectNow(EditNet.assemble(raw,plan)).getOrThrow()
+        val reopened = requireNotNull(repo.loadProjectDocument(preview.id))
+        assertEquals(preview, reopened)
+        EditNet.verifyTimeline(reopened,plan)
+        val range = reopened.videoClips.single().mediaRange()
+        assertEquals(1_000_001L,range.startPositionUs)
+        assertEquals(7_000_002L,range.endPositionUs)
+        val pin = repo.pinPreview(preview).getOrThrow()
+        assertEquals(preview,repo.loadPinnedSnapshotDocument(pin.filePath,pin.checksumSha256))
+        repo.unpinSnapshot(preview.id,pin.snapshotId)
+        repo.commitProjectNow(preview.copy(revision = 3, name = "Manual edit")).getOrThrow()
+        assertTrue(repo.pinPreview(preview).isFailure)
+        assertEquals("Manual edit", repo.loadProjectDocument(preview.id)?.name)
     }
 }
