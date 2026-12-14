@@ -85,6 +85,16 @@ class EditNetTest {
         val edl = plan(scan)
         val doc = EditNet.assemble(draft,edl)
         EditNet.verifyTimeline(doc,edl)
+        val review = com.vyomyn.ai.ghost.edit.ReviewSegment.source(doc,change)
+        assertNull(review.montagePlan)
+        assertTrue(review.audioClips.isEmpty())
+        assertTrue(review.videoClips.single().sourceStartUs*6 <= change.protectStartTick)
+        assertTrue(review.videoClips.single().sourceEndUs*6 >= change.protectEndExclusiveTick)
+        assertTrue(doc.montagePlan!!.candidates.single().reviewRequired)
+        assertEquals(4*h,com.vyomyn.ai.media.audio.MontageAudio.targets(edl).single().tick)
+        assertThrows(IllegalArgumentException::class.java) {
+            com.vyomyn.ai.ghost.edit.ReviewSegment.source(doc,change.copy(id = "wrong"))
+        }
         assertEquals(doc.totalDurationUs,doc.audioClips.single().sourceEndUs)
         assertEquals(6_000_000L, doc.totalDurationUs)
         val c = doc.videoClips.single()

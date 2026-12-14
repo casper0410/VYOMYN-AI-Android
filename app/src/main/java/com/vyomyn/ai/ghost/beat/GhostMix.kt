@@ -97,8 +97,11 @@ internal object GhostMix {
                 emphasis = max(emphasis,exp(-.5*z*z))
             }
             var g = gain(gm,i,2*emphasis)*fade(i/2640.0)*fade((frames-i)/37440.0)
-            if (c < cuts.size && cuts[c] <= i+2400) g *= 1-.34*fade((i-cuts[c]+2400)/2399.5).let {
-                if (i <= cuts[c]) it else fade((cuts[c]+2399-i)/2399.5)
+            if (c < cuts.size && cuts[c] <= i+2400) {
+                val distance = abs(i-cuts[c]+.5)
+                // Reference Hann dip plus a 3 ms zero-crossing ramp at a raw
+                // Android join. The input has no pre-rendered seam envelope.
+                g *= (1-.34*fade((2400-distance)/2399.5))*fade(distance/144)
             }
             val m = gain(mm,i,-1.15*emphasis)*fade(i/24480.0)*fade((frames-i)/88800.0)
             val left = g*hp.filter(game?.at(i,0) ?: 0.0,0)+m*(music?.at(i,0) ?: 0.0)

@@ -58,14 +58,17 @@ internal object MontageAudio {
         }
         try {
             val points = targets(plan)
-            val safeCuts = points.filter { target ->
-                target.candidate || plan.candidates.none { event ->
-                    val span = plan.spans.first { event.id in it.eventIds }
-                    val start = doc.videoClips[plan.spans.indexOf(span)].timelineStartUs*6 - span.start
-                    target.tick+300000 > start+event.protectStartTick &&
-                        target.tick-300000 < start+event.protectEndExclusiveTick
+            val byId = plan.candidates.associateBy { it.id }
+            val blocked = mutableSetOf<Long>()
+            for ((i,span) in plan.spans.withIndex()) {
+                val clip = doc.videoClips[i]
+                for (id in span.eventIds) {
+                    val e = byId.getValue(id)
+                    if (e.protectStartTick - span.start < 300000) blocked.add(clip.timelineStartUs*6)
+                    if (span.endExclusive - e.protectEndExclusiveTick < 300000) blocked.add(clip.timelineEndUs*6)
                 }
             }
+            val safeCuts = points.filter { it.candidate || it.tick !in blocked }
             if (video.hasAudio) StreamingPcm.raw(game,doc.totalDurationUs,::guard) { bus ->
                 for (clip in doc.videoClips) {
                     guard()

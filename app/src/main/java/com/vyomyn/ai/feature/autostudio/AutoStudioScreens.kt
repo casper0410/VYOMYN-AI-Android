@@ -756,7 +756,7 @@ private fun AutoStepExport(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     val (w, h) = state.exportSettings.aspectRatio.resolveDimensions(state.exportSettings.resolution.shortEdge)
                     ExportSpecRow("Resolution", "${state.exportSettings.resolution.label} (${w}x${h})")
-                    ExportSpecRow("Frame Rate", "${state.exportSettings.frameRate} fps")
+                    ExportSpecRow("Requested cadence", "${state.exportSettings.frameRate} fps")
                     ExportSpecRow("Verified Size", FormatUtils.formatFileSize(exportState.outputSizeBytes))
                 }
             }

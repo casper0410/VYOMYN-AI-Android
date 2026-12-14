@@ -200,6 +200,13 @@ class Media3ExportBackend(
                 return ExportBackendOutcome.Cancelled
             }
 
+            val audit = try {
+                OutputPacing.audit(tempOutputFile,doc,cancellationToken)
+            } catch (e: Exception) {
+                if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
+                return ExportBackendOutcome.Failure("OUTPUT_PACING_FAILED",e.message ?: "Output timing validation failed.")
+            }
+            if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
             // 7. Atomic promotion to final unique output path
             finalOutputFile.parentFile?.mkdirs()
             // Both locations are app-private on the same volume. Never expose a partial copy.
@@ -216,7 +223,7 @@ class Media3ExportBackend(
             return ExportBackendOutcome.Success(
                 outputFile = finalOutputFile,
                 validation = validation,
-                warnings = preflight.warnings + compiled.warnings
+                warnings = preflight.warnings + compiled.warnings + audit
             )
         } finally {
             runCatching { tempOutputFile.delete() }
