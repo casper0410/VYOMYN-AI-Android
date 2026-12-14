@@ -41,7 +41,24 @@ The 768-frame option improved agreement with official longer-window inference on
 
 Expected added payload for the model plus core JNI on an arm64 build is about 23.1 MB stored or 9.4 MB deflated. An all-ABI package adds about 80.0 MB stored or 31.1 MB deflated for those entries. These are measurements of input artifacts, excluding final APK padding, DEX, notices and signing. Android packaging options determine whether native libraries remain uncompressed. No assembled APK delta was measured. Default Android builds do not package the model or the JNI libraries.
 
-On the host, one-thread ORT model calls totaled 4.02 s for 768-frame INT8 and 4.44 s for its FP32 export across the phonk track. Those times exclude preprocessing and Android work. The host Kotlin probe took 1.71 s for the track's frontend, including dumping the log-mel result. Separate two-thread INT8 processes with seeded synthetic mel inputs reached 160.3 MiB peak RSS at 512 frames and 232.6 MiB at 768 frames, from roughly 32 MiB before creating ONNX Runtime sessions. These numbers are process-level RSS on Linux. Android codec, GC, device latency, NNAPI, battery, and thermal behavior remain unmeasured. Both arm64 JNI libraries advertised 16 KiB ELF load-segment alignment in the selected AAR. The merged APK manifest and final ZIP alignment are still to be checked on an assembled build.
+On the host, one-thread ORT model calls totaled 4.02 s for 768-frame INT8 and 4.44 s for its FP32 export across the phonk track. Those times exclude preprocessing and Android work. The host Kotlin probe took 1.71 s for the track's frontend, including dumping the log-mel result. Separate two-thread INT8 processes with seeded synthetic mel inputs reached 160.3 MiB peak RSS at 512 frames and 232.6 MiB at 768 frames, from roughly 32 MiB before creating ONNX Runtime sessions. These numbers are process-level RSS on Linux. Android codec, GC, device latency, NNAPI, battery, and thermal behavior remain unmeasured. Both arm64 JNI libraries advertised 16 KiB ELF load-segment alignment in the selected AAR. The final APK checks are recorded below.
+
+## Android build verification
+
+The Android SDK 36 and JDK 21 build assembled debug and unsigned release APKs with `./gradlew :app:assembleDebug :app:assembleRelease -PghostBeatThis=true`. Both APKs contained the original SHA-256-pinned Small0 graph, license assets, ONNX Runtime classes and both JNI libraries for all four ABIs. The packaged manifests omit `android.permission.INTERNET`. The debug APK passed APK Signature Scheme v2 verification.
+
+Both Small0 APKs passed `zipalign -c -P 16 4`. All 64-bit ELF load segments passed 16 KiB alignment and the 32-bit libraries passed 4 KiB alignment. These checks cover the APK contents. Android JNI execution and playback on the target device still need verification.
+
+The default build also assembled both APKs without the flag. Neither APK contained Small0 assets or ONNX Runtime code or libraries. Both passed the same ZIP and ELF checks, and their permissions matched the corresponding Small0 APKs. All 31 targeted Gradle JVM regressions passed in the default build.
+
+Use Python 3.11+, GNU `readelf` and Android SDK Build Tools 35 or newer to repeat package verification.
+
+```sh
+python3 tools/beat_this/verify_apk.py app/build/outputs/apk/debug/app-debug.apk \
+  --build-tools "$ANDROID_HOME/build-tools/36.0.0" --mode small0
+```
+
+Pass the unsigned release APK path to check release. After a default build, use `--mode dsp` to check that the model, notices and ONNX Runtime are absent.
 
 ## Licensing and dependencies
 
@@ -55,7 +72,7 @@ The opt-in asset directory includes the MIT licenses and pinned ONNX Runtime thi
 
 ## Test scope and next benchmark
 
-All 31 targeted host tests passed with the default and opt-in sources. Tests include frontend impulse timing and numerical tone parity, peak and downbeat matching, cue refinement and warp, DSP fallback, and the existing EditNet, BeatSync, SniperSync and automatic shot-impact suites. The host Kotlin compiler checked the Android source against cached API stubs and the published ONNX Runtime Android Java classes. As in the S1 host tests, the compiler used a temporary copy with the existing resource manager's API 35 constant expressed as 35 because the host Android stub predates it. The repository's manager is unchanged. A full Gradle/Android SDK build, merged-manifest inspection, Android JNI inference and physical-device playback parity remain pending.
+All 31 targeted host tests passed with the default and opt-in sources. Tests include frontend impulse timing and numerical tone parity, peak and downbeat matching, cue refinement and warp, DSP fallback, and the existing EditNet, BeatSync, SniperSync and automatic shot-impact suites. The host Kotlin compiler checked the Android source against cached API stubs and the published ONNX Runtime Android Java classes. As in the S1 host tests, the compiler used a temporary copy with the existing resource manager's API 35 constant expressed as 35 because the host Android stub predates it. The repository's manager is unchanged. Android JNI inference and physical-device playback parity remain pending.
 
 Reproduction instructions and machine-readable parity data are under `tools/beat_this/`. Keep the feature off by default while measuring annotated music, Colab parity and iQOO memory and timing.
 
