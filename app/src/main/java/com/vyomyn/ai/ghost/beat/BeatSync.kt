@@ -7,7 +7,8 @@ import kotlin.math.*
  * No method here can change a video clip or an event. */
 internal object BeatSync {
     const val CLOCK = 6_000_000L
-    data class Cue(val sec: Double, val kind: String, val weight: Double, val bar: Int)
+    data class Cue(val sec: Double, val kind: String, val weight: Double, val bar: Int,
+                   val beatConfidence: Float? = null, val downbeatConfidence: Float? = null)
     data class Pulse(val bpm: Double, val score: Double, val cues: List<Cue>)
     data class Target(val tick: Long, val candidate: Boolean)
     data class Warp(val ticks: LongArray, val mapped: List<Cue> = emptyList()) {
@@ -79,9 +80,9 @@ internal object BeatSync {
         }
     }
 
-    fun pulse(count: Int, checkpoint: () -> Unit, sample: (Int) -> Double): Pulse? {
-        if (count < 4 * 16000) return null
-        require(count <= 600 * 16000)
+    private data class Novelty(val on: DoubleArray, val bass: DoubleArray)
+
+    private fun novelty(count: Int, checkpoint: () -> Unit, sample: (Int) -> Double): Novelty {
         val n = count / 80 + 1
         val bands = Array(3) { DoubleArray(n) }
         val bass = DoubleArray(n)
@@ -111,6 +112,72 @@ internal object BeatSync {
         val scale = doubleArrayOf(1.0, .85, .8)
         for (i in bands.indices) scale[i] /= max(1e-6, percentile(bands[i], .95))
         val on = DoubleArray(n) { bands[0][it]*scale[0]+bands[1][it]*scale[1]+bands[2][it]*scale[2] }
+        return Novelty(on, bass)
+    }
+
+    fun pulse(count: Int, checkpoint: () -> Unit, sample: (Int) -> Double): Pulse? =
+        cuePulse(count, checkpoint, null, sample)
+
+    /** Prefer a credible model grid. Reuse the existing onset and bass analysis to refine
+     * exact cue timing. An empty, invalid or unsupported grid uses the original DSP path. */
+    fun cuePulse(count: Int, checkpoint: () -> Unit, peaks: List<Small0Peak>?,
+                 sample: (Int) -> Double): Pulse? {
+        if (count < 4 * 16000) return null
+        require(count <= 600 * 16000)
+        val envelope = novelty(count, checkpoint, sample)
+        return peaks?.let { refineSmall0(it, envelope.on, envelope.bass) } ?: dsp(envelope, checkpoint)
+    }
+
+    internal fun refineSmall0(peaks: List<Small0Peak>, on: DoubleArray, bass: DoubleArray): Pulse? {
+        if (peaks.size < 4 || peaks.size > on.size / 10 || bass.size != on.size ||
+            peaks.any { it.frame !in 0..on.lastIndex / 4 || it.beat !in .5f..1f || it.downbeat !in 0f..1f }) return null
+        val intervals = peaks.zipWithNext { a, b -> (b.frame - a.frame) / 50.0 }.toDoubleArray()
+        if (intervals.any { it !in .12..2.0 }) return null
+        val period = percentile(intervals, .5)
+        val hitFloor = percentile(on, .75)
+        val ref = maxOf(percentile(on, .95), (on.maxOrNull() ?: 0.0) * .05)
+        if (ref <= 1e-9) return null
+        val bassRef = maxOf(1e-9, percentile(bass, .85))
+        fun snap(center: Int): Int {
+            val k = center.coerceIn(on.indices)
+            val range = maxOf(0, k-6)..minOf(on.lastIndex, k+6)
+            val peak = range.maxBy { on[it] }
+            // With no clear local evidence keep the model position.
+            return if (on[peak] >= maxOf(1e-9, hitFloor) && on[peak] > on[k]*1.08) peak else k
+        }
+        fun low(a: Double, b: Double): Double {
+            val start = (a * 200).roundToInt().coerceIn(0, bass.size)
+            val end = (b * 200).roundToInt().coerceIn(start, bass.size)
+            var sum = 0.0
+            for (i in start until end) sum += bass[i]
+            return sum / maxOf(1, end-start) / bassRef
+        }
+        val cues = mutableListOf<Cue>()
+        for ((index, peak) in peaks.withIndex()) {
+            val k = snap(peak.frame * 4)
+            val sec = k / 200.0
+            val downbeat = peak.downbeat > .5f
+            val pre = if (downbeat) low(sec-4*period, sec) else 0.0
+            val post = if (downbeat) low(sec, sec+3*period) else 0.0
+            val kind = when {
+                downbeat && sec >= 2 * period && post > .68 && pre < .55 && post-pre > .4 -> "drop"
+                downbeat || on[k] >= ref -> "strong"
+                else -> "beat"
+            }
+            val weight = (.6 * peak.beat + .4 * on[k] / ref).coerceIn(.2, 1.6)
+            cues += Cue(sec, kind, weight, if (downbeat) 1 else 0, peak.beat, peak.downbeat)
+            val next = peaks.getOrNull(index+1) ?: continue
+            val half = snap((peak.frame + next.frame) * 2)
+            if (abs(half-k) >= 12 && abs(half-next.frame*4) >= 12 && on[half] >= maxOf(1e-9, ref*.5)) {
+                cues += Cue(half / 200.0, "accent", (on[half] / ref).coerceAtMost(1.6), 0)
+            }
+        }
+        return Pulse(60 / period, peaks.map { it.beat }.average(), cues.sortedBy { it.sec })
+    }
+
+    private fun dsp(envelope: Novelty, checkpoint: () -> Unit): Pulse? {
+        val (on, bass) = envelope
+        val n = on.size
         val mean = on.average()
         val z = DoubleArray(n) { on[it]-mean }
         val ac = DoubleArray(2262) { lag ->

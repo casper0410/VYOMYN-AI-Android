@@ -37,7 +37,7 @@ internal object GhostMix {
     }
 
     fun arrange(song: StereoBus, frames: Int, targets: List<BeatSync.Target>, check: () -> Unit,
-                rhythm: (List<BeatSync.Cue>) -> Unit = {}): BeatSync.Warp? {
+                peaks: List<Small0Peak>? = null, rhythm: (List<BeatSync.Cue>) -> Unit = {}): BeatSync.Warp? {
         if (song.frames > 600*RATE || frames > 600*RATE) return null
         val p = power(song,RATE/4,false,check)
         val threshold = BeatSync.percentile(p,.70)*10.0.pow(-1.6)
@@ -49,7 +49,8 @@ internal object GhostMix {
             val t = it-24
             (if (t == 0) .31 else sin(.31*PI*t)/(PI*t))*(.5+.5*cos(PI*t/24))
         }
-        val pulse = BeatSync.pulse(song.frames/3,check) { i ->
+        val activePeaks = peaks?.filter { it.frame / 50.0 < length }
+        val pulse = BeatSync.cuePulse(song.frames/3,check,activePeaks) { i ->
             var sum = 0.0
             for (j in fir.indices) sum += fir[j]*song.mono(i*3+j-24)
             sum
