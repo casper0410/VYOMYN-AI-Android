@@ -189,6 +189,9 @@ class ProStudioViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     private var playbackTickerJob: Job? = null
+    private var projectLoadJob: Job? = null
+    private var mediaVisualsJob: Job? = null
+    private val loadGate = ProjectLoadGate()
 
     init {
         // Observe live user preferences (snap & autosave toggles — Audit G4)
@@ -248,31 +251,56 @@ class ProStudioViewModel(
     private var ghostPreview: com.vyomyn.ai.ghost.edit.MontageService.Preview? = null
 
     fun openProject(projectId: String) {
+        val ticket = loadGate.begin(projectId)
+        projectLoadJob?.cancel()
+        mediaVisualsJob?.cancel()
         savedStateHandle[KEY_PROJECT_ID] = projectId
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, statusNotice = null) }
-            history.clear()
-            val doc = container.projectRepository.loadProjectDocument(projectId)
-            if (doc == null) {
-                _uiState.update { it.copy(isLoading = false, statusNotice = "Project could not be loaded.") }
-                return@launch
-            }
-            previewController.release()
-            ghostPreview?.delete()
-            ghostPreview = null
-            if (doc.montagePlan?.revision == doc.revision) {
-                try {
+        stopPlaybackTicker()
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
+        container.resourcePolicyManager.releaseRefreshLease(LEASE_SCRUB)
+        previewController.release()
+        previewController.setMontageAudio(null)
+        ghostPreview?.delete()
+        ghostPreview = null
+        history.clear()
+        // Clear the old project synchronously, before any suspend point.
+        _uiState.update { it.copy(isLoading = true, document = null, statusNotice = null,
+            isPlaying = false, playheadUs = 0, activeSelection = null,
+            selectedVideoClipId = null, selectedAudioClipId = null,
+            selectedTextOverlayId = null, selectedImageOverlayId = null,
+            activeProxyAssetIds = emptySet(), thumbnailsByAssetId = emptyMap(),
+            waveformsByAssetId = emptyMap(), canUndo = false, canRedo = false) }
+        projectLoadJob = viewModelScope.launch {
+            var prepared: com.vyomyn.ai.ghost.edit.MontageService.Preview? = null
+            try {
+                val doc = container.projectRepository.loadProjectDocument(projectId)
+                    ?: error("Project could not be loaded.")
+                if (!loadGate.accepts(ticket)) return@launch
+                check(doc.id == projectId) { "Loaded project identity mismatch." }
+                if (doc.montagePlan?.revision == doc.revision) {
                     container.montageService.resolve(doc)
-                    ghostPreview = container.montageService.previewMix(doc)
-                    previewController.setMontageAudio(ghostPreview?.file,ghostPreview?.effect)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    _uiState.update { it.copy(isLoading=false,statusNotice=e.message ?: "Cannot prepare GHOST preview") }
-                    return@launch
+                    if (!loadGate.accepts(ticket)) return@launch
+                    prepared = container.montageService.previewMix(doc)
+                    if (!loadGate.accepts(ticket)) return@launch
                 }
+                ghostPreview = prepared
+                previewController.setMontageAudio(prepared?.file, prepared?.effect)
+                prepared = null
+                applyLoadedDocument(doc)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (loadGate.accepts(ticket)) {
+                    previewController.release()
+                    previewController.setMontageAudio(null)
+                    ghostPreview?.delete()
+                    ghostPreview = null
+                    _uiState.update { it.copy(isLoading = false, document = null,
+                        statusNotice = e.message ?: "Project could not be opened.") }
+                }
+            } finally {
+                prepared?.delete()
             }
-            applyLoadedDocument(doc)
         }
     }
 
@@ -356,10 +384,14 @@ class ProStudioViewModel(
     private fun loadMediaVisualsAsync(doc: ProjectDocument) {
         val policy = container.resourcePolicyManager.policy.value
         if (!policy.allowSpeculativeThumbnails) return
-        viewModelScope.launch {
+        mediaVisualsJob?.cancel()
+        val ticket = loadGate.current ?: return
+        mediaVisualsJob = viewModelScope.launch {
             doc.assets.filter { !it.isMissing }.take(MAX_UI_THUMBS).forEach { asset ->
+                if (!loadGate.accepts(ticket)) return@launch
                 if (asset.kind == MediaAssetKind.VIDEO || asset.kind == MediaAssetKind.IMAGE) {
                     val bmp = container.mediaImportManager.getScaledThumbnail(asset)
+                    if (!loadGate.accepts(ticket)) return@launch
                     if (bmp != null) {
                         _uiState.update { s ->
                             val nextMap = (s.thumbnailsByAssetId + (asset.id to bmp))
@@ -370,6 +402,7 @@ class ProStudioViewModel(
                 }
                 if (asset.hasAudio || asset.kind == MediaAssetKind.AUDIO) {
                     val peaks = container.mediaImportManager.extractAudioWaveformPeaks(asset, bucketCount = 48)
+                    if (!loadGate.accepts(ticket)) return@launch
                     _uiState.update { s ->
                         s.copy(waveformsByAssetId = s.waveformsByAssetId + (asset.id to peaks))
                     }
@@ -1139,7 +1172,9 @@ class ProStudioViewModel(
     }
 
     fun startExport() {
+        if (_uiState.value.isLoading) return
         val doc = _uiState.value.document ?: return
+        if (loadGate.current?.projectId != doc.id) return
         stopPlaybackTicker()
         previewController.setPlaying(false)
         container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
@@ -1176,6 +1211,9 @@ class ProStudioViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        loadGate.invalidate()
+        projectLoadJob?.cancel()
+        mediaVisualsJob?.cancel()
         stopPlaybackTicker()
         container.resourcePolicyManager.releaseRefreshLease(LEASE_PLAYBACK)
         container.resourcePolicyManager.releaseRefreshLease(LEASE_SCRUB)
