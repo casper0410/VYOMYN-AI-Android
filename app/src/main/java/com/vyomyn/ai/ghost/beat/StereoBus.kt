@@ -68,19 +68,99 @@ internal class Wsola {
         }
     }
 
-    fun write(input: StereoBus, out: File, frames: Int, warp: BeatSync.Warp?, check: () -> Unit) {
+    private val ramp = DoubleArray(h) { .5-.5*cos(PI*it/h) }
+
+    /** One source frame per hop. Render and timing verification share these offsets. */
+    fun offsets(input: StereoBus, frames: Int, warp: BeatSync.Warp?, check: () -> Unit): IntArray? {
+        if (warp == null) return null
+        var previous = -1
+        return IntArray((frames + h - 1) / h) { i ->
+            check()
+            val want = warp.sourceFrame(i * h)
+            val current = if (previous >= 0) match(input, previous, want) else want
+            previous = current
+            current
+        }
+    }
+
+    /** Map source cues through the same sample placement as the PCM writer. Withhold
+     * cues whose source samples are skipped, faint, or audibly repeated by an overlap. */
+    fun mapCues(input: StereoBus, frames: Int, offsets: IntArray?, cues: List<BeatSync.Cue>,
+                check: () -> Unit): List<BeatSync.Cue> {
+        val ordered = cues.sortedBy { it.sec }
+        if (ordered.isEmpty()) return emptyList()
+        val positions = IntArray(ordered.size) { (ordered[it].sec * 48000).roundToInt() }
+        if (offsets == null) {
+            val overlap = min(12000, input.frames / 4)
+            val stride = input.frames - overlap
+            if (stride <= 0) return emptyList()
+            return buildList {
+                for (base in 0 until frames step stride) {
+                    check()
+                    for ((i, cue) in ordered.withIndex()) {
+                        val source = positions[i]
+                        if (base + source >= frames || source !in 0 until input.frames) continue
+                        if (frames > input.frames &&
+                            ((base > 0 && source < overlap) || (source >= stride && base + stride < frames))) continue
+                        add(cue.copy(sec = (base + source) / 48000.0))
+                    }
+                    if (frames <= input.frames) break
+                }
+            }
+        }
+        val strongest = DoubleArray(ordered.size)
+        val first = IntArray(ordered.size) { Int.MAX_VALUE }
+        val last = IntArray(ordered.size) { -1 }
+        val output = IntArray(ordered.size)
+        for ((hop, current) in offsets.withIndex()) {
+            check()
+            val start = hop * h
+            val size = min(h, frames - start)
+            val previous = offsets.getOrElse(hop - 1) { -1 }
+            fun trace(source: Int, gain: (Int) -> Double) {
+                var i = positions.binarySearch(source).let { if (it < 0) -it - 1 else it }
+                while (i > 0 && positions[i - 1] >= source) i--
+                while (i < positions.size && positions[i] < source + size) {
+                    val offset = positions[i] - source
+                    if (offset >= 0) {
+                        val weight = gain(offset)
+                        val at = start + offset
+                        if (weight >= .25) {
+                            first[i] = min(first[i], at)
+                            last[i] = max(last[i], at)
+                        }
+                        if (weight > strongest[i]) {
+                            strongest[i] = weight
+                            output[i] = at
+                        }
+                    }
+                    i++
+                }
+            }
+            trace(current) { if (previous < 0) 1.0 else ramp[it] }
+            if (previous >= 0) trace(previous + h) { 1 - ramp[it] }
+        }
+        return ordered.mapIndexedNotNull { i, cue ->
+            if (strongest[i] < .5 || last[i] - first[i] > 240) null
+            else cue.copy(sec = output[i] / 48000.0)
+        }.sortedBy { it.sec }
+    }
+
+    fun write(input: StereoBus, out: File, frames: Int, warp: BeatSync.Warp?, check: () -> Unit) =
+        writeScheduled(input, out, frames, offsets(input, frames, warp, check), check)
+
+    fun writeScheduled(input: StereoBus, out: File, frames: Int, offsets: IntArray?, check: () -> Unit) {
         val buf = ByteBuffer.allocate(h*8).order(ByteOrder.LITTLE_ENDIAN)
-        val ramp = DoubleArray(h) { .5-.5*cos(PI*it/h) }
-        var prev = -1
         val overlap = min(12000,input.frames/4)
         out.outputStream().buffered().use { stream ->
             for (start in 0 until frames step h) {
                 check()
+                val hop = start / h
+                val j = offsets?.get(hop) ?: start
+                val prev = offsets?.getOrElse(hop - 1) { -1 } ?: -1
                 buf.clear()
-                val want = warp?.sourceFrame(start) ?: start
-                val j = if (warp != null && prev >= 0) match(input,prev,want) else want
-                for (i in 0 until min(h,frames-start)) for (ch in 0..1) {
-                    val x = if (warp != null) {
+                for (i in 0 until min(h, frames - start)) for (ch in 0..1) {
+                    val x = if (offsets != null) {
                         if (prev < 0) input.at(j+i,ch)
                         else input.at(j+i,ch)*ramp[i] + input.at(prev+h+i,ch)*(1-ramp[i])
                     } else {
@@ -97,7 +177,6 @@ internal class Wsola {
                     buf.putFloat(x.toFloat())
                 }
                 stream.write(buf.array(),0,buf.position())
-                prev = j
             }
         }
     }

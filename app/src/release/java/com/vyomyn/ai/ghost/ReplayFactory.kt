@@ -15,4 +15,5 @@ internal fun verifyReplay(scan: com.vyomyn.ai.ghost.api.ReplayEvidence): Unit =
 @Suppress("UNUSED_PARAMETER")
 internal fun detectSniperImpacts(context: Context, video: com.vyomyn.ai.domain.model.MediaAssetRef,
                                  plan: com.vyomyn.ai.ghost.edit.MontagePlan, presentation: LongArray,
+                                 excludedCounters: List<com.vyomyn.ai.ghost.api.CounterChange>,
                                  check: () -> Unit): List<com.vyomyn.ai.ghost.sniper.SniperImpact> = emptyList()

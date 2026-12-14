@@ -1,6 +1,7 @@
 package com.vyomyn.ai.ghost.sniper
 
 import com.vyomyn.ai.ghost.beat.BeatSync
+import com.vyomyn.ai.ghost.api.ownedAt
 import com.vyomyn.ai.ghost.edit.MontagePlan
 import com.vyomyn.ai.ghost.edit.MontageSpan
 import kotlin.math.abs
@@ -61,7 +62,7 @@ data class SniperAlignment(
 internal object SniperSync {
     private const val MAX_SHIFT = 540_000L // 90 ms, at the original playback rate
     private const val MAX_ERROR = 300_000L // 50 ms for reporting the chosen cue
-    private const val WEAK_ERROR = 120_000L // 20 ms for an ordinary beat
+    private const val WEAK_ERROR = 210_000L // 35 ms for an ordinary beat
     private val digest = Regex("[a-f0-9]{64}")
 
     fun validateRequest(plan: MontagePlan, pts: LongArray?, request: SniperRequest) {
@@ -83,7 +84,7 @@ internal object SniperSync {
         }
     }
 
-    fun targets(base: MontagePlan, impacts: List<SniperImpact>): List<BeatSync.Target> {
+    fun targets(base: MontagePlan, impacts: List<SniperImpact>, includeProxies: Boolean = true): List<BeatSync.Target> {
         val verified = impacts.associateBy { it.eventId }
         val candidates = base.candidates.associateBy { it.id }
         var cursor = 0L
@@ -95,8 +96,10 @@ internal object SniperSync {
                     if (!event.reviewRequired) {
                         val impact = verified[id]
                         // A proxy may inform music selection but receives the lower cut reward.
-                        add(BeatSync.Target(cursor + (impact?.sourceTick ?: event.firstChangedTick) - span.start,
-                            impact != null))
+                        if (impact != null || includeProxies) {
+                            add(BeatSync.Target(cursor + (impact?.sourceTick ?: event.firstChangedTick) - span.start,
+                                impact != null))
+                        }
                     }
                 }
                 cursor += span.endExclusive - span.start
@@ -105,8 +108,8 @@ internal object SniperSync {
     }
 
     private data class Cue(val tick: Long, val kind: String, val strength: Double) {
-        fun score(tick: Long): Double {
-            val error = abs(this.tick - tick)
+        fun score(tick: Long, uncertainty: Long): Double {
+            val error = abs(this.tick - tick) + uncertainty
             val limit = if (kind == "beat") WEAK_ERROR else MAX_ERROR
             return if (error >= limit) 0.0 else strength * (1 - error.toDouble() / limit)
         }
@@ -118,7 +121,6 @@ internal object SniperSync {
         val priority = when (it.kind) {
             "drop" -> 1.35
             "strong" -> 1.15
-            "accent" -> 1.0
             "beat" -> .85
             else -> return@mapNotNull null
         }
@@ -133,9 +135,46 @@ internal object SniperSync {
         val left = span.start + shift
         val right = span.endExclusive + shift
         if (left < priorEnd || right > (base.spans.getOrNull(index + 1)?.start ?: base.sourceEnd)) return false
+        val owned = base.ownedPovRanges
+        if (owned != null && owned.ownedAt(left)?.let { right <= it.endExclusive } != true) return false
         return base.candidates.filter { it.id in span.eventIds }.all {
             left <= it.protectStartTick && right >= minOf(base.sourceEnd, it.protectEndExclusiveTick)
         } && impacts.all { left <= it.sourceTick - it.uncertaintyTicks && right > it.sourceTick + it.uncertaintyTicks }
+    }
+
+    private fun match(music: List<Cue>, tick: Long, uncertainty: Long): Cue? =
+        music.maxByOrNull { it.score(tick, uncertainty) }?.takeIf { it.score(tick, uncertainty) > 0 }
+
+    private fun align(base: MontagePlan, impacts: List<SniperImpact>, shifts: List<Long>,
+                      music: List<Cue>): List<SniperAlignment> {
+        val candidates = base.candidates.associateBy { it.id }
+        val verified = impacts.associateBy { it.eventId }
+        var cursor = 0L
+        val rows = buildList {
+            for ((i, span) in base.spans.withIndex()) {
+                val end = cursor + span.endExclusive - span.start
+                val localMusic = music.filter { it.tick in cursor until end }
+                for (id in span.eventIds) {
+                    val event = candidates.getValue(id)
+                    if (event.reviewRequired) continue
+                    val impact = verified[id]
+                    val sourceTick = impact?.sourceTick ?: event.firstChangedTick
+                    val outputTick = cursor + sourceTick - span.start - shifts[i]
+                    val cue = impact?.let { match(localMusic, outputTick, it.uncertaintyTicks) }
+                    add(SniperAlignment(id, if (impact != null) SniperAnchor.SHOT_IMPACT else SniperAnchor.COUNTER_PROXY,
+                        sourceTick, outputTick, impact?.uncertaintyTicks, cue?.tick, cue?.kind))
+                }
+                cursor = end
+            }
+        }
+        val uses = rows.mapNotNull { it.cueTick }.groupingBy { it }.eachCount()
+        return rows.map { if (uses[it.cueTick] == 1) it else it.copy(cueTick = null, cueKind = null) }
+    }
+
+    fun verifyCues(base: MontagePlan, plan: SniperSyncPlan, rendered: List<BeatSync.Cue>) {
+        require(plan.alignments == align(base, plan.impacts, plan.shifts, cues(rendered))) {
+            "Sniper beat placement changed during rendering."
+        }
     }
 
     fun compile(base: MontagePlan, pts: LongArray, request: SniperRequest, musicId: String,
@@ -143,8 +182,6 @@ internal object SniperSync {
         validateRequest(base, pts, request)
         require(musicId.isNotBlank() && pcmSha256.matches(digest))
         val music = cues(mappedCues)
-        val candidates = base.candidates.associateBy { it.id }
-        val alignments = mutableListOf<SniperAlignment>()
         var priorEnd = 0L
         var cursor = 0L
         val shifts = base.spans.mapIndexed { index, span ->
@@ -152,18 +189,14 @@ internal object SniperSync {
             val duration = span.endExclusive - span.start
             val localMusic = music.filter { it.tick in cursor until cursor + duration }
             val impacts = request.impacts.filter { it.eventId in span.eventIds }
-            fun match(sourceTick: Long, shift: Long): Cue? {
-                val tick = cursor + sourceTick - span.start - shift
-                return localMusic.filter { abs(it.tick - tick) < MAX_ERROR }
-                    .maxByOrNull { it.score(tick) }?.takeIf { it.score(tick) > 0 }
+            fun score(shift: Long): Double {
+                val matches = impacts.mapNotNull { impact ->
+                    val tick = cursor + impact.sourceTick - span.start - shift
+                    match(localMusic, tick, impact.uncertaintyTicks)?.let { it.tick to it.score(tick, impact.uncertaintyTicks) }
+                }
+                return matches.groupBy { it.first }.values.sumOf { it.singleOrNull()?.second ?: 0.0 } -
+                    .12 * abs(shift) / MAX_SHIFT
             }
-            fun score(shift: Long): Double = impacts.sumOf { impact ->
-                // The full uncertainty bracket should stay close to the cue.
-                val t = cursor + impact.sourceTick - span.start - shift
-                match(impact.sourceTick, shift)?.let { cue ->
-                    minOf(cue.score(t - impact.uncertaintyTicks), cue.score(t + impact.uncertaintyTicks))
-                } ?: 0.0
-            } - .12 * abs(shift) / MAX_SHIFT
             val handles = request.handles[index]
             var shift = 0L
             var best = score(0)
@@ -181,25 +214,17 @@ internal object SniperSync {
                     }
                 }
             }
-            for (id in span.eventIds) {
-                val event = candidates.getValue(id)
-                if (event.reviewRequired) continue
-                val impact = impacts.firstOrNull { it.eventId == id }
-                val sourceTick = impact?.sourceTick ?: event.firstChangedTick
-                val cue = match(sourceTick, shift)
-                alignments += SniperAlignment(id, if (impact != null) SniperAnchor.SHOT_IMPACT else SniperAnchor.COUNTER_PROXY,
-                    sourceTick, cursor + sourceTick - span.start - shift, impact?.uncertaintyTicks, cue?.tick, cue?.kind)
-            }
             priorEnd = span.endExclusive + shift
             cursor += duration
             shift
         }
         return SniperSyncPlan(base.revision, base.sourceSha256, base.evidenceSha256, musicId, pcmSha256,
-            request.impacts.toList(), request.handles.toSortedMap(), base.spans.toList(), shifts, alignments.toList())
+            request.impacts.toList(), request.handles.toSortedMap(), base.spans.toList(), shifts,
+            align(base, request.impacts, shifts, music), version = 2)
     }
 
     fun apply(base: MontagePlan, pts: LongArray?, plan: SniperSyncPlan): MontagePlan {
-        require(plan.version == 1 && plan.revision == base.revision && plan.originalSpans == base.spans &&
+        require(plan.version in 1..2 && plan.revision == base.revision && plan.originalSpans == base.spans &&
             plan.shifts.size == base.spans.size && plan.pcmSha256.matches(digest))
         require(plan.sourceSha256 == base.sourceSha256 && plan.evidenceSha256 == base.evidenceSha256)
         val request = SniperRequest(plan.sourceSha256, plan.evidenceSha256, plan.impacts, plan.handles)

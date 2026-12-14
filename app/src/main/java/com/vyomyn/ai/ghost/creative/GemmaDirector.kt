@@ -109,7 +109,7 @@ internal class GemmaDirector(private val context: Context) {
 
     suspend fun choose(doc: ProjectDocument, candidates: Direction.Plan, check: () -> Unit): GemmaSelection? {
         val plan = requireNotNull(doc.montagePlan)
-        if (doc.sniperSync != null || !installed()) return null
+        if (doc.sniperSync?.version == 1 || !installed()) return null
         val joins = candidates.joins.take(48)
         val accents = candidates.accents.take(64 - joins.size)
         val options = joins.map { "pan at ${it.us / 1000}ms" } +

@@ -83,7 +83,7 @@ private class AndroidReplayAnalyzer(
             require((povRegion == null) == (povTimeUs == null))
             if (povRegion != null) decoder.lockPov(povRegion, requireNotNull(povTimeUs))
             val result = CounterNet(context.assets).use { model ->
-                scan(decoder, model, source, adaptive, start, progress)
+                scan(decoder, model, source, adaptive, povRegion != null, start, progress)
             }
             progress("Verifying source", Float.NaN)
             check(hash(asset, ::checkpoint) == source) { "Recording changed during analysis" }
@@ -101,7 +101,7 @@ private class AndroidReplayAnalyzer(
     }
 
     private fun scan(
-        decoder: ReplayDecoder, model: CounterNet, source: String, adaptive: Boolean, start: Long,
+        decoder: ReplayDecoder, model: CounterNet, source: String, adaptive: Boolean, povLocked: Boolean, start: Long,
         progress: (String, Float) -> Unit
     ): ReplayEvidence {
         val sampler = BaselineSampler()
@@ -123,7 +123,19 @@ private class AndroidReplayAnalyzer(
             return CounterObservation(frame, us, ticks(us), ratio, hit?.first, hit?.second, window = window, povOwned = sample.owned)
         }
         val baselineStart = SystemClock.elapsedRealtime()
-        decoder.decodeOwned { us, read ->
+        val ownedRanges = if (povLocked) mutableListOf<PovRange>() else null
+        var ownedStart: Long? = null
+        val recordOwnership = ownedRanges?.let { ranges ->
+            { us: Long, owned: Boolean ->
+                val from = ownedStart
+                if (owned && from == null) ownedStart = ticks(us)
+                if (!owned && from != null) {
+                    ranges += PovRange(from, ticks(us))
+                    ownedStart = null
+                }
+            }
+        }
+        decoder.decodeOwned(onOwnership = recordOwnership) { us, read ->
             val index = times.size
             times += us
             if (index % 60 == 0) {
@@ -136,9 +148,10 @@ private class AndroidReplayAnalyzer(
                 if (sample.owned != null || sampler.fresh(sample.rgb)) rows += observe(index, us, sample, null)
             }
         }
+        ownedStart?.let { checkNotNull(ownedRanges).add(PovRange(it, ticks(decoder.durationUs))) }
         val pts = times.toLongArray()
-        val timeline = CounterTimeline(source, pts, decoder.durationUs)
-        val baseline = correct(rows)
+        val timeline = CounterTimeline(source, pts, decoder.durationUs, ownedRanges)
+        val baseline = correct(rows, ownedRanges)
         val candidates = timeline.baseline(baseline)
         val windows = windows(baseline, ticks(decoder.durationUs))
         val dense = mutableListOf<CounterObservation>()
@@ -149,7 +162,11 @@ private class AndroidReplayAnalyzer(
                 if (ticks(us) >= window.start) {
                     val frame = pts.binarySearch(us)
                     check(frame >= 0) { "Dense frame absent from baseline clock" }
-                    dense += observe(frame, us, read(), index + 1)
+                    val sample = read()
+                    check(ownedRanges == null || sample.owned == (ownedRanges.ownedAt(ticks(us)) != null)) {
+                        "Player POV differs between decoder passes"
+                    }
+                    dense += observe(frame, us, sample, index + 1)
                 }
             }
         }
@@ -163,7 +180,7 @@ private class AndroidReplayAnalyzer(
             }, issues, ReplayDiagnostics(
                 decoder.name, decoder.hardware, "BT.601 limited SDR", sampler.duplicates, calls,
                 inferenceNs / 1_000_000, adaptiveStart - baselineStart, end - adaptiveStart, end - start
-            )
+            ), ownedPovRanges = ownedRanges
         )
     }
 
@@ -190,18 +207,32 @@ private class AndroidReplayAnalyzer(
 internal fun verifyReplay(scan: ReplayEvidence) {
     require(scan.modelSha256 == CounterNet.SHA && scan.adaptiveEnabled)
     require((scan.povRegion == null) == (scan.povTimeUs == null))
+    require((scan.povRegion == null) == (scan.ownedPovRanges == null)) {
+        "Reanalyze the locked recording for complete player POV coverage."
+    }
+    scan.ownedPovRanges?.let { ranges ->
+        val frameTicks = LongArray(scan.framePtsUs.size) { ticks(scan.framePtsUs[it]) }
+        var lastEnd = -1L
+        for (range in ranges) {
+            require(range.start > lastEnd && range.endExclusive > range.start &&
+                frameTicks.binarySearch(range.start) >= 0 &&
+                (range.endExclusive == ticks(scan.durationUs) || frameTicks.binarySearch(range.endExclusive) >= 0))
+            lastEnd = range.endExclusive
+        }
+    }
     for (rows in listOf(scan.baseline, scan.dense)) {
         var previous = -1
         for (r in rows) {
             require(r.frame > previous && scan.framePtsUs[r.frame] == r.ptsUs && ticks(r.ptsUs) == r.tick)
             require((r.povOwned == null) == (scan.povRegion == null))
             require(r.povOwned != false || (r.raw == null && r.corrected == null))
+            require(scan.ownedPovRanges == null || r.povOwned == (scan.ownedPovRanges.ownedAt(r.tick) != null))
             previous = r.frame
         }
     }
-    require(correct(scan.baseline.map { it.copy(corrected = it.raw) }) == scan.baseline)
+    require(correct(scan.baseline.map { it.copy(corrected = it.raw) }, scan.ownedPovRanges) == scan.baseline)
     require(windows(scan.baseline, ticks(scan.durationUs)) == scan.windows)
-    val timeline = CounterTimeline(scan.sourceSha256, scan.framePtsUs, scan.durationUs)
+    val timeline = CounterTimeline(scan.sourceSha256, scan.framePtsUs, scan.durationUs, scan.ownedPovRanges)
     val (events, issues) = timeline.recover(timeline.baseline(scan.baseline), scan.windows, scan.dense)
     require(issues == scan.issues && events.mapIndexed { i, event ->
         event.copy(id = "${scan.sourceSha256}:${i + 1}")

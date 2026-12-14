@@ -95,6 +95,8 @@ internal class ReplayDecoder(
         private set
 
     private var rotation = 0
+    var colorRange = -1
+        private set
     private var pov: PovGuard? = null
     private var nameRegion: HudRegion? = null
     private var nameCrop: ReplayCrop? = null
@@ -131,6 +133,7 @@ internal class ReplayDecoder(
             "Only AVC and HEVC replays are supported"
         }
         val sourceRotation = format.getInteger(MediaFormat.KEY_ROTATION, 0)
+        colorRange = format.getInteger(MediaFormat.KEY_COLOR_RANGE, -1)
         require(sourceRotation in listOf(0, 90, 180, 270))
         if (counterLayout) {
             val standard = format.getInteger(MediaFormat.KEY_COLOR_STANDARD, -1)
@@ -179,18 +182,24 @@ internal class ReplayDecoder(
     fun decode(fromUs: Long = 0, throughUs: Long? = null, onFrame: (Long, () -> ByteArray) -> Unit) =
         decodeOwned(fromUs, throughUs) { time, read -> onFrame(time) { read().rgb } }
 
-    fun decodeOwned(fromUs: Long = 0, throughUs: Long? = null, onFrame: (Long, () -> Sample) -> Unit) {
+    fun decodeOwned(fromUs: Long = 0, throughUs: Long? = null,
+                    onOwnership: ((Long, Boolean) -> Unit)? = null, onFrame: (Long, () -> Sample) -> Unit) {
         decodeFrames(fromUs, throughUs, counterLayout = true) { time, image, displayRotation ->
-            onFrame(time) {
-                image.read {
-                    if (counterRegion != null) {
-                        val rect = it.cropRect
-                        if (rect.width() != crop.width || rect.height() != crop.height) {
-                            crop = ReplayCrop(rect.width(), rect.height(), displayRotation, counterRegion)
-                        }
+            fun sample(frame: Image, owned: Boolean?): Sample {
+                if (counterRegion != null) {
+                    val rect = frame.cropRect
+                    if (rect.width() != crop.width || rect.height() != crop.height) {
+                        crop = ReplayCrop(rect.width(), rect.height(), displayRotation, counterRegion)
                     }
-                    Sample(crop.extract(it), ownership(it, displayRotation))
                 }
+                return Sample(crop.extract(frame), owned)
+            }
+            if (onOwnership == null) {
+                onFrame(time) { image.read { sample(it, ownership(it, displayRotation)) } }
+            } else image.read {
+                val owned = checkNotNull(ownership(it, displayRotation))
+                onOwnership(time, owned)
+                onFrame(time) { sample(it, owned) }
             }
         }
     }

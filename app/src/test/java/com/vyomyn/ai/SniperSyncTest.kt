@@ -2,6 +2,7 @@ package com.vyomyn.ai
 
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.CounterChange
+import com.vyomyn.ai.ghost.api.PovRange
 import com.vyomyn.ai.ghost.beat.BeatSync
 import com.vyomyn.ai.ghost.edit.EditNet
 import com.vyomyn.ai.ghost.edit.MontagePlan
@@ -77,7 +78,7 @@ class SniperSyncTest {
     }
 
     @Test fun takesTheBetterCueOnlyWhenShiftCanPreserveBothFrameEdges() {
-        val accent = drop.copy(sec = 1.04, kind = "accent")
+        val accent = drop.copy(sec = 1.04, kind = "strong")
         val onBeat = drop.copy(sec = 1.0, kind = "beat")
         assertEquals(-frame, compile(listOf(accent, onBeat)).shifts.first())
         assertEquals(frame, compile(listOf(accent, drop, onBeat)).shifts.first())
@@ -86,6 +87,22 @@ class SniperSyncTest {
         val nearTail = event.copy(protectEndExclusiveTick = 4 * second - 6)
         val tighter = plan.copy(candidates = listOf(nearTail, flagged))
         assertEquals(0L, compile(listOf(accent), base = tighter).shifts.first())
+    }
+
+    @Test fun aCueMustContainTheImpactUncertaintyAndExistOnTheRenderedClock() {
+        val uncertain = request.copy(impacts = listOf(impact.copy(uncertaintyTicks = 200_000)), handles = emptyMap())
+        assertNull(compile(listOf(drop.copy(sec = .975)), uncertain).alignments.single().cueTick)
+        val aligned = compile()
+        SniperSync.verifyCues(plan, aligned, listOf(drop))
+        assertThrows(IllegalArgumentException::class.java) {
+            SniperSync.verifyCues(plan, aligned, listOf(drop.copy(sec = .975)))
+        }
+        assertNull(compile(listOf(drop.copy(sec = 1.0, kind = "accent"))).alignments.single().cueTick)
+    }
+
+    @Test fun aLegalFrameSlipCannotExtendIntoUnownedFootage() {
+        val locked = plan.copy(ownedPovRanges = plan.spans.map { PovRange(it.start, it.endExclusive) })
+        assertEquals(listOf(0L, 0L), compile(base = locked).shifts)
     }
 
     @Test fun staleAndUnresolvedEvidenceFailsClosed() {

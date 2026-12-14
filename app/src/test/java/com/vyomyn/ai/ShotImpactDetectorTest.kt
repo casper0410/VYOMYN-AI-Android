@@ -79,6 +79,10 @@ class ShotImpactDetectorTest {
         val flagged = detect(plan(event("kill", 1230), event("flag", 1300, 1, true)), audio, vision)
         assertEquals("nearby-unresolved-counter", flagged.reason)
         assertTrue(flagged.impacts.isEmpty())
+        val retained = plan(event("kill", 1230))
+        val excluded = ShotImpactDetector.analyze(ShotImpactDetector.windows(retained).single(),
+            listOf(ShotTransient(ms(995), 12.0)), vision, retained, listOf(event("excluded", 1300, 1)))
+        assertEquals("nearby-unresolved-counter", excluded.reason)
     }
 
     @Test fun anAmbiguousLaterMarkerCannotBeDiscardedToMakeAnEarlierHitFit() {
@@ -98,6 +102,34 @@ class ShotImpactDetectorTest {
         assertTrue(detect(p, listOf(995), f.map { it.copy(flash = false, localMotion = false) }).impacts.isEmpty())
     }
 
+    @Test fun weakAudioRequiresTightlySpacedStrongVisualCorroboration() {
+        val p = plan(event("kill", 1230))
+        val w = ShotImpactDetector.windows(p).single()
+        val sound = listOf(ShotTransient(ms(995), 4.0, soft = true))
+        val vision = frames(emptySet(), setOf(990)).map {
+            if (it.tick == ms(1020)) it.copy(redMarker = 18.0) else it
+        }
+        assertEquals(ms(1020), ShotImpactDetector.analyze(w, sound, vision, p).impacts.single().sourceTick)
+        val weak = vision.map { if (it.redMarker > 0) it.copy(redMarker = 11.0) else it }
+        assertTrue(ShotImpactDetector.analyze(w, sound, weak, p).impacts.isEmpty())
+        val displaced = sound.map { it.copy(tick = ms(957)) }
+        assertTrue(ShotImpactDetector.analyze(w, displaced, vision, p).impacts.isEmpty())
+    }
+
+    @Test fun strongScopedRedMarkerAllowsDelayedLocalRecoilWithoutBridgingCuts() {
+        val p = plan(event("kill", 1230))
+        val v = frames(emptySet(), setOf(1010)).map {
+            if (it.tick == ms(1030)) it.copy(redMarker = 25.0) else it
+        }
+        assertEquals(ms(1030), detect(p, listOf(950), v).impacts.single().sourceTick)
+        assertTrue(detect(p, listOf(950), v.map {
+            if (it.tick == ms(1000)) it.copy(cut = true) else it
+        }).impacts.isEmpty())
+        assertTrue(detect(p, listOf(950), v.map {
+            if (it.redMarker > 0) it.copy(redMarker = 16.0) else it
+        }).impacts.isEmpty())
+    }
+
     @Test fun fourRedRidgesRequireChromaContrastAndRejectUniformRed() {
         val vision = ShotVision()
         val w = 960
@@ -110,6 +142,12 @@ class ShotImpactDetectorTest {
         assertTrue(hit.redMarker >= 10)
         val blank = vision.observe(ms(1010), w, h, redChroma = { _, _ -> 220 }) { _, _ -> 80 }
         assertEquals(0.0, blank.redMarker, 0.001)
+        val centered = vision.observe(ms(1020), 961, 433, redChroma = { x, y ->
+            val dx = kotlin.math.abs(x - 480)
+            val dy = kotlin.math.abs(y - 216)
+            if (dx == dy && dx in 7..18) 220 else 128
+        }) { _, _ -> 80 }
+        assertTrue(centered.redMarker >= 10)
     }
 
     @Test fun pcmTransientUsesPresentationTimeAndSuppressesGapArtifacts() {

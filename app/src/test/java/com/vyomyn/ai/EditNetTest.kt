@@ -45,6 +45,17 @@ class EditNetTest {
         assertEquals(1, EditNet.plan(pts, emptyList(), Context(locks = listOf(Window(h,3*h)))).size)
     }
 
+    @Test fun lockedRangesTrimBothWingsAndKeepSpectatorGapsOutOfMergedHighlights() {
+        val events = listOf(at(6), at(9))
+        val ranges = listOf(PovRange(4*h, 7*h), PovRange(8*h, 10*h))
+        assertEquals(listOf(MontageSpan(4*h, 7*h, listOf("e6")), MontageSpan(8*h, 10*h, listOf("e9"))),
+            EditNet.plan(pts, events, Context(ownedPovRanges = ranges)))
+        assertEquals(listOf(MontageSpan(2*h, 11*h, listOf("e6", "e9"))), EditNet.plan(pts, events))
+        assertThrows(IllegalArgumentException::class.java) {
+            EditNet.plan(pts, events, Context(ownedPovRanges = listOf(PovRange(4*h, 6*h))))
+        }
+    }
+
     @Test fun vfrRapidAndSimultaneous() {
         val vfr = longArrayOf(0, 3*h+1, 4*h+3, 6*h, 7*h-5, 7*h+7, 11*h)
         val events = listOf(at(6), at(6, "other"))

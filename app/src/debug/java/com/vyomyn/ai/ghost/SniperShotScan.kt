@@ -3,8 +3,10 @@ package com.vyomyn.ai.ghost
 import android.content.Context
 import android.graphics.ImageFormat
 import android.media.Image
+import android.media.MediaFormat
 import com.vyomyn.ai.domain.model.AudioClip
 import com.vyomyn.ai.domain.model.MediaAssetRef
+import com.vyomyn.ai.ghost.api.CounterChange
 import com.vyomyn.ai.ghost.edit.MontagePlan
 import com.vyomyn.ai.ghost.sniper.ShotAudio
 import com.vyomyn.ai.ghost.sniper.ShotImpactDetector
@@ -18,7 +20,8 @@ import kotlinx.coroutines.CancellationException
 
 /** Narrow, source-clock-only pass. Decoders run serially under the MontageService lease. */
 internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: MontagePlan,
-                                 presentation: LongArray, check: () -> Unit): List<SniperImpact> {
+                                 presentation: LongArray, excludedCounters: List<CounterChange>,
+                                 check: () -> Unit): List<SniperImpact> {
     if (!video.hasAudio) return emptyList()
     var decodeBudget = 90_000 * TICKS_PER_MS
     val decoder = ReplayDecoder(context, video, check)
@@ -37,7 +40,7 @@ internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: M
                 sourceStartUs = fromUs, sourceEndUs = throughUs + 1)
             VyomynMultiTrackAudioMixer.decode(context, video, audioClip, null, check,
                 observer = VyomynMultiTrackAudioMixer.PcmObserver(audio::accept))
-            val impulses = audio.transients()
+            val impulses = audio.transients().filter { it.tick in window.startTick..window.endTick }
             if (impulses.isEmpty()) continue
             val vision = ShotVision()
             val frames = mutableListOf<ShotVisualFrame>()
@@ -50,10 +53,10 @@ internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: M
                 }
                 require(frames.size < 2400) { "Sniper evidence window has too many decoded frames" }
                 cursor++
-                frames += observe(vision, tick, image, rotation)
+                frames += observe(vision, tick, image, rotation, decoder.colorRange)
             }
             if (cursor < presentation.lastIndex && presentation[cursor] <= window.endTick) continue
-            impacts += ShotImpactDetector.analyze(window, impulses, frames, plan).impacts
+            impacts += ShotImpactDetector.analyze(window, impulses, frames, plan, excludedCounters).impacts
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: IOException) {
@@ -67,7 +70,7 @@ internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: M
     return impacts
 }
 
-private fun observe(vision: ShotVision, tick: Long, image: Image, rotation: Int): ShotVisualFrame {
+private fun observe(vision: ShotVision, tick: Long, image: Image, rotation: Int, colorRange: Int): ShotVisualFrame {
     require(image.format == ImageFormat.YUV_420_888)
     val rect = image.cropRect
     val y = image.planes[0]
@@ -94,11 +97,14 @@ private fun observe(vision: ShotVision, tick: Long, image: Image, rotation: Int)
     }
     val dw = if (sideways) height else width
     val dh = if (sideways) width else height
-    return vision.observe(tick, dw, dh, redChroma = { x, row ->
+    val red: ((Int, Int) -> Int)? = if (colorRange == MediaFormat.COLOR_RANGE_LIMITED ||
+        colorRange == MediaFormat.COLOR_RANGE_FULL) { x, row ->
         val (sx, sy) = storage(x, row)
-        // Standard limited-range YUV to full-range Cr, centered at 128.
-        (128 + (chroma.read(sx / 2, sy / 2) - 128) * 255 / 224).coerceIn(0, 255)
-    }) { x, row ->
+        val value = chroma.read(sx / 2, sy / 2)
+        if (colorRange == MediaFormat.COLOR_RANGE_FULL) value
+        else (128 + (value - 128) * 255 / 224).coerceIn(0, 255)
+    } else null
+    return vision.observe(tick, dw, dh, redChroma = red) { x, row ->
         val (sx, sy) = storage(x, row)
         plane.read(sx, sy)
     }

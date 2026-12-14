@@ -2,7 +2,9 @@ package com.vyomyn.ai.ghost.edit
 
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.CounterChange
+import com.vyomyn.ai.ghost.api.PovRange
 import com.vyomyn.ai.ghost.api.ReplayEvidence
+import com.vyomyn.ai.ghost.api.ownedAt
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -13,7 +15,8 @@ data class MontagePlan(
     val assetId: String, val sourceSha256: String, val evidenceSha256: String,
     val modelSha256: String, val sourceEnd: Long, val revision: Long,
     val candidates: List<CounterChange>, val spans: List<MontageSpan>,
-    val policy: String = "editnet/52.4.2", val clockHz: Int = 6_000_000
+    val policy: String = "editnet/52.4.2", val clockHz: Int = 6_000_000,
+    val ownedPovRanges: List<PovRange>? = null
 )
 
 /** Port of ghost.py short_policy, generate, decide and the independent frame sweep.
@@ -32,7 +35,8 @@ internal object EditNet {
     data class Context(
         val alive: List<LongRange> = emptyList(), val dead: Set<String> = emptySet(),
         val cues: List<Long> = emptyList(), val barriers: Set<Int> = emptySet(),
-        val locks: List<Window> = emptyList(), val partitions: Set<Long> = emptySet()
+        val locks: List<Window> = emptyList(), val partitions: Set<Long> = emptySet(),
+        val ownedPovRanges: List<PovRange>? = null
     )
 
     fun plan(pts: LongArray, events: List<Event>, context: Context = Context(),
@@ -48,6 +52,17 @@ internal object EditNet {
         require(context.alive.all { it.first >= 0 && it.last <= end && it.first < it.last })
         require(context.partitions.all { it in 1 until end && pts.binarySearch(it) >= 0 })
         require(context.cues.all { it in 0 until end })
+        context.ownedPovRanges?.let { owned ->
+            var previousEnd = -1L
+            for (range in owned) {
+                require(range.start > previousEnd && range.endExclusive > range.start &&
+                    pts.binarySearch(range.start) >= 0 && pts.binarySearch(range.endExclusive) >= 0)
+                previousEnd = range.endExclusive
+            }
+            require(context.locks.all { lock ->
+                owned.ownedAt(lock.start)?.let { lock.end <= it.endExclusive } == true
+            })
+        }
         var priorEligible = false
         val guards = events.mapIndexed { i, e ->
             check()
@@ -72,7 +87,12 @@ internal object EditNet {
             }
             priorEligible = eligible
             val tail = e.change + if (eligible) H else 2 * H
-            Window(minOf(maxOf(0, start), e.protectStart), maxOf(minOf(end, tail), e.protectEnd))
+            val guard = Window(minOf(maxOf(0, start), e.protectStart), maxOf(minOf(end, tail), e.protectEnd))
+            if (context.ownedPovRanges == null) guard else {
+                val owned = requireNotNull(context.ownedPovRanges.ownedAt(e.protectStart))
+                require(e.protectEnd <= owned.endExclusive)
+                Window(maxOf(guard.start, owned.start), minOf(guard.end, owned.endExclusive))
+            }
         }
         val ranges = (guards + context.locks).sortedWith(compareBy(Window::start, Window::end))
         val blocks = mutableListOf<Window>()
@@ -126,12 +146,15 @@ internal object EditNet {
         require(evidenceHash.matches(sha) && revision > 0 && scan.modelSha256 == MODEL)
         require(scan.schema == "ghost.replay/1" && scan.clockHz == H.toInt() && scan.ptsTimeBase == "1/1000000")
         require(scan.authority == "review_only" && scan.adaptiveEnabled && scan.baseline.isNotEmpty())
+        require((scan.povRegion == null) == (scan.ownedPovRanges == null)) {
+            "Reanalyze the locked recording for complete player POV coverage."
+        }
         require(scan.issues.isEmpty()) { "Unresolved scanner conflicts require review before assembly." }
         val pts = LongArray(scan.framePtsUs.size + 1) { i ->
             Math.multiplyExact(scan.framePtsUs.getOrElse(i) { scan.durationUs }, 6L)
         }
         val end = pts.last()
-        val events = scan.candidates.mapIndexed { i, c ->
+        val events = scan.candidates.mapIndexedNotNull { i, c ->
             require(c.id == "$expectedSource:${i + 1}" && c.supportFrames > 0)
             require(c.status in setOf("kill_candidate", "gap_review", "multi_kill_review",
                 "counter_reversal", "adaptive_recovery_review") && c.reviewRequired == (c.status != "kill_candidate"))
@@ -141,13 +164,19 @@ internal object EditNet {
                 pts.binarySearch(c.firstChangedTick) >= 0)
             require(c.protectStartTick == maxOf(0, c.previousReadTick - 6) &&
                 c.protectEndExclusiveTick == Math.addExact(pts[at + 1], 6L))
+            if (scan.ownedPovRanges != null) {
+                val owned = scan.ownedPovRanges.ownedAt(c.protectStartTick) ?: return@mapIndexedNotNull null
+                if (minOf(end, c.protectEndExclusiveTick) > owned.endExclusive ||
+                    owned.endExclusive - owned.start < 600_000L) return@mapIndexedNotNull null
+            }
             Event(c.id, c.previousReadTick, c.firstChangedTick, c.lastSupportTick,
                 c.reviewRequired, c.protectStartTick, minOf(end, c.protectEndExclusiveTick))
         }
         // No live qualified life hulls. Never infer them from HUD presence.
-        val spans = plan(pts, events, check = checkpoint)
+        val spans = plan(pts, events, Context(ownedPovRanges = scan.ownedPovRanges), checkpoint)
+        val retained = events.map { it.id }.toHashSet()
         return MontagePlan(assetId, expectedSource, evidenceHash, MODEL, end, revision,
-            scan.candidates.toList(), spans)
+            scan.candidates.filter { it.id in retained }, spans, ownedPovRanges = scan.ownedPovRanges)
     }
 
     private fun validate(plan: MontagePlan) {
@@ -161,6 +190,8 @@ internal object EditNet {
         for (s in plan.spans) {
             require(s.start >= end && s.endExclusive <= plan.sourceEnd && s.endExclusive - s.start >= 600_000L)
             require(s.start % 6 == 0L && s.endExclusive % 6 == 0L && s.eventIds.isNotEmpty())
+            require(plan.ownedPovRanges == null ||
+                plan.ownedPovRanges.ownedAt(s.start)?.let { s.endExclusive <= it.endExclusive } == true)
             for (id in s.eventIds) {
                 val c = byId.getValue(id)
                 require(s.start <= c.protectStartTick && s.endExclusive >= minOf(plan.sourceEnd, c.protectEndExclusiveTick))

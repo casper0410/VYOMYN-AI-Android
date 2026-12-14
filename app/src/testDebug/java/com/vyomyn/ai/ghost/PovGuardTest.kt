@@ -1,6 +1,7 @@
 package com.vyomyn.ai.ghost
 
 import com.vyomyn.ai.ghost.api.CounterObservation
+import com.vyomyn.ai.ghost.api.PovRange
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -30,5 +31,15 @@ class PovGuardTest {
         val rows = listOf(row(0,4,true),row(1,5,true),row(2,null,false),row(3,null,false),
             row(4,5,true),row(5,6,true),row(6,null,false),row(7,8,true))
         assertEquals(listOf(4 to 5,5 to 6),counter.baseline(rows).map { it.before to it.after })
+    }
+
+    @Test fun unsampledSpectatorFrameStillBreaksCounterContinuity() {
+        val pts = LongArray(10) { it * 100_000L }
+        val owned = listOf(PovRange(0, ticks(pts[3])), PovRange(ticks(pts[4]), ticks(1_000_000L)))
+        val counter = CounterTimeline("source", pts, 1_000_000L, owned)
+        fun row(i: Int, n: Int) = CounterObservation(i, pts[i], ticks(pts[i]), 6f, n, 0, povOwned = true)
+        assertEquals(listOf(4 to 5), counter.baseline(listOf(row(0, 1), row(5, 4), row(9, 5)))
+            .map { it.before to it.after })
+        assertEquals(2, correct(listOf(row(0, 1), row(5, 2), row(9, 1)), owned)[1].corrected)
     }
 }

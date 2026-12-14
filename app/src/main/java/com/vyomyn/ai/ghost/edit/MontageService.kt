@@ -6,6 +6,9 @@ import com.vyomyn.ai.core.performance.ResourcePolicyManager
 import com.vyomyn.ai.data.storage.ProjectStorageManager
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.ReplayEvidence
+import com.vyomyn.ai.ghost.beat.BeatSync
+import com.vyomyn.ai.ghost.creative.Direction
+import com.vyomyn.ai.ghost.creative.GemmaDirector
 import com.vyomyn.ai.ghost.detectSniperImpacts
 import com.vyomyn.ai.ghost.verifyReplay
 import com.vyomyn.ai.ghost.sniper.SniperRequest
@@ -28,7 +31,7 @@ internal class MontageService(
     private val storage: ProjectStorageManager,
     private val policy: ResourcePolicyManager
 ) {
-    private val gemma = com.vyomyn.ai.ghost.creative.GemmaDirector(context)
+    private val gemma = GemmaDirector(context)
     fun gemmaInstalled() = gemma.installed()
     suspend fun installGemma(uri: Uri) {
         check(!policy.exportPending && policy.mediaStage.tryLock()) { "Media processing is busy." }
@@ -127,12 +130,12 @@ internal class MontageService(
                         EditNet.verifyTimeline(doc, plan)
                         plan.copy(revision = doc.revision + 1)
                     }
-                    if (sniper == null) {
-                        val original = EditNet.assemble(doc, baseline)
-                        if (!gemma.installed()) return@withContext original
+                    suspend fun direct(montage: ProjectDocument, cues: List<BeatSync.Cue>? = null): ProjectDocument {
+                        if (!gemma.installed()) return montage
                         val selection = try {
-                            val candidates = MontageAudio.creativeCandidates(context, original, ::checkpoint)
-                            gemma.choose(original, candidates) {
+                            val candidates = cues?.let { Direction.plan(montage, it) }
+                                ?: MontageAudio.creativeCandidates(context, montage, ::checkpoint)
+                            gemma.choose(montage, candidates) {
                                 checkpoint()
                                 check(!policy.policy.value.lowMemoryPressure) { "Creative inference stopped for memory protection." }
                             }
@@ -142,21 +145,39 @@ internal class MontageService(
                             checkpoint()
                             null
                         }
-                        return@withContext original.copy(gemmaSelection = selection)
+                        return montage.copy(gemmaSelection = selection)
                     }
-                    val pts = presentationTicks()
                     val original = EditNet.assemble(doc, baseline)
-                    SniperSync.validateRequest(baseline, pts, sniper)
-                    val request = if (sniper.impacts.isEmpty()) {
-                        val automatic = detectSniperImpacts(context, video, baseline, pts, ::checkpoint)
+                    val automaticEligible = video.hasAudio && original.audioClips.isNotEmpty() &&
+                        !policy.policy.value.lowMemoryPressure
+                    if (sniper == null && !automaticEligible) return@withContext direct(original)
+                    val pts = presentationTicks()
+                    val requested = sniper ?: SniperRequest(source, evidenceHash)
+                    SniperSync.validateRequest(baseline, pts, requested)
+                    val request = if (requested.impacts.isEmpty()) {
+                        val retained = baseline.candidates.map { it.id }.toHashSet()
+                        val excluded = evidence.candidates.filter { it.id !in retained }
+                        val automatic = detectSniperImpacts(context, video, baseline, pts, excluded, ::checkpoint)
                         if (automatic.isNotEmpty()) verifySource()
-                        sniper.copy(impacts = automatic)
-                    } else sniper
-                    val decision = MontageAudio.prepareSniper(context, original, pts, request, ::checkpoint)
+                        requested.copy(impacts = automatic)
+                    } else requested
+                    if (sniper == null && request.impacts.isEmpty()) return@withContext direct(original)
+                    val decision = try {
+                        MontageAudio.prepareSniper(context, original, pts, request, ::checkpoint)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        checkpoint()
+                        if (sniper != null) throw e
+                        return@withContext direct(original)
+                    }
+                    if (sniper == null && decision.plan.alignments.none { it.cueTick != null }) {
+                        return@withContext direct(original)
+                    }
                     val adjusted = SniperSync.apply(baseline, pts, decision.plan)
                     val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision.plan, sniperMusicPeaks = decision.musicPeaks)
                     EditNet.verifyTimeline(result, adjusted)
-                    result
+                    direct(result, decision.cues)
                 } else {
                     val expected = doc.sniperSync?.let { SniperSync.apply(plan, presentationTicks(), it) } ?: plan
                     EditNet.verifyTimeline(doc, expected)

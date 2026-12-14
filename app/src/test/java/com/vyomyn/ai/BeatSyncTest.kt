@@ -98,6 +98,37 @@ class BeatSyncTest {
         } finally { dir.deleteRecursively() }
     }
 
+    @Test fun tracedMusicCueMatchesItsSampleInTheArrangedPcm() {
+        val dir = Files.createTempDirectory("ghost-cue").toFile()
+        try {
+            val raw = File(dir, "original")
+            val out = File(dir, "arranged")
+            val frames = 48000
+            val sourcePeak = 5400
+            val song = ByteBuffer.allocate(frames * 8).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(frames) { i ->
+                val value = if (i == sourcePeak) 1f else 0f
+                song.putFloat(value).putFloat(value)
+            }
+            raw.writeBytes(song.array())
+            val warp = BeatSync.Warp(longArrayOf(600_000, 3_600_000))
+            val cue = BeatSync.Cue(sourcePeak / 48000.0, "beat", 1.0, 1)
+            val wsola = Wsola()
+            val mapped = StereoBus(raw, frames).use {
+                val offsets = wsola.offsets(it, 24000, warp) {}
+                wsola.writeScheduled(it, out, 24000, offsets) {}
+                wsola.mapCues(it, 24000, offsets, listOf(cue)) {}.single()
+            }
+            val peak = StereoBus(out, 24000).use { bus ->
+                (0 until 24000).maxBy { bus.at(it, 0) }
+            }
+            assertEquals(600, peak)
+            assertEquals(peak / 48000.0, mapped.sec, 1e-9)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun decodedMeterCountsPcmAndFloatRails() {
         val meter = com.vyomyn.ai.media.audio.VyomynMultiTrackAudioMixer.Peak()
         meter.accept(ByteBuffer.allocate(4).putShort(-32768).putShort(16384).apply { flip() },false)

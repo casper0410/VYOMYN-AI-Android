@@ -1,6 +1,7 @@
 package com.vyomyn.ai.ghost.sniper
 
 import com.vyomyn.ai.ghost.api.CounterChange
+import com.vyomyn.ai.ghost.api.ownedAt
 import com.vyomyn.ai.ghost.edit.MontagePlan
 import java.nio.ByteBuffer
 import kotlin.math.abs
@@ -8,7 +9,7 @@ import kotlin.math.roundToInt
 
 internal const val TICKS_PER_MS = 6_000L
 
-internal data class ShotTransient(val tick: Long, val strength: Double)
+internal data class ShotTransient(val tick: Long, val strength: Double, val soft: Boolean = false)
 
 /** Streaming five-millisecond energy and high-frequency rise, with a rolling background.
  * Detects acoustic impulses. Weapon identity and ownership require separate evidence. */
@@ -24,6 +25,7 @@ internal class ShotAudio {
     private var edges = 0.0
     private var blockTick = 0L
     private var nextTick = 0.0
+    private var previousEdge = 0.0
     private var lastPeak = Long.MIN_VALUE / 2
     private val peaks = mutableListOf<ShotTransient>()
 
@@ -42,6 +44,7 @@ internal class ShotAudio {
             edges = 0.0
             historyCount = 0
             position = 0
+            previousEdge = 0.0
             previous.fill(0.0)
         }
         var frame = 0L
@@ -72,17 +75,26 @@ internal class ShotAudio {
     private fun finishBlock(channels: Int) {
         val total = energy / (samples * channels)
         val high = edges / (samples * channels)
-        if (historyCount >= 12 && total >= .0006 && high >= total * .09) {
+        if (historyCount >= 12 && total >= .00024 && high >= total * .025) {
             val baseline = median(energyHistory)
             val noise = median(edgeHistory)
             val rise = total / maxOf(baseline, .00004)
             val attack = high / maxOf(noise, .00003)
-            if (rise >= 5 && attack >= 5 && blockTick - lastPeak >= 45 * TICKS_PER_MS) {
+            val legacy = total >= .0006 && high >= total * .09 && rise >= 5 && attack >= 5
+            // A short attack can be masked by a loud bed or rounded by capture compression.
+            // Require a new edge burst as well as the median-relative energy rise.
+            val soft = rise >= 3.5 && attack >= 3 && high >= maxOf(previousEdge * 2.5, .00008)
+            val previousPeak = peaks.lastOrNull()
+            val separated = blockTick - lastPeak >= 45 * TICKS_PER_MS
+            if ((legacy || soft) && (separated || (legacy && previousPeak?.soft == true))) {
                 val strength = minOf(rise, attack, 20.0)
-                peaks += ShotTransient(blockTick, strength)
-                lastPeak = blockTick
+                val onset = if (!separated && blockTick - lastPeak <= 10 * TICKS_PER_MS) lastPeak else blockTick
+                if (!separated) peaks.removeAt(peaks.lastIndex)
+                peaks += ShotTransient(onset, strength, soft = !legacy)
+                lastPeak = onset
             }
         }
+        previousEdge = high
         energyHistory[position] = total
         edgeHistory[position] = high
         position = (position + 1) % energyHistory.size
@@ -203,7 +215,7 @@ internal class ShotVision(private val layout: Layout = Layout()) {
         }
         fun sample(x: Int, y: Int) = patch[(y + radius) * size + x + radius]
         var best = 0.0
-        for (cy in -3..3 step 2) for (cx in -3..3 step 2) {
+        for (cy in -3..3) for (cx in -3..3) {
             for (start in intArrayOf(4, 7, 10, 13, 16)) {
                 var weakest = Double.POSITIVE_INFINITY
                 for (sy in intArrayOf(-1, 1)) for (sx in intArrayOf(-1, 1)) {
@@ -238,7 +250,9 @@ internal object ShotImpactDetector {
     fun windows(plan: MontagePlan): List<Window> {
         val windows = mutableListOf<Window>()
         for (event in plan.candidates.filter(::eligible).sortedBy { it.firstChangedTick }) {
-            val start = maxOf(0, event.firstChangedTick - lookback - preroll)
+            val owned = plan.ownedPovRanges?.ownedAt(event.firstChangedTick)
+            if (plan.ownedPovRanges != null && owned == null) continue
+            val start = maxOf(owned?.start ?: 0, event.firstChangedTick - lookback - preroll)
             val previous = windows.lastOrNull()
             if (previous != null && start <= previous.endTick) {
                 windows[windows.lastIndex] = Window(previous.startTick, event.firstChangedTick, previous.events + event)
@@ -250,7 +264,8 @@ internal object ShotImpactDetector {
     private data class Hit(val frame: ShotVisualFrame, val audio: ShotTransient, val fire: ShotVisualFrame,
                            val uncertainty: Long, val confidence: Int)
 
-    fun analyze(window: Window, audio: List<ShotTransient>, frames: List<ShotVisualFrame>, plan: MontagePlan): Result {
+    fun analyze(window: Window, audio: List<ShotTransient>, frames: List<ShotVisualFrame>, plan: MontagePlan,
+                excludedCounters: List<CounterChange> = emptyList()): Result {
         if (audio.isEmpty() || frames.size < 2) return Result(emptyList(), "missing-corroboration")
         require(frames.zipWithNext().all { (a, b) -> a.tick < b.tick })
         require(audio.zipWithNext().all { (a, b) -> a.tick < b.tick })
@@ -260,7 +275,8 @@ internal object ShotImpactDetector {
             val prior = frames[index - 1]
             val spacing = frame.tick - prior.tick
             val whiteOnset = frame.armCount >= 3 && frame.marker >= 28 && prior.marker < 22
-            val redOnset = frame.redMarker >= 10 && prior.redMarker < 6
+            val redOnset = frame.redMarker >= 10 && (prior.redMarker < 6 ||
+                (prior.redMarker < 10 && frame.redMarker - prior.redMarker >= 10))
             if (frame.cut || prior.cut || spacing > 50 * TICKS_PER_MS || (!whiteOnset && !redOnset)) continue
             val impulses = audio.filter { frame.tick - it.tick in -15 * TICKS_PER_MS..95 * TICKS_PER_MS }
             if (impulses.isEmpty()) continue
@@ -270,9 +286,20 @@ internal object ShotImpactDetector {
             val through = maxOf(impulse.tick, frame.tick) + 16 * TICKS_PER_MS
             val neighborhood = frames.filter { it.tick in from..through }
             if (neighborhood.any { it.cut }) continue
+            // Scoped shots can show local recoil after the acoustic attack. Only allow
+            // the longer lead for a strong impulse and a clearly formed red marker.
+            val firingLead = if (!impulse.soft && impulse.strength >= 8 && redOnset &&
+                frame.redMarker >= 20) 65 else 43
             val firing = neighborhood.filter {
-                (it.flash || it.localMotion) && it.tick - impulse.tick in -43 * TICKS_PER_MS..43 * TICKS_PER_MS
+                (it.flash || it.localMotion) &&
+                    it.tick - impulse.tick in -43 * TICKS_PER_MS..firingLead * TICKS_PER_MS
             }.minByOrNull { abs(it.tick - impulse.tick) } ?: continue
+            if (impulse.soft) {
+                // A weaker acoustic cue needs a strong marker and closer firing evidence.
+                val strongMarker = (redOnset && frame.redMarker >= 14) || (whiteOnset && frame.armCount == 4)
+                if (!strongMarker || abs(firing.tick - impulse.tick) > 26 * TICKS_PER_MS ||
+                    frame.tick - impulse.tick > 65 * TICKS_PER_MS) continue
+            }
             val confidence = 60 + (if (frame.armCount == 4 || redOnset) 10 else 0) +
                 (if (firing.flash) 10 else 0) + (if (firing.localMotion) 10 else 0) +
                 (if (impulse.strength >= 8) 10 else 0)
@@ -284,10 +311,11 @@ internal object ShotImpactDetector {
 
         val events = window.events.filter(::eligible)
         // A flagged increment in the same group may claim the same independent impact.
-        if (plan.candidates.any {
-            !eligible(it) && it.firstChangedTick >= window.startTick &&
-                it.firstChangedTick - lookback <= window.endTick
-        }) return Result(emptyList(), "nearby-unresolved-counter")
+        fun overlaps(event: CounterChange) = event.firstChangedTick >= window.startTick &&
+            event.firstChangedTick - lookback <= window.endTick
+        if (plan.candidates.any { !eligible(it) && overlaps(it) } || excludedCounters.any(::overlaps)) {
+            return Result(emptyList(), "nearby-unresolved-counter")
+        }
 
         val owners = plan.spans.flatMap { span -> span.eventIds.map { it to span } }.toMap()
         val compatible = events.map { event ->

@@ -37,6 +37,15 @@ data class CounterObservation(
 @Serializable
 data class ReviewWindow(val start: Long, val endInclusive: Long, val reasons: List<String>)
 
+/** Half-open interval of consecutive decoded frames with a matching player name. */
+@Serializable
+data class PovRange(val start: Long, val endExclusive: Long)
+
+internal fun List<PovRange>.ownedAt(tick: Long): PovRange? {
+    val index = binarySearchBy(tick) { it.start }.let { if (it < 0) -it - 2 else it }
+    return getOrNull(index)?.takeIf { tick < it.endExclusive }
+}
+
 @Serializable
 data class CounterChange(
     val id: String,
@@ -86,5 +95,6 @@ data class ReplayEvidence(
     val authority: String = "review_only",
     val counterRegion: HudRegion? = null,
     val povRegion: HudRegion? = null,
-    val povTimeUs: Long? = null
+    val povTimeUs: Long? = null,
+    val ownedPovRanges: List<PovRange>? = null
 )

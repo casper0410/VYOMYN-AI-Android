@@ -1,6 +1,7 @@
 package com.vyomyn.ai.ghost.creative
 
 import com.vyomyn.ai.domain.model.ProjectDocument
+import com.vyomyn.ai.ghost.api.ownedAt
 import com.vyomyn.ai.ghost.edit.EditNet
 import com.vyomyn.ai.ghost.beat.BeatSync
 import kotlin.math.*
@@ -21,18 +22,26 @@ internal object Direction {
         val byId = edl.candidates.associateBy { it.id }
         val guards = mutableListOf<LongRange>()
         val actions = mutableListOf<Long>()
+        val impacts = doc.sniperSync?.takeIf { it.version == 2 }?.impacts.orEmpty().associateBy { it.eventId }
         for ((i,span) in edl.spans.withIndex()) {
             val offset = doc.videoClips[i].timelineStartUs*6-span.start
             for (id in span.eventIds) {
                 val e = byId.getValue(id)
                 guards.add((offset+e.protectStartTick)..(offset+e.protectEndExclusiveTick))
-                actions.add(offset+e.firstChangedTick)
+                val impact = impacts[id]
+                if (impact != null) guards.add((offset + impact.sourceTick - impact.uncertaintyTicks)..
+                    (offset + impact.sourceTick + impact.uncertaintyTicks))
+                actions.add(offset + (impact?.sourceTick ?: e.firstChangedTick))
             }
         }
         fun clear(a: Long,b: Long) = guards.none { it.first <= b && it.last >= a }
         val joins = doc.videoClips.zipWithNext().mapNotNull { (a,b) ->
             val t = b.timelineStartUs*6
-            if (b.sourceStartUs-a.sourceEndUs > 2*HALF && clear(t-3400000,t+3400000))
+            val owned = edl.ownedPovRanges
+            val safeWings = owned == null ||
+                (owned.ownedAt(a.sourceEndUs * 6 - 1)?.let { (a.sourceEndUs + HALF) * 6 <= it.endExclusive } == true &&
+                    owned.ownedAt((b.sourceStartUs - HALF) * 6)?.let { b.sourceStartUs * 6 < it.endExclusive } == true)
+            if (safeWings && b.sourceStartUs-a.sourceEndUs > 2*HALF && clear(t-3400000,t+3400000))
                 Join(t/6,a.sourceEndUs,b.sourceStartUs) else null
         }
         val effects = mutableListOf<Accent>()
@@ -46,8 +55,8 @@ internal object Direction {
         }
         if (beats.isNotEmpty()) {
             val f = round(beats.first().sec*60).toLong()
-            add("open",f,24,min(48L,actions.first()/100000-f-20),1.0)
-            add("close",n-43,min(26L,n-43-actions.last()/100000-30),42,1.0)
+            add("open",f,24,min(48L,actions.min()/100000-f-20),1.0)
+            add("close",n-43,min(26L,n-43-actions.max()/100000-30),42,1.0)
             for (beat in beats) {
                 if (beat.kind != "drop") continue
                 val p = beat.sec*60
@@ -55,7 +64,7 @@ internal object Direction {
                     add("shutter",round(p).toLong(),13,23,min(1.0,.35*beat.weight+.36))
             }
         }
-        val selection = doc.gemmaSelection?.takeIf { doc.sniperSync == null &&
+        val selection = doc.gemmaSelection?.takeIf { doc.sniperSync?.version != 1 &&
             it.revision == doc.revision && it.evidenceSha256 == edl.evidenceSha256 }
         return Plan(
             if (selection == null) joins else joins.filter { it.us in selection.joins },

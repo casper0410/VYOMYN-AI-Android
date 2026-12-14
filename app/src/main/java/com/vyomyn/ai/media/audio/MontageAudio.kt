@@ -65,7 +65,7 @@ internal object MontageAudio {
         return sha.digest().joinToString("") { "%02x".format(it) }
     }
 
-    data class SniperRhythm(val plan: SniperSyncPlan, val musicPeaks: List<Small0Peak>?)
+    data class SniperRhythm(val plan: SniperSyncPlan, val musicPeaks: List<Small0Peak>?, val cues: List<BeatSync.Cue>)
 
     /** Called while MontageService holds the heavy-media lock. Same BeatSync and decoder
      * as preview/export, with a pinned original target clock and bounded scratch storage. */
@@ -100,10 +100,16 @@ internal object MontageAudio {
             var peaks: List<Small0Peak>? = null
             StereoBus(raw, StreamingPcm.framesFor(song.durationUs).toInt()).use { bus ->
                 peaks = Small0Music.analyze(context, bus, hash, ::guard)
-                GhostMix.arrange(bus, StreamingPcm.framesFor(doc.totalDurationUs).toInt(),
-                    SniperSync.targets(base, request.impacts), ::guard, peaks) { cues = it }
+                val frames = StreamingPcm.framesFor(doc.totalDurationUs).toInt()
+                var original = emptyList<BeatSync.Cue>()
+                val warp = GhostMix.arrange(bus, frames, SniperSync.targets(base, request.impacts, includeProxies = false),
+                    ::guard, peaks, sourceRhythm = { original = it })
+                if (original.isNotEmpty()) {
+                    val wsola = Wsola()
+                    cues = wsola.mapCues(bus, frames, wsola.offsets(bus, frames, warp, ::guard), original, ::guard)
+                }
             }
-            return SniperRhythm(SniperSync.compile(base, pts, request, song.id, hash, cues, ::guard), peaks)
+            return SniperRhythm(SniperSync.compile(base, pts, request, song.id, hash, cues, ::guard), peaks, cues)
         } finally {
             raw.delete()
         }
@@ -157,12 +163,13 @@ internal object MontageAudio {
         }
         try {
             val sniper = doc.sniperSync
-            val points = targets(plan)
+            val points = if (sniper?.version == 2) SniperSync.targets(plan, sniper.impacts, includeProxies = false)
+                else targets(plan)
             val musicTargets = if (sniper == null) points else {
                 require(song?.id == sniper.musicAssetId) { "Sniper soundtrack changed." }
                 val baseline = plan.copy(spans = sniper.originalSpans)
                 require(SniperSync.apply(baseline, null, sniper) == plan) { "Sniper timeline changed." }
-                SniperSync.targets(baseline, sniper.impacts)
+                SniperSync.targets(baseline, sniper.impacts, includeProxies = sniper.version == 1)
             }
             var beats = emptyList<BeatSync.Cue>()
             val joins = Direction.plan(doc).joins.associateBy { it.us }
@@ -197,8 +204,16 @@ internal object MontageAudio {
                 StereoBus(raw,StreamingPcm.framesFor(it.durationUs).toInt()).use { source ->
                     val peaks = if (sniper != null) doc.sniperMusicPeaks else if (experimentalNormal)
                         Small0Music.analyze(context, source, pcmHash(raw, ::guard), ::guard) else null
-                    val warp = GhostMix.arrange(source, frames, musicTargets, ::guard, peaks) { cues -> beats = cues }
-                    Wsola().write(source,music,frames,warp,::guard)
+                    var original = emptyList<BeatSync.Cue>()
+                    val warp = GhostMix.arrange(source, frames, musicTargets, ::guard, peaks,
+                        sourceRhythm = { original = it }) { cues -> beats = cues }
+                    val wsola = Wsola()
+                    val offsets = wsola.offsets(source, frames, warp, ::guard)
+                    if (sniper?.version == 2) {
+                        beats = wsola.mapCues(source, frames, offsets, original, ::guard)
+                        SniperSync.verifyCues(plan.copy(spans = sniper.originalSpans), sniper, beats)
+                    }
+                    wsola.writeScheduled(source,music,frames,offsets,::guard)
                 }
                 raw.delete()
                 music

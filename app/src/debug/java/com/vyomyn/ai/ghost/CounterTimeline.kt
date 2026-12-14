@@ -2,7 +2,9 @@ package com.vyomyn.ai.ghost
 
 import com.vyomyn.ai.ghost.api.CounterChange
 import com.vyomyn.ai.ghost.api.CounterObservation
+import com.vyomyn.ai.ghost.api.PovRange
 import com.vyomyn.ai.ghost.api.ReviewWindow
+import com.vyomyn.ai.ghost.api.ownedAt
 import java.security.MessageDigest
 
 internal fun ticks(ptsUs: Long): Long {
@@ -30,12 +32,13 @@ internal class BaselineSampler {
     }
 }
 
-internal fun correct(rows: List<CounterObservation>): List<CounterObservation> =
+internal fun correct(rows: List<CounterObservation>, owned: List<PovRange>? = null): List<CounterObservation> =
     rows.mapIndexed { i, row ->
         val p = rows.getOrNull(i - 1)
         val n = rows.getOrNull(i + 1)
         if (p?.raw != null && n != null && p.raw == n.raw && row.raw == p.raw + 1 &&
-            row.tick - p.tick in 1..4_500_000L && n.tick - row.tick in 1..4_500_000L
+            row.tick - p.tick in 1..4_500_000L && n.tick - row.tick in 1..4_500_000L &&
+            (owned == null || owned.ownedAt(p.tick)?.let { n.tick < it.endExclusive } == true)
         ) row.copy(corrected = p.raw) else row
     }
 
@@ -69,7 +72,8 @@ internal fun windows(rows: List<CounterObservation>, end: Long): List<ReviewWind
 internal class CounterTimeline(
     private val source: String,
     private val ptsUs: LongArray,
-    private val durationUs: Long
+    private val durationUs: Long,
+    private val owned: List<PovRange>? = null
 ) {
     init {
         require(ptsUs.isNotEmpty() && ptsUs.first() == 0L && ptsUs.last() < durationUs)
@@ -98,7 +102,8 @@ internal class CounterTimeline(
             if (q.povOwned == false) { povGap = true; continue }
             val b = q.corrected ?: continue
             val p = previous
-            if (q.povOwned == true && (povGap || (p != null && q.tick - p.tick > 4_500_000L))) {
+            val crossedPov = p != null && owned != null && owned.ownedAt(p.tick)?.let { q.tick < it.endExclusive } != true
+            if (q.povOwned == true && (povGap || crossedPov || (p != null && q.tick - p.tick > 4_500_000L))) {
                 // Retain the last personal count; never infer a kill across unowned or unknown footage.
                 if (p == null || b >= requireNotNull(p.corrected)) { previous = q; povGap = false }
                 continue
