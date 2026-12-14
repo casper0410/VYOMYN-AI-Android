@@ -1,6 +1,9 @@
 package com.vyomyn.ai
 
 import com.vyomyn.ai.media.audio.StreamingPcm
+import com.vyomyn.ai.domain.model.AudioClip
+import com.vyomyn.ai.domain.model.ProjectDocument
+import com.vyomyn.ai.processing.jobs.ExportBudget
 import org.junit.Test
 import java.io.File
 import java.io.RandomAccessFile
@@ -32,7 +35,7 @@ class StreamingPcmTest {
                     val track = mixer.Track(48000, 1, 0, count * 1000000L, start * 1000000L, 1f)
                     val second = ByteBuffer.allocate(48000 * 4)
                     repeat(48000) { second.putFloat(value) }
-                    repeat(count) { track.accept(second.rewind(), it * 1000000L, true) }
+                    repeat(count) { track.accept(second.apply { rewind() }, it * 1000000L, true) }
                     track.finish()
                 }
             }
@@ -51,8 +54,8 @@ class StreamingPcmTest {
             val track = mixer.Track(48000, 1, 20000, 100000, 100000, 2f, 10000, 10000)
             val pcm = ByteBuffer.allocate(1920 * 2)
             repeat(1920) { pcm.putShort(8192) }
-            track.accept(pcm.rewind(), 0, false)
-            track.accept(pcm.rewind(), 80000, false)
+            track.accept(pcm.apply { rewind() }, 0, false)
+            track.accept(pcm.apply { rewind() }, 80000, false)
             track.finish()
         }
         RandomAccessFile(wav, "r").use { f ->
@@ -70,7 +73,7 @@ class StreamingPcmTest {
                 for (first in 0 until 44100 step size) {
                     val pcm = ByteBuffer.allocate(minOf(size, 44100 - first) * 4)
                     while (pcm.hasRemaining()) pcm.putFloat(((first + pcm.position() / 4) % 13) / 16f)
-                    track.accept(pcm.flip(), first * 1000000L / 44100, true)
+                    track.accept(pcm.apply { flip() }, first * 1000000L / 44100, true)
                 }
                 track.finish()
             }
@@ -99,6 +102,19 @@ class StreamingPcmTest {
         check(runCatching { StreamingPcm.framesFor(24L * 3600 * 1000000) }.isFailure)
     }
 
+    @Test fun budgetAccountsForScratchWavAndFinalFileLifetimes() {
+        val clip = AudioClip(assetId = "a", label = "music", sourceEndUs = 407739396L)
+        val doc = ProjectDocument(name = "storage", audioClips = listOf(clip))
+        val frames = StreamingPcm.framesFor(doc.totalDurationUs)
+        check(frames == 19571491L)
+        val output = doc.exportSettings.estimateOutputBytes(doc.totalDurationUs)
+        val muted = doc.copy(audioClips = listOf(clip.copy(muted = true)))
+        check(ExportBudget.requiredBytes(muted) == ExportBudget.RESERVE + output)
+        val active = ExportBudget.requiredBytes(doc)
+        check(active >= ExportBudget.RESERVE + 44 + 4 * frames + maxOf(output, 8 * frames))
+        check(active == ExportBudget.requiredBytes(doc.copy(audioClips = listOf(clip, clip.copy(id = "b")))))
+    }
+
     @Test fun longStereoRecordingUnder256MiB() {
         // Isolate the heap cap from Robolectric and the Gradle worker.
         val paths = listOf(LongMix::class.java, StreamingPcm::class.java, Unit::class.java)
@@ -124,7 +140,7 @@ object LongMix {
         val duration = seconds * 1000000L
         StreamingPcm.render(wav, duration) { mixer ->
             val track = mixer.Track(48000, 2, 0, duration, 0, 1f)
-            repeat(seconds) { track.accept(packet.rewind(), it * 1000000L, false) }
+            repeat(seconds) { track.accept(packet.apply { rewind() }, it * 1000000L, false) }
             track.finish()
         }
         check(wav.length() == 44 + seconds * 192000L)

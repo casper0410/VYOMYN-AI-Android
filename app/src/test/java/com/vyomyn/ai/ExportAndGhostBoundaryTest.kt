@@ -224,9 +224,15 @@ class ExportAndGhostBoundaryTest {
         assertTrue(repo.commitProjectNow(docA).isSuccess)
         assertTrue(repo.commitProjectNow(docB).isSuccess)
 
+        // Simulate a scanner in its finally block. The backend must wait for release.
+        policy.mediaStage.lock()
         val firstJob = coordinator.startExport(docA)
         assertNotNull(firstJob)
+        withTimeout(5_000L) { while (!policy.exportPending) delay(10L) }
+        assertFalse(startedSignal.isCompleted)
+        policy.mediaStage.unlock()
         withTimeout(5_000L) { startedSignal.await() }
+        assertTrue(policy.mediaStage.isLocked)
 
         // Double-tap admission lock MUST reject a second simultaneous export (Audit D3)
         assertNull(coordinator.startExport(docA))
@@ -247,6 +253,8 @@ class ExportAndGhostBoundaryTest {
             delay(25L)
         }
         assertEquals("CANCELLED", coordinator.observeExportForProject(docA.id).first().state)
+        withTimeout(5_000L) { while (policy.exportPending) delay(10L) }
+        assertFalse(policy.mediaStage.isLocked)
         assertNotNull(repo.loadProjectDocument(docA.id))
     }
 

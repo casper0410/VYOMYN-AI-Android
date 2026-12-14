@@ -96,6 +96,9 @@ object VyomynMultiTrackAudioMixer {
                 }
             }
             val output = codec.dequeueOutputBuffer(info, 5_000L)
+            if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && track != null) {
+                error("Audio format changed during decode. Stopping to preserve sync.")
+            }
             if (output < 0) continue
             idleSince = System.nanoTime()
             try {

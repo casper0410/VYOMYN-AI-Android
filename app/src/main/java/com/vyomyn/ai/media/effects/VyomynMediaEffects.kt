@@ -703,6 +703,9 @@ object VyomynOverlayFactory {
             imageOverlays.forEach { add(OrderedLayer.ImageLayer(it)) }
         }.sortedBy { it.zOrder }
 
+        // OverlayEffect retains decoded images for the whole composition.
+        val bitmapBudget = minOf(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)
+        var retainedBytes = 0L
         val overlays = ArrayList<TextureOverlay>()
         for (layer in combined) {
             when (layer) {
@@ -714,6 +717,9 @@ object VyomynOverlayFactory {
                     val path = asset.managedCopyPath ?: continue
                     val rawBmp = decodeBoundedOverlayBitmap(path, maxEdge = 1280) ?: continue
                     val finalBmp = applyMaskToOverlayBitmap(rawBmp, layer.item.mask)
+                    if (rawBmp !== finalBmp) rawBmp.recycle()
+                    retainedBytes += finalBmp.allocationByteCount
+                    check(retainedBytes <= bitmapBudget) { "Image overlays exceed the safe export memory budget." }
                     overlays.add(VyomynTimedBitmapOverlay(finalBmp, layer.item))
                 }
             }

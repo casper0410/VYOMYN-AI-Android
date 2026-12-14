@@ -25,10 +25,14 @@ class ReplayLifecycleTest {
 
     @Test fun cancelReleasesJobAndGatesConcurrentOperations() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<VyomynApplication>()
+        val policy = app.container.resourcePolicyManager
         var releases = 0
         val gateway = LocalGhostEngineGateway(app.container.storageManager,
-            scanner = ReplayAnalyzer { _, _, _, _, _ ->
-                try { awaitCancellation() } finally { releases++ }
+            policy = policy, scanner = ReplayAnalyzer { _, _, _, _, _ ->
+                try { awaitCancellation() } finally {
+                    assertTrue(policy.mediaStage.isLocked)
+                    releases++
+                }
             })
         val analyzer = gateway.replayAnalyzer!!
         val ops = gateway.operationCoordinator
@@ -37,6 +41,7 @@ class ReplayLifecycleTest {
                 analyzer.analyze("lease", asset, true, true) { _, _ -> }
             }
             assertTrue(ops.isOperationActive.value)
+            assertFalse(policy.mediaStage.tryLock())
             try {
                 analyzer.analyze("another", asset, true, true) { _, _ -> }
                 fail("Concurrent scan succeeded")
@@ -45,6 +50,7 @@ class ReplayLifecycleTest {
             work.join()
             assertTrue(work.isCancelled)
             assertFalse(ops.isOperationActive.value)
+            assertFalse(policy.mediaStage.isLocked)
         }
         assertEquals(2, releases)
     }

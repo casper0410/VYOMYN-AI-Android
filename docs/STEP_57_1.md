@@ -61,3 +61,33 @@ adb logcat -d -s GhostParity
 2. Use the original MP4 with SHA-256 `3481ebe582311406615f63f40444b4ced3dbbacefdbe09e69f9a1fd2d597dd59`. The device test cancels with the decoder open, verifies cleanup, restarts, checks the saved JSON, compares every display PTS within one microsecond, and checks counts, values, layouts and protected brackets. Require 813 baseline reads, 798 visible, 186 dense, 39 baseline candidates and one unresolved adaptive candidate. R8-C40 must remain review-only. Allow up to 3,006 ticks only for the legacy millisecond-rounded registry join. A mismatch blocks qualification.
 3. In debug Auto Studio import one local replay, proceed to Process/Review, choose **Analyze single-player replay**, confirm the layout and select **Experimental adaptive review** for the full check. Compare with a baseline-only run. Cancel during scanning, retry, background the app, test a wrong resolution and verify a previous successful sidecar survives. Inspect the private output with `adb shell run-as com.aistudio.vyomynai.vymnkr ls -R files/projects_docs`. Files are named `ghost-<mode>-<source SHA>.json` within each draft.
 4. Record selected decoder, hardware flag, elapsed and stage times, thermal state and peak memory on the target phone. Compare cold and warm runs and test independently labelled unseen material. Do not qualify mobile performance, unseen accuracy, contextual pixel extraction or automatic editing from fixture results.
+
+## Export memory hotfix · iQOO Neo 10
+
+The failure wrapper identifies the old mixer. At 48,000 Hz stereo the reported 156,571,792 bytes equal 19,571,472 frames × 2 channels × 4 bytes plus a 16-byte ART array header. This matches a 407,739 ms timeline. The former decoder allocated `FloatArray(expectedSamples)`, then `pcmOut.copyOf(writePos)` while retaining the original, followed by a full-project `FloatArray(totalFrames * TARGET_CHANNELS)`. The declared two-second chunk size was unused. With 76,163,184 bytes free any one of those same-sized requests fails. The message alone cannot identify which allocation site threw. Capture the full exception stack if it recurs.
+
+The new path uses one codec and one reusable 8,192-frame 64 KiB stereo float page in a private random-access sum file. It performs a single sequential limiting pass to PCM16 WAV using a 32 KiB conversion block. The original track order, stereo/mono mapping, gain, fades, linear interpolation, limiter and 48 kHz output are retained. Decoder PTS trims preroll and preserves gaps. Timestamps use integer frame counts across packet boundaries. Unsupported formats and RIFF overflow fail explicitly. The old ten-minute truncation is removed. The mix is still one Media3 sequence alongside source audio.
+
+Reserve the larger of encoded output and page-rounded float scratch, plus WAV, reverse intermediates and a 64 MiB reserve. Normal snapshot storage margins also apply. During export, check remaining space and system/Java memory each second, stop below 32 MiB Java headroom or 64 MiB storage, and honor critical thermal state. These are conservative policy choices pending phone measurement. Restart from the pinned revision after pressure subsides. GHOST, optional proxy generation and export share a media lock. Transformer cancellation runs on its looper before token-driven cleanup. Temporary data is job-scoped. Final publication is by same-volume rename.
+
+Video audit found a 24-frame YUV cache and a duration-dependent sync index in optional reversal. The replacement seeks backward and re-decodes prefixes into a 16 MiB ring. Long GOPs can be slower. Check reversed content and device-specific YUV layouts on hardware. Validation decodes small probes, while stream dimensions are checked independently. Retained bitmap overlays have a separate budget. Hardware codec, GPU and Media3 memory are outside the JVM fixture. No large heap, forced GC or export preset changes.
+
+### Device validation and reboot triage
+
+1. Preserve the previous project, app data and logs. Compare signing certificates before attempting an in-place debug update. A fresh CI signing key may require a separate test installation.
+2. Run the pinned GHOST checks above. Then repeat the original 16:9, 1080p60, 19 Mbps HEVC export. Sample Java/native heap, codec use, thermal status and free space before analysis, after release, during mixing, during rendering and after completion. Check audiovisual sync near the beginning, middle and end, including music, gameplay, fades and overlaps. Verify playback, duration, dimensions, requested codec and cadence.
+3. On a test project cancel while waiting, mixing and rendering, then retry. Check there is no partial published output and that exports_temp no longer holds the job WAV, float sum, reversed intermediates or MP4. Check low-storage, memory and thermal interruptions without intentionally overheating hardware.
+4. A Java heap failure establishes an app allocation failure only. For a reported restart record incident time, Android build and uptime, and collect the following locally as soon as possible. Bugreports may contain sensitive data. Keep them private and redact before sharing.
+
+```sh
+adb shell uptime
+adb shell getprop sys.boot.reason
+adb shell getprop ro.boot.bootreason
+adb shell dumpsys activity exit-info com.aistudio.vyomynai.vymnkr
+adb shell dumpsys meminfo com.aistudio.vyomynai.vymnkr
+adb shell dumpsys thermalservice
+adb logcat -b all -d > device-log.txt
+adb bugreport device-bugreport.zip
+```
+
+Correlate timestamps with prior boot evidence, watchdog, kernel, thermal, media service and app exit records. A current thermal sample cannot establish a previous shutdown. A process exit or UI restart can look like a reboot. No system-level cause is established by the allocation message.
