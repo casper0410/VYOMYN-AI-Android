@@ -412,7 +412,7 @@ private fun AutoStepImport(
 ) {
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("Import Match Replay", style = MaterialTheme.typography.headlineSmall)
-        Text("Choose a continuous single-player CODM Match Replay. Keep the HUD visible and avoid replay seeks or player changes.")
+        Text("Choose a continuous CODM Match Replay. For SnD recordings with spectator switches, open calibration and enable the player POV lock.")
         val video = state.selectedVideos.singleOrNull()
         if (state.isImporting) CircularProgressIndicator(color = ObsidianColors.OrangeCore)
         else if (video == null) {
@@ -429,7 +429,7 @@ private fun AutoStepImport(
             if (onCalibrate != null) {
                 if (state.calibrating) Text("Checking saved HUD placements…")
                 else TextButton(onClick = onCalibrate) {
-                    Text(state.replayProfile?.let { "Correct or reset HUD placement ${it.slot}" } ?: "Calibrate kill counter")
+                    Text(state.replayProfile?.let { if (it.povRegion != null) "Player POV locked · recalibrate" else "Calibrate HUD / lock SnD player" } ?: "Calibrate kill counter / SnD player")
                 }
                 if (!state.calibrationOpen) state.calibrationMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
             }

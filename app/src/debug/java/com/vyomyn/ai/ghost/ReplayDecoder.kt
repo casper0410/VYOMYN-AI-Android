@@ -21,15 +21,16 @@ internal data class Plane(val bytes: ByteBuffer, val row: Int, val pixel: Int) {
 internal val DEFAULT_COUNTER_REGION = HudRegion(0.9458, 0.9120, 0.9875, 0.9519)
 
 internal class ReplayCrop(
-    val width: Int, val height: Int, val rotation: Int, region: HudRegion? = null
+    val width: Int, val height: Int, val rotation: Int, region: HudRegion? = null,
+    sampleWidth: Int = 100, sampleHeight: Int = 43
 ) {
     private val sideways = rotation == 90 || rotation == 270
     private val displayWidth = if (sideways) height else width
     private val displayHeight = if (sideways) width else height
     private val box = (region ?: DEFAULT_COUNTER_REGION).pixels(displayWidth, displayHeight)
-    private val rgb = ByteArray(RGB_SIZE)
-    private val xs = IntArray(100) { box.left + (2 * it + 1) * box.width / 200 }
-    private val ys = IntArray(43) { box.top + (2 * it + 1) * box.height / 86 }
+    private val rgb = ByteArray(sampleWidth * sampleHeight * 3)
+    private val xs = IntArray(sampleWidth) { box.left + (2 * it + 1) * box.width / (2 * sampleWidth) }
+    private val ys = IntArray(sampleHeight) { box.top + (2 * it + 1) * box.height / (2 * sampleHeight) }
 
     init {
         require(rotation in listOf(0, 90, 180, 270))
@@ -94,6 +95,35 @@ internal class ReplayDecoder(
         private set
 
     private var rotation = 0
+    private var pov: PovGuard? = null
+    private var nameRegion: HudRegion? = null
+    private var nameCrop: ReplayCrop? = null
+
+    data class Sample(val rgb: ByteArray, val owned: Boolean?)
+
+    fun lockPov(region: HudRegion, timeUs: Long) {
+        var reference: PovGuard? = null
+        decodeCalibration(timeUs, minOf(asset.durationUs - 1, timeUs + 250_000), 150_000) { time, image, rotation ->
+            if (time >= timeUs && reference == null) {
+                val rect = image.cropRect
+                val crop = ReplayCrop(rect.width(), rect.height(), rotation, region, PovGuard.W, PovGuard.H)
+                reference = PovGuard(crop.extract(image))
+                nameCrop = crop
+            }
+        }
+        pov = requireNotNull(reference) { "Select a readable target-player name on the replay." }
+        nameRegion = region
+    }
+
+    private fun ownership(image: Image, rotation: Int): Boolean? {
+        val guard = pov ?: return null
+        val rect = image.cropRect
+        val current = nameCrop
+        val crop = if (current == null || current.width != rect.width() || current.height != rect.height() || current.rotation != rotation)
+            ReplayCrop(rect.width(), rect.height(), rotation, checkNotNull(nameRegion), PovGuard.W, PovGuard.H).also { nameCrop = it }
+        else current
+        return guard.matches(crop.extract(image))
+    }
 
     private fun open(format: MediaFormat, counterLayout: Boolean, checkFixedLayout: Boolean): MediaCodec {
         val mime = format.getString(MediaFormat.KEY_MIME)!!
@@ -146,7 +176,10 @@ internal class ReplayDecoder(
     }
 
     /** A cropped image is borrowed only on demand, and never escapes the output buffer lifetime. */
-    fun decode(fromUs: Long = 0, throughUs: Long? = null, onFrame: (Long, () -> ByteArray) -> Unit) {
+    fun decode(fromUs: Long = 0, throughUs: Long? = null, onFrame: (Long, () -> ByteArray) -> Unit) =
+        decodeOwned(fromUs, throughUs) { time, read -> onFrame(time) { read().rgb } }
+
+    fun decodeOwned(fromUs: Long = 0, throughUs: Long? = null, onFrame: (Long, () -> Sample) -> Unit) {
         decodeFrames(fromUs, throughUs, counterLayout = true) { time, image, displayRotation ->
             onFrame(time) {
                 image.read {
@@ -156,7 +189,7 @@ internal class ReplayDecoder(
                             crop = ReplayCrop(rect.width(), rect.height(), displayRotation, counterRegion)
                         }
                     }
-                    crop.extract(it)
+                    Sample(crop.extract(it), ownership(it, displayRotation))
                 }
             }
         }

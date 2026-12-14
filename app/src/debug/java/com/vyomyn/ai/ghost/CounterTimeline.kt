@@ -93,9 +93,16 @@ internal class CounterTimeline(
     fun baseline(rows: List<CounterObservation>): List<CounterChange> {
         val result = mutableListOf<CounterChange>()
         var previous: CounterObservation? = null
+        var povGap = false
         for (q in rows) {
+            if (q.povOwned == false) { povGap = true; continue }
             val b = q.corrected ?: continue
             val p = previous
+            if (q.povOwned == true && (povGap || (p != null && q.tick - p.tick > 4_500_000L))) {
+                // Retain the last personal count; never infer a kill across unowned or unknown footage.
+                if (p == null || b >= requireNotNull(p.corrected)) { previous = q; povGap = false }
+                continue
+            }
             previous = q
             if (p == null || p.corrected == b) continue
             val delta = b - p.corrected!!

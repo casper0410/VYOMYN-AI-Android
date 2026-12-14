@@ -32,6 +32,9 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
     var previewError by remember(asset.id) { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var selection by remember(asset.id) { mutableStateOf(state.replayProfile?.counter) }
+    var nameSelection by remember(asset.id) { mutableStateOf(state.replayProfile?.povRegion) }
+    var lockPlayer by remember(asset.id) { mutableStateOf(nameSelection != null) }
+    var selectingName by remember(asset.id) { mutableStateOf(false) }
     var zoom by remember(asset.id) { mutableStateOf<HudRegion?>(null) }
     var reset by remember { mutableStateOf(false) }
     var selectedSlot by remember(asset.id) {
@@ -62,6 +65,15 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Scrub to a readable kill counter. Drag a box around the counter and its immediate background.")
+                Row { Checkbox(checked = lockPlayer, enabled = !state.calibrating, onCheckedChange = { lockPlayer = it; selectingName = it; zoom = null })
+                    Text("SnD: lock target player's POV") }
+                if (lockPlayer) {
+                    Text("Scrub to YOUR perspective. Box the entire player-name field (including space for longer names), excluding the kill icon and counter. Keep your name visible when saving.")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !selectingName, onClick = { selectingName = false; zoom = null }, label = { Text("Counter") })
+                        FilterChip(selected = selectingName, onClick = { selectingName = true; zoom = null }, label = { Text("Player name") })
+                    }
+                }
                 val frame = bitmap
                 if (frame != null && !loading) {
                     val pixels = zoom?.pixels(frame.width, frame.height)
@@ -71,9 +83,10 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
                     val viewport = if (pixels == null) HudRegion(0.0, 0.0, 1.0, 1.0)
                         else HudRegion(pixels.left.toDouble() / frame.width, pixels.top.toDouble() / frame.height,
                             pixels.right.toDouble() / frame.width, pixels.bottom.toDouble() / frame.height)
-                    RegionPreview(preview, viewport, selection, !state.calibrating) { selection = it }
-                    TextButton(enabled = (selection != null || zoom != null) && !state.calibrating, onClick = {
-                        zoom = if (zoom != null) null else selection?.let { box ->
+                    val activeSelection = if (selectingName && lockPlayer) nameSelection else selection
+                    RegionPreview(preview, viewport, activeSelection, !state.calibrating) { if (selectingName && lockPlayer) nameSelection = it else selection = it }
+                    TextButton(enabled = (activeSelection != null || zoom != null) && !state.calibrating, onClick = {
+                        zoom = if (zoom != null) null else activeSelection?.let { box ->
                             val x = (box.right + box.left) / 2
                             val y = (box.bottom + box.top) / 2
                             val dx = maxOf(.07, (box.right - box.left) * 1.4)
@@ -106,9 +119,9 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
         },
         confirmButton = {
             TextButton(
-                enabled = selection != null && selectedSlot != null && !loading && bitmap != null && loadedAt == frameTime && !state.calibrating &&
+                enabled = selection != null && (!lockPlayer || nameSelection != null) && selectedSlot != null && !loading && bitmap != null && loadedAt == frameTime && !state.calibrating &&
                     frameTime == (scrub.toDouble() * duration).toLong(),
-                onClick = { viewModel.confirmCalibration(frameTime, checkNotNull(selection), checkNotNull(selectedSlot)) }
+                onClick = { viewModel.confirmCalibration(frameTime, checkNotNull(selection), checkNotNull(selectedSlot), nameSelection.takeIf { lockPlayer }) }
             ) { Text("Validate and save") }
         },
         dismissButton = { TextButton(onClick = viewModel::closeCalibration) { Text("Cancel") } }
@@ -121,6 +134,8 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
             TextButton(onClick = {
                 reset = false
                 selection = null
+                nameSelection = null
+                selectingName = false
                 zoom = null
                 selectedSlot = 1
                 viewModel.resetCalibration()

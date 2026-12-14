@@ -55,11 +55,12 @@ private class AndroidReplayAnalyzer(
     override suspend fun analyzeCalibrated(
         projectId: String, asset: MediaAssetRef, profile: ReplayHudProfile, adaptive: Boolean,
         progress: (String, Float) -> Unit
-    ): ReplayEvidence = analyzeReplay(projectId, asset, true, profile.counter, adaptive, progress)
+    ): ReplayEvidence = analyzeReplay(projectId, asset, true, profile.counter, adaptive, progress, profile.povRegion, profile.povTimeUs)
 
     private suspend fun analyzeReplay(
         projectId: String, asset: MediaAssetRef, singlePlayerImmersive: Boolean, counter: HudRegion?,
-        adaptive: Boolean, progress: (String, Float) -> Unit
+        adaptive: Boolean, progress: (String, Float) -> Unit,
+        povRegion: HudRegion? = null, povTimeUs: Long? = null
     ): ReplayEvidence = withContext(Dispatchers.IO) {
         require(singlePlayerImmersive && asset.kind == MediaAssetKind.VIDEO && !asset.isMissing)
         require(asset.managedCopyPath != null || Uri.parse(asset.uriString).scheme == "content")
@@ -79,6 +80,8 @@ private class AndroidReplayAnalyzer(
             progress("Checking recording", Float.NaN)
             val source = hash(asset, ::checkpoint)
             val decoder = ReplayDecoder(context, asset, ::checkpoint, counter)
+            require((povRegion == null) == (povTimeUs == null))
+            if (povRegion != null) decoder.lockPov(povRegion, requireNotNull(povTimeUs))
             val result = CounterNet(context.assets).use { model ->
                 scan(decoder, model, source, adaptive, start, progress)
             }
@@ -86,7 +89,7 @@ private class AndroidReplayAnalyzer(
             check(hash(asset, ::checkpoint) == source) { "Recording changed during analysis" }
             checkpoint()
             val final = result.copy(
-                counterRegion = counter,
+                counterRegion = counter, povRegion = povRegion, povTimeUs = povTimeUs,
                 diagnostics = result.diagnostics.copy(elapsedMs = SystemClock.elapsedRealtime() - start)
             )
             progress("Saving evidence", Float.NaN)
@@ -107,19 +110,20 @@ private class AndroidReplayAnalyzer(
         val rows = mutableListOf<CounterObservation>()
         var inferenceNs = 0L
         var calls = 0
-        fun observe(frame: Int, us: Long, rgb: ByteArray, window: Int?): CounterObservation {
+        fun observe(frame: Int, us: Long, sample: ReplayDecoder.Sample, window: Int?): CounterObservation {
+            val rgb = sample.rgb
             val ratio = pixels.ratio(rgb)
-            val hit = if (ratio > HUD_THRESHOLD) {
+            val hit = if (sample.owned != false && ratio > HUD_THRESHOLD) {
                 val begin = System.nanoTime()
                 val pair = model.infer(rgb)
                 inferenceNs += System.nanoTime() - begin
                 calls++
                 pair
             } else null
-            return CounterObservation(frame, us, ticks(us), ratio, hit?.first, hit?.second, window = window)
+            return CounterObservation(frame, us, ticks(us), ratio, hit?.first, hit?.second, window = window, povOwned = sample.owned)
         }
         val baselineStart = SystemClock.elapsedRealtime()
-        decoder.decode { us, read ->
+        decoder.decodeOwned { us, read ->
             val index = times.size
             times += us
             if (index % 60 == 0) {
@@ -128,8 +132,8 @@ private class AndroidReplayAnalyzer(
                 progress("Scanning", us.toFloat() / decoder.durationUs)
             }
             if (sampler.due(ticks(us))) {
-                val rgb = read()
-                if (sampler.fresh(rgb)) rows += observe(index, us, rgb, null)
+                val sample = read()
+                if (sample.owned != null || sampler.fresh(sample.rgb)) rows += observe(index, us, sample, null)
             }
         }
         val pts = times.toLongArray()
@@ -141,7 +145,7 @@ private class AndroidReplayAnalyzer(
         val adaptiveStart = SystemClock.elapsedRealtime()
         if (adaptive) windows.forEachIndexed { index, window ->
             progress("Reviewing window ${index + 1} of ${windows.size}", index.toFloat() / windows.size)
-            decoder.decode(window.start / 6, window.endInclusive / 6) { us, read ->
+            decoder.decodeOwned(window.start / 6, window.endInclusive / 6) { us, read ->
                 if (ticks(us) >= window.start) {
                     val frame = pts.binarySearch(us)
                     check(frame >= 0) { "Dense frame absent from baseline clock" }
@@ -185,10 +189,13 @@ private class AndroidReplayAnalyzer(
 // Rebuild registry membership from observations before allowing any timeline conversion.
 internal fun verifyReplay(scan: ReplayEvidence) {
     require(scan.modelSha256 == CounterNet.SHA && scan.adaptiveEnabled)
+    require((scan.povRegion == null) == (scan.povTimeUs == null))
     for (rows in listOf(scan.baseline, scan.dense)) {
         var previous = -1
         for (r in rows) {
             require(r.frame > previous && scan.framePtsUs[r.frame] == r.ptsUs && ticks(r.ptsUs) == r.tick)
+            require((r.povOwned == null) == (scan.povRegion == null))
+            require(r.povOwned != false || (r.raw == null && r.corrected == null))
             previous = r.frame
         }
     }

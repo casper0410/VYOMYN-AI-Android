@@ -279,14 +279,14 @@ class AutoStudioViewModel(
 
     suspend fun calibrationPreview(asset: MediaAssetRef, timeUs: Long) = calibration?.preview(asset, timeUs)
 
-    fun confirmCalibration(timeUs: Long, region: HudRegion, slot: Int) {
+    fun confirmCalibration(timeUs: Long, region: HudRegion, slot: Int, povRegion: HudRegion? = null) {
         val service = calibration ?: return
         val asset = uiState.value.selectedVideos.singleOrNull() ?: return
         calibrationTask {
             val profile = service.confirm(asset, timeUs, region, slot)
             if (profile != null) {
                 val saved = service.profiles()
-                _uiState.update { it.copy(replayProfile = profile, replayProfiles = saved, calibrationOpen = false) }
+                _uiState.update { it.copy(replayProfile = profile.copy(povRegion = povRegion, povTimeUs = timeUs.takeIf { povRegion != null }), replayProfiles = saved, calibrationOpen = false) }
             } else {
                 _uiState.update {
                     it.copy(calibrationMessage = "The counter was not consistently readable. Scrub to visible gameplay and draw a tighter box.")

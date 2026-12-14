@@ -30,7 +30,8 @@ data class CounterObservation(
     val raw: Int?,
     val layoutIndex: Int?,
     val corrected: Int? = raw,
-    val window: Int? = null
+    val window: Int? = null,
+    val povOwned: Boolean? = null
 )
 
 @Serializable
@@ -83,5 +84,7 @@ data class ReplayEvidence(
     val clockHz: Int = 6_000_000,
     val ptsTimeBase: String = "1/1000000",
     val authority: String = "review_only",
-    val counterRegion: HudRegion? = null
+    val counterRegion: HudRegion? = null,
+    val povRegion: HudRegion? = null,
+    val povTimeUs: Long? = null
 )

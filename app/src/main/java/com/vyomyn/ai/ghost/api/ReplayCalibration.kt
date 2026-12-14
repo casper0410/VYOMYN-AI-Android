@@ -26,8 +26,9 @@ data class PixelRegion(val left: Int, val top: Int, val right: Int, val bottom: 
 }
 
 @Serializable
-data class ReplayHudProfile(val slot: Int, val counter: HudRegion) {
-    init { require(slot in 1..2) }
+data class ReplayHudProfile(val slot: Int, val counter: HudRegion,
+    val povRegion: HudRegion? = null, val povTimeUs: Long? = null) {
+    init { require(slot in 1..2); require((povRegion == null) == (povTimeUs == null)); require(povTimeUs == null || povTimeUs >= 0) }
 }
 
 interface ReplayCalibration {
