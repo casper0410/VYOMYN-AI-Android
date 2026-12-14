@@ -5,6 +5,7 @@ import com.vyomyn.ai.VyomynApplication
 import com.vyomyn.ai.domain.model.MediaAssetKind
 import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.ghost.api.ReplayAnalyzer
+import com.vyomyn.ai.ghost.api.ReplayHudProfile
 import com.vyomyn.ai.ghost.integration.LocalGhostEngineGateway
 import java.io.File
 import kotlinx.coroutines.CoroutineStart
@@ -16,6 +17,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowStatFs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -60,14 +62,25 @@ class ReplayLifecycleTest {
         val storage = app.container.storageManager
         val gateway = app.container.ghostGateway
         val input = asset.copy(managedCopyPath = File(app.cacheDir, "never-created.mp4").path)
-        for (immersive in listOf(false, true, true)) {
-            val error = runCatching {
-                gateway.replayAnalyzer!!.analyze("missing", input, immersive, true) { _, _ -> }
-            }.exceptionOrNull()
-            if (!immersive) assertTrue(error is IllegalArgumentException)
-            else assertTrue(error.toString(), error is java.io.FileNotFoundException)
-            assertFalse(storage.hasActiveProjectLease("missing"))
-            assertFalse(gateway.operationCoordinator.isOperationActive.value)
+        // Exercise missing-file cleanup independently of the test host's free space.
+        ShadowStatFs.registerStats(app.filesDir, 262_144, 131_072, 131_072)
+        try {
+            val analyzer = checkNotNull(gateway.replayAnalyzer)
+            val error = runCatching { analyzer.analyze("missing", input, false, true) { _, _ -> } }.exceptionOrNull()
+            assertTrue(error is IllegalArgumentException)
+            repeat(2) {
+                val missing = runCatching { analyzer.analyze("missing", input, true, true) { _, _ -> } }.exceptionOrNull()
+                assertTrue(missing.toString(), missing is java.io.FileNotFoundException)
+                val calibrated = runCatching {
+                    analyzer.analyzeCalibrated("missing", input, ReplayHudProfile(1, DEFAULT_COUNTER_REGION), true) { _, _ -> }
+                }.exceptionOrNull()
+                assertTrue(calibrated.toString(), calibrated is java.io.FileNotFoundException)
+                assertFalse(storage.hasActiveProjectLease("missing"))
+                assertFalse(gateway.operationCoordinator.isOperationActive.value)
+                assertFalse(app.container.resourcePolicyManager.mediaStage.isLocked)
+            }
+        } finally {
+            ShadowStatFs.unregisterStats(app.filesDir)
         }
     }
 }
