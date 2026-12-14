@@ -58,7 +58,8 @@ data class AutoStudioUiState(
     val replayProfiles: List<ReplayHudProfile> = emptyList(),
     val calibrationOpen: Boolean = false,
     val calibrating: Boolean = false,
-    val calibrationMessage: String? = null
+    val calibrationMessage: String? = null,
+    val gemmaInstalled: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -88,7 +89,8 @@ class AutoStudioViewModel(
     private val _uiState = MutableStateFlow(
         AutoStudioUiState(
             step = initialStep,
-            draftProjectId = initialDraftId
+            draftProjectId = initialDraftId,
+            gemmaInstalled = container.montageService.gemmaInstalled()
         )
     )
     val uiState: StateFlow<AutoStudioUiState> = _uiState.asStateFlow()
@@ -344,7 +346,9 @@ class AutoStudioViewModel(
             _uiState.update { it.copy(scanMessage = "Planning and validating clips", measured = null) }
             val doc = container.montageService.resolve(draft, scan)
             buildMix(doc)
-            _uiState.update { it.copy(scanMessage = "Saving montage") }
+            _uiState.update { it.copy(scanMessage = "Saving montage",
+                statusNotice = if (it.gemmaInstalled && doc.gemmaSelection == null)
+                    "GHOST used native creative editing (no valid E4B selection)." else null) }
             check(repository.loadProjectDocument(doc.id) == draft) { "Draft changed during analysis." }
             val saved = repository.commitProjectNow(doc).getOrThrow()
             playhead = 0L
@@ -394,6 +398,23 @@ class AutoStudioViewModel(
                 _uiState.update { it.copy(importError = e.message ?: "Cannot import media.") }
             } finally {
                 _uiState.update { it.copy(isImporting = false) }
+            }
+        }
+    }
+
+    fun importGemma(uri: Uri) {
+        if (uiState.value.isImporting || uiState.value.scanning || uiState.value.calibrating) return
+        _uiState.update { it.copy(isImporting = true, importError = null) }
+        viewModelScope.launch {
+            try {
+                container.montageService.installGemma(uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(importError = e.message ?: "Unable to import E4B.") }
+            } finally {
+                _uiState.update { it.copy(isImporting = false,
+                    gemmaInstalled = container.montageService.gemmaInstalled()) }
             }
         }
     }

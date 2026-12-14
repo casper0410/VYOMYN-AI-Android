@@ -245,6 +245,10 @@ fun AutoStudioWorkflowScreen(
         uri?.let { viewModel.importMusicUri(it) }
     }
 
+    val gemmaPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        uri?.let(viewModel::importGemma)
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
@@ -311,6 +315,7 @@ fun AutoStudioWorkflowScreen(
                     state = state,
                     onPickMusic = { safMusicPicker.launch(arrayOf("audio/*")) },
                     onClearMusic = viewModel::clearMusic,
+                    onPickGemma = { gemmaPicker.launch(arrayOf("*/*")) },
                     onSelectOutput = viewModel::setExportOutput,
                     onNext = if (viewModel.canAnalyzeReplay) viewModel::analyze else onOpenGhostManagement,
                     enabled = viewModel.canAnalyzeReplay,
@@ -440,6 +445,7 @@ private fun AutoStepConfigure(
     state: AutoStudioUiState,
     onPickMusic: () -> Unit,
     onClearMusic: () -> Unit,
+    onPickGemma: () -> Unit,
     onSelectOutput: (ExportResolution, Int) -> Unit,
     onNext: () -> Unit,
     enabled: Boolean,
@@ -448,6 +454,11 @@ private fun AutoStepConfigure(
     Column(modifier = modifier.fillMaxWidth()) {
         Text("Music and output", style = MaterialTheme.typography.headlineSmall)
         Text("Music is optional. GHOST sets the length from gameplay.")
+        TextButton(onClick = onPickGemma, enabled = !state.isImporting) {
+            Text(if (state.gemmaInstalled) "Replace local GHOST E4B model" else "Import local GHOST E4B model")
+        }
+        if (state.gemmaInstalled) Text("Local model installed; native fallback if unavailable.",
+            style = MaterialTheme.typography.bodySmall)
         state.importError?.let { Text(it, color = ObsidianColors.StatusWarning) }
         if (state.isImporting) CircularProgressIndicator(color = ObsidianColors.OrangeCore)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp),

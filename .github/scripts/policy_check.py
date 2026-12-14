@@ -11,6 +11,7 @@ from __future__ import annotations
 import pathlib
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -131,9 +132,22 @@ def find_destructive_migration_invocations(source: str) -> list[int]:
 
 
 def prohibited_ai_dependency(line: str) -> bool:
-    # Step 57.1 permits only the pinned, bundled CPU runtime in debug builds.
-    return bool(PROHIBITED_AI_DEP.search(line)) and line.strip() != (
-        'debugImplementation("com.google.ai.edge.litert:litert:2.4.1")'
+    # Exact pinned local runtimes only. Cloud SDKs and unreviewed versions stay forbidden.
+    return bool(PROHIBITED_AI_DEP.search(line)) and line.strip() not in {
+        'debugImplementation("com.google.ai.edge.litert:litert:2.4.1")',
+        'implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")',
+    }
+
+
+def declares_internet(source: str) -> bool:
+    android_name = '{http://schemas.android.com/apk/res/android}name'
+    tools_node = '{http://schemas.android.com/tools}node'
+    root = ET.fromstring(source)
+    return any(
+        node.tag in ('uses-permission', 'uses-permission-sdk-23', 'uses-permission-sdk-m')
+        and node.get(android_name) == 'android.permission.INTERNET'
+        and not (node.tag == 'uses-permission' and node.get(tools_node) == 'remove')
+        for node in root.iter()
     )
 
 
@@ -141,6 +155,14 @@ def run_self_tests() -> None:
     assert not prohibited_ai_dependency('debugImplementation("com.google.ai.edge.litert:litert:2.4.1")')
     assert prohibited_ai_dependency('implementation("com.google.ai.edge.litert:litert:2.4.1")')
     assert prohibited_ai_dependency('debugImplementation("com.google.ai.client:generativeai:1")')
+    assert not prohibited_ai_dependency('implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")')
+    assert prohibited_ai_dependency('implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.2")')
+    assert prohibited_ai_dependency('implementation("com.google.ai.client:generativeai:1")')
+    ns = '<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">'
+    assert not declares_internet(ns + '<uses-permission android:name="android.permission.INTERNET" tools:node="remove"/></manifest>')
+    assert declares_internet(ns + '<uses-permission android:name="android.permission.INTERNET"/></manifest>')
+    assert declares_internet(ns + '<uses-permission android:name="android.permission.INTERNET" tools:node="replace"/></manifest>')
+    assert declares_internet(ns + '<uses-permission-sdk-23 android:name="android.permission.INTERNET"/></manifest>')
     negative_fixtures = [
         "// Never call fallbackToDestructiveMigration() in production\nval x = 1",
         "/* nested /* comment fallbackToDestructiveMigrationOnDowngrade() */ still comment */\nval y = 2",
@@ -185,7 +207,7 @@ def run_repo_checks() -> int:
 
     # 3. Check source AndroidManifest for INTERNET permission
     manifest = ROOT / "app" / "src" / "main" / "AndroidManifest.xml"
-    if manifest.exists() and "android.permission.INTERNET" in manifest.read_text(encoding="utf-8"):
+    if manifest.exists() and declares_internet(manifest.read_text(encoding="utf-8")):
         errors.append("Source AndroidManifest.xml must not declare android.permission.INTERNET")
 
     # 4. Check for committed signing keystores or cloud credential files

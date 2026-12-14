@@ -105,6 +105,25 @@ internal object MontageAudio {
         }
     }
 
+    /** Analyze the existing music clock before the director runs; no video decoding. */
+    fun creativeCandidates(context: Context, doc: ProjectDocument, check: () -> Unit): Direction.Plan {
+        val plan = requireNotNull(doc.montagePlan)
+        val song = doc.assets.singleOrNull { it.id == doc.autoConfig.musicAssetId }
+            ?: return Direction.plan(doc)
+        if (song.durationUs !in 100_000L..600_000_000L || doc.totalDurationUs !in 1L..600_000_000L ||
+            context.cacheDir.usableSpace <= workspace(doc) + 64L*1024*1024) return Direction.plan(doc)
+        val raw = File.createTempFile("gemma-song-", ".f32", context.cacheDir)
+        try {
+            decodeSong(context, doc, song, raw, check)
+            var cues = emptyList<BeatSync.Cue>()
+            StereoBus(raw, StreamingPcm.framesFor(song.durationUs).toInt()).use { bus ->
+                GhostMix.arrange(bus, StreamingPcm.framesFor(doc.totalDurationUs).toInt(),
+                    targets(plan), check) { cues = it }
+            }
+            return Direction.plan(doc, cues)
+        } finally { raw.delete() }
+    }
+
     fun render(context: Context, doc: ProjectDocument, output: File, effect: (androidx.media3.common.Effect) -> Unit, check: () -> Unit): File {
         val plan = requireNotNull(doc.montagePlan)
         EditNet.verifyTimeline(doc,plan)

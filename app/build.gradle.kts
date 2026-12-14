@@ -83,6 +83,7 @@ ksp {
 }
 
 dependencies {
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
