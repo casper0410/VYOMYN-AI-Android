@@ -3,38 +3,50 @@ package com.vyomyn.ai.ghost.sniper
 import com.vyomyn.ai.domain.model.AutoMontageMode
 import com.vyomyn.ai.domain.model.ProjectDocument
 import kotlin.math.abs
+import kotlin.math.PI
+import kotlin.math.sin
 
 /** One optional, duration-neutral ramp per qualified shot sequence. All changed
  * rates are outside shot uncertainty, counter brackets, and transition wings. */
 internal object SniperMotion {
-    private const val STEP_US = 48_000L
-    private val slow = floatArrayOf(.97f, .92f, .85f, .81f, .85f, .92f, .97f)
-    private val rates = slow + slow.map { (1.0 / (2.0 - 1.0 / it)).toFloat() }.toFloatArray()
-    val durationUs: Long get() = STEP_US * rates.size
+    private val legacy = floatArrayOf(.97f, .92f, .85f, .81f, .85f, .92f, .97f)
+    private val smooth = FloatArray(12) { index ->
+        val amplitude = sin(PI * (index + 1) / 13)
+        1f - .23f * (amplitude * amplitude).toFloat()
+    }
+    private val legacyRates = compensated(legacy)
+    private val smoothRates = compensated(smooth)
+    private fun compensated(slow: FloatArray) =
+        slow + slow.map { (1.0 / (2.0 - 1.0 / it)).toFloat() }.toFloatArray()
 
-    data class Ramp(val clipStartUs: Long, val startOffsetUs: Long) {
+    data class Ramp(val clipStartUs: Long, val startOffsetUs: Long, val fine: Boolean = false) {
+        private val stepUs get() = if (fine) 24_000L else 48_000L
+        private val rates get() = if (fine) smoothRates else legacyRates
+        val durationUs: Long get() = stepUs * rates.size
         val endOffsetUs: Long get() = startOffsetUs + durationUs
         val outputStartUs: Long get() = clipStartUs + startOffsetUs
 
         fun rateAt(sourceOffsetUs: Long): Float = if (sourceOffsetUs in startOffsetUs until endOffsetUs)
-            rates[((sourceOffsetUs - startOffsetUs) / STEP_US).toInt()] else 1f
+            rates[((sourceOffsetUs - startOffsetUs) / stepUs).toInt()] else 1f
 
         fun nextChangeAfter(sourceOffsetUs: Long): Long? = when {
             sourceOffsetUs < startOffsetUs -> startOffsetUs
             sourceOffsetUs >= endOffsetUs -> null
-            else -> startOffsetUs + ((sourceOffsetUs - startOffsetUs) / STEP_US + 1) * STEP_US
+            else -> startOffsetUs + ((sourceOffsetUs - startOffsetUs) / stepUs + 1) * stepUs
         }
 
         fun sourceTime(outputUs: Double): Double {
             if (outputUs < outputStartUs || outputUs >= outputStartUs + durationUs) return outputUs
             var remaining = outputUs - outputStartUs
             for ((i, rate) in rates.withIndex()) {
-                val length = STEP_US / rate.toDouble()
-                if (remaining < length) return outputStartUs + i * STEP_US + remaining * rate
+                val length = stepUs / rate.toDouble()
+                if (remaining < length) return outputStartUs + i * stepUs + remaining * rate
                 remaining -= length
             }
             return outputStartUs + durationUs.toDouble()
         }
+
+        internal fun neutralDuration() = abs(rates.sumOf { stepUs / it.toDouble() } - durationUs) <= 1.0
     }
 
     fun ramps(doc: ProjectDocument): Map<String, Ramp> {
@@ -51,28 +63,31 @@ internal object SniperMotion {
                 for (event in protected) {
                     val impact = impacts[event.id] ?: continue
                     if (event.reviewRequired) continue
-                    val start = maxOf((event.protectEndExclusiveTick + 5) / 6,
-                        (impact.sourceTick + impact.uncertaintyTicks + 5) / 6) + 120_000L
-                    val end = start + durationUs
-                    val globalStart = clip.timelineStartUs + start - clip.sourceStartUs
-                    if (globalStart - lastRamp < 2_500_000L ||
-                        end + 180_000L > clip.sourceEndUs ||
-                        start - impact.sourceTick / 6 > 1_000_000L) continue
-                    if (protected.any {
-                            val shot = impacts[it.id]
-                            val lower = minOf(it.protectStartTick, shot?.let { s -> s.sourceTick - s.uncertaintyTicks }
-                                ?: it.protectStartTick)
-                            val upper = maxOf(it.protectEndExclusiveTick, shot?.let { s -> s.sourceTick + s.uncertaintyTicks }
-                                ?: it.protectEndExclusiveTick)
-                            (start - 100_000) * 6 < upper && lower < (end + 100_000) * 6
-                        }) continue
-                    val offset = start - clip.sourceStartUs
-                    if (offset < 180_000L) continue
-                    // Verify the rate representation stays neutral before allowing it
-                    // to share an already bound soundtrack and protected timeline.
-                    if (abs(rates.sumOf { STEP_US / it.toDouble() } - durationUs) > 1.0) continue
-                    put(clip.id, Ramp(clip.timelineStartUs, offset))
-                    lastRamp = globalStart
+                    val fine = impact.acousticTick != null
+                    val length = Ramp(0, 0, fine).durationUs
+                    val margin = if (fine) 64_000L else 100_000L
+                    val after = maxOf((event.protectEndExclusiveTick + 5) / 6,
+                        (impact.sourceTick + impact.uncertaintyTicks + 5) / 6) + if (fine) 80_000L else 120_000L
+                    val starts = if (fine) listOf(impact.beatTick / 6 - margin - 8_000 - length, after) else listOf(after)
+                    val start = starts.firstOrNull { a ->
+                        val end = a + length
+                        val globalStart = clip.timelineStartUs + a - clip.sourceStartUs
+                        globalStart - lastRamp >= 2_500_000L && end + 180_000L <= clip.sourceEndUs &&
+                            a - clip.sourceStartUs >= (if (fine) 100_000L else 180_000L) &&
+                            a - impact.sourceTick / 6 <= 1_000_000L && protected.none {
+                                val shot = impacts[it.id]
+                                val lower = shot?.let { s ->
+                                    minOf(it.protectStartTick, s.sourceTick - s.uncertaintyTicks, s.beatTick)
+                                } ?: it.protectStartTick
+                                val upper = maxOf(it.protectEndExclusiveTick,
+                                    shot?.let { s -> s.sourceTick + s.uncertaintyTicks } ?: it.protectEndExclusiveTick)
+                                (a - margin) * 6 < upper && lower < (end + margin) * 6
+                            }
+                    } ?: continue
+                    val ramp = Ramp(clip.timelineStartUs, start - clip.sourceStartUs, fine)
+                    if (!ramp.neutralDuration()) continue
+                    put(clip.id, ramp)
+                    lastRamp = ramp.outputStartUs
                     break
                 }
             }

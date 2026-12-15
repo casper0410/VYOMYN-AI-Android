@@ -7,7 +7,8 @@ import kotlinx.serialization.Serializable
 
 /** A user's choices apply only to the evidence digest on the enclosing montage plan. */
 @Serializable
-data class ScanReviewDecision(val confirmedIds: List<String> = emptyList())
+data class ScanReviewDecision(val confirmedIds: List<String> = emptyList(),
+                              val diagnosticSubset: List<String>? = null)
 
 internal object ScanReview {
     data class Queue(
@@ -21,7 +22,12 @@ internal object ScanReview {
             require(ids.size == decision.confirmedIds.size && ids.all { id -> reviewable.any { it.id == id } }) {
                 "Candidate review no longer matches this scan."
             }
-            return (ready + reviewable.filter { it.id in ids }).sortedBy { it.firstChangedTick }
+            val selected = decision.diagnosticSubset?.let { subset ->
+                require(com.vyomyn.ai.BuildConfig.DEVICE_DIAGNOSTICS && subset.isNotEmpty() &&
+                    subset.distinct().size == subset.size && subset.all { id -> ready.any { it.id == id } })
+                ready.filter { it.id in subset }
+            } ?: ready
+            return (selected + reviewable.filter { it.id in ids }).sortedBy { it.firstChangedTick }
         }
     }
 

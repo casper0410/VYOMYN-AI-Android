@@ -16,6 +16,7 @@ import com.vyomyn.ai.media.effects.GhostEffect
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal object MontageAudio {
+    private const val maxDurationUs = BeatSync.MAX_SECONDS * 1_000_000L
     fun active(doc: ProjectDocument) = doc.hasPinnedMontage &&
         (doc.audioClips.isNotEmpty() || doc.assets.any { it.id == doc.montagePlan?.assetId && it.hasAudio })
 
@@ -78,9 +79,8 @@ internal object MontageAudio {
         val song = doc.assets.singleOrNull { it.id == doc.autoConfig.musicAssetId && it.kind == MediaAssetKind.AUDIO }
             ?: error("Select music before planning sniper synchronization.")
         val cache = context.cacheDir
-        val limitUs = 600_000_000L
-        require(song.durationUs in 100_000L..limitUs && doc.totalDurationUs in 1L..limitUs) {
-            "Sniper beat planning supports up to ten minutes."
+        require(song.durationUs in 100_000L..maxDurationUs && doc.totalDurationUs in 1L..maxDurationUs) {
+            "Sniper beat planning supports up to twelve minutes."
         }
         val reserve = 64L * 1024 * 1024
         require(cache.usableSpace > workspace(doc) + reserve) { "Free more space for sniper beat planning." }
@@ -120,9 +120,9 @@ internal object MontageAudio {
     fun creativeCandidates(context: Context, doc: ProjectDocument, check: () -> Unit): Direction.Plan {
         val plan = requireNotNull(doc.montagePlan)
         val song = doc.assets.singleOrNull { it.id == doc.autoConfig.musicAssetId }
-            ?: return Direction.plan(doc)
-        if (song.durationUs !in 100_000L..600_000_000L || doc.totalDurationUs !in 1L..600_000_000L ||
-            context.cacheDir.usableSpace <= workspace(doc) + 64L*1024*1024) return Direction.plan(doc)
+            ?: return Direction.plan(doc, allSafeJoins = true)
+        if (song.durationUs !in 100_000L..maxDurationUs || doc.totalDurationUs !in 1L..maxDurationUs ||
+            context.cacheDir.usableSpace <= workspace(doc) + 64L*1024*1024) return Direction.plan(doc, allSafeJoins = true)
         val raw = File.createTempFile("gemma-song-", ".f32", context.cacheDir)
         try {
             decodeSong(context, doc, song, raw, check)
@@ -130,12 +130,26 @@ internal object MontageAudio {
             StereoBus(raw, StreamingPcm.framesFor(song.durationUs).toInt()).use { bus ->
                 val pins = context.getSharedPreferences("ghost_creative_v1", Context.MODE_PRIVATE)
                 val legacyKey = "${doc.id}/${plan.revision}/${plan.evidenceSha256}/${song.id}"
-                val peaks = if (Small0Music.enabled && !pins.contains(legacyKey))
+                val sniper = doc.sniperSync
+                val peaks = if (sniper != null) doc.sniperMusicPeaks
+                    else if (Small0Music.enabled && !pins.contains(legacyKey))
                     Small0Music.analyze(context, bus, pcmHash(raw, check), check) else null
-                GhostMix.arrange(bus, StreamingPcm.framesFor(doc.totalDurationUs).toInt(),
-                    targets(plan), check, peaks) { cues = it }
+                val verified = doc.sniperVisualImpacts
+                val baseline = if (sniper == null) plan else plan.copy(spans = sniper.originalSpans)
+                val targets = if (sniper != null || verified.any { it.acousticTick != null })
+                    SniperSync.targets(baseline, sniper?.impacts ?: verified, includeProxies = sniper?.version == 1)
+                    else targets(baseline)
+                val frames = StreamingPcm.framesFor(doc.totalDurationUs).toInt()
+                var original = emptyList<BeatSync.Cue>()
+                val warp = GhostMix.arrange(bus, frames, targets, check, peaks,
+                    sourceRhythm = { original = it }) { cues = it }
+                if (sniper?.version == 2) {
+                    val wsola = Wsola()
+                    cues = wsola.mapCues(bus, frames, wsola.offsets(bus, frames, warp, check), original, check)
+                    SniperSync.verifyCues(baseline, sniper, cues)
+                }
             }
-            return Direction.plan(doc, cues)
+            return Direction.plan(doc, cues, allSafeJoins = true)
         } finally { raw.delete() }
     }
 
@@ -169,7 +183,10 @@ internal object MontageAudio {
         }
         try {
             val sniper = doc.sniperSync
-            val points = if (sniper?.version == 2) SniperSync.targets(plan, sniper.impacts, includeProxies = false)
+            val verified = sniper?.takeIf { it.version == 2 }?.impacts ?: doc.sniperVisualImpacts
+            val newImpacts = verified.filter { it.acousticTick != null }
+            val points = if (sniper?.version == 2 || newImpacts.isNotEmpty())
+                SniperSync.targets(plan, verified, includeProxies = false)
                 else targets(plan)
             val musicTargets = if (sniper == null) points else {
                 require(song?.id == sniper.musicAssetId) { "Sniper soundtrack changed." }
@@ -259,7 +276,7 @@ internal object MontageAudio {
             progress("Verifying stereo mix", null)
             val sha = java.security.MessageDigest.getInstance("SHA-256")
             val visualRevision = doc.sniperVisualImpacts.isNotEmpty()
-            val visualFingerprint = if (visualRevision) creative.toString()
+            val visualFingerprint = if (visualRevision) creative.copy(beats = emptyList()).toString().removeSuffix(", beats=[])") + ")"
                 else "Plan(joins=${creative.joins}, accents=${creative.accents})"
             sha.update(visualFingerprint.toByteArray())
             if (visualRevision) sha.update(ramps.toString().toByteArray())
@@ -277,6 +294,7 @@ internal object MontageAudio {
             }
             val fingerprint = sha.digest().joinToString("") { "%02x".format(it) }
             val key = legacyKey + when {
+                newImpacts.isNotEmpty() -> "/sniper-acoustic-v2"
                 visualRevision -> "/sniper-visual-v1"
                 sniper != null -> "/sniper-v1"
                 experimentalNormal -> "/small0-v1"

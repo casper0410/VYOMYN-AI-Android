@@ -13,7 +13,7 @@ internal data class ShotTransient(val tick: Long, val strength: Double, val soft
 
 /** Streaming five-millisecond energy and high-frequency rise, with a rolling background.
  * Detects acoustic impulses. Weapon identity and ownership require separate evidence. */
-internal class ShotAudio {
+internal class ShotAudio(private val trace: ((String, String) -> Unit)? = null) {
     private val energyHistory = DoubleArray(30)
     private val edgeHistory = DoubleArray(30)
     private val previous = DoubleArray(2)
@@ -24,9 +24,16 @@ internal class ShotAudio {
     private var energy = 0.0
     private var edges = 0.0
     private var blockTick = 0L
+    private var peakTick = 0L
+    private var peakEdge = 0.0
     private var nextTick = 0.0
     private var previousEdge = 0.0
     private var lastPeak = Long.MIN_VALUE / 2
+    private var burstEdge = 0.0
+    private var rearmed = false
+    private var shortEdge = 0.0
+    private var shortSamples = 0
+    private var minimumSinceBurst = Double.POSITIVE_INFINITY
     private val peaks = mutableListOf<ShotTransient>()
 
     fun transients(): List<ShotTransient> = peaks.toList()
@@ -37,7 +44,10 @@ internal class ShotAudio {
         require(pcm.remaining() % (bytes * channels) == 0)
         val step = 6_000_000.0 / rate
         val first = ptsUs * 6L
-        if (abs(first - nextTick) > 2 * step) {
+        val discontinuity = abs(first - nextTick) > 2 * step
+        val anchor = if (discontinuity) first.toDouble() else nextTick
+        if (discontinuity) {
+            trace?.invoke("pcmClock", "ptsUs=$ptsUs deltaTicks=${first - nextTick} rate=$rate channels=$channels float=$floating")
             // Re-prime after a gap. The discontinuity itself is not a gunshot.
             samples = 0
             energy = 0.0
@@ -45,25 +55,49 @@ internal class ShotAudio {
             historyCount = 0
             position = 0
             previousEdge = 0.0
+            burstEdge = 0.0
+            rearmed = false
+            shortEdge = 0.0
+            shortSamples = 0
+            minimumSinceBurst = Double.POSITIVE_INFINITY
             previous.fill(0.0)
         }
         var frame = 0L
         val blockSize = rate / 200
         while (pcm.hasRemaining()) {
-            if (samples == 0) blockTick = first + (frame * step).toLong()
+            val sampleTick = (anchor + frame * step).toLong()
+            if (samples == 0) {
+                blockTick = sampleTick
+                peakTick = sampleTick
+                peakEdge = 0.0
+            }
+            var sampleEdge = 0.0
             for (channel in 0 until channels) {
                 val x = if (floating) pcm.getFloat().toDouble() else pcm.getShort() / 32768.0
                 require(x.isFinite())
                 val difference = x - previous[channel]
                 previous[channel] = x
                 energy += x * x
-                edges += difference * difference
+                sampleEdge += difference * difference
+            }
+            edges += sampleEdge
+            shortEdge += sampleEdge
+            shortSamples++
+            if (shortSamples == rate / 1000) {
+                if (burstEdge > 0 && sampleTick - lastPeak >= 12 * TICKS_PER_MS)
+                    minimumSinceBurst = minOf(minimumSinceBurst, shortEdge / (shortSamples * channels))
+                shortEdge = 0.0
+                shortSamples = 0
+            }
+            if (sampleEdge > peakEdge) {
+                peakEdge = sampleEdge
+                peakTick = sampleTick
             }
             samples++
             frame++
             if (samples == blockSize) finishBlock(channels)
         }
-        nextTick = first + frame * step
+        nextTick = anchor + frame * step
     }
 
     private fun median(history: DoubleArray): Double {
@@ -75,7 +109,7 @@ internal class ShotAudio {
     private fun finishBlock(channels: Int) {
         val total = energy / (samples * channels)
         val high = edges / (samples * channels)
-        if (historyCount >= 12 && total >= .00024 && high >= total * .025) {
+        if (historyCount >= 12) {
             val baseline = median(energyHistory)
             val noise = median(edgeHistory)
             val rise = total / maxOf(baseline, .00004)
@@ -83,15 +117,32 @@ internal class ShotAudio {
             val legacy = total >= .0006 && high >= total * .09 && rise >= 5 && attack >= 5
             // A short attack can be masked by a loud bed or rounded by capture compression.
             // Require a new edge burst as well as the median-relative energy rise.
-            val soft = rise >= 3.5 && attack >= 3 && high >= maxOf(previousEdge * 2.5, .00008)
+            val soft = total >= .00024 && high >= total * .025 && rise >= 3.5 && attack >= 3 &&
+                high >= maxOf(previousEdge * 2.5, .00008)
+            // A fresh rise after the signal returned towards the bed is a separate
+            // candidate, even inside the ringing interval. Visual attribution still
+            // has to disambiguate every compatible attack.
+            if (!legacy && !soft && burstEdge > 0 && high <= burstEdge / 4 && total <= maxOf(baseline, .0006)) {
+                rearmed = true
+            }
             val previousPeak = peaks.lastOrNull()
-            val separated = blockTick - lastPeak >= 45 * TICKS_PER_MS
+            // A fixed 5 ms grid can split the valley across two blocks. Require a
+            // substantially stronger new attack and a dip relative to the prior burst.
+            val renewedAttack = legacy && peakTick - lastPeak >= 15 * TICKS_PER_MS &&
+                minimumSinceBurst <= burstEdge / 4 && high >= burstEdge * 3
+            val separated = rearmed || renewedAttack || peakTick - lastPeak >= 45 * TICKS_PER_MS
             if ((legacy || soft) && (separated || (legacy && previousPeak?.soft == true))) {
                 val strength = minOf(rise, attack, 20.0)
-                val onset = if (!separated && blockTick - lastPeak <= 10 * TICKS_PER_MS) lastPeak else blockTick
+                val onset = if (!separated && peakTick - lastPeak <= 10 * TICKS_PER_MS) lastPeak else peakTick
                 if (!separated) peaks.removeAt(peaks.lastIndex)
                 peaks += ShotTransient(onset, strength, soft = !legacy)
                 lastPeak = onset
+                burstEdge = high
+                rearmed = false
+                minimumSinceBurst = Double.POSITIVE_INFINITY
+                trace?.invoke("attack", "tick=$onset block=$blockTick energy=$total edge=$high rise=$rise attack=$attack strength=$strength soft=${!legacy}")
+            } else if (legacy || soft) {
+                trace?.invoke("ringing", "tick=$peakTick rise=$rise attack=$attack prior=$lastPeak")
             }
         }
         previousEdge = high
@@ -265,7 +316,7 @@ internal object ShotImpactDetector {
                            val uncertainty: Long, val confidence: Int)
 
     fun analyze(window: Window, audio: List<ShotTransient>, frames: List<ShotVisualFrame>, plan: MontagePlan,
-                excludedCounters: List<CounterChange> = emptyList()): Result {
+                excludedCounters: List<CounterChange> = emptyList(), trace: ((String, String) -> Unit)? = null): Result {
         if (audio.isEmpty() || frames.size < 2) return Result(emptyList(), "missing-corroboration")
         require(frames.zipWithNext().all { (a, b) -> a.tick < b.tick })
         require(audio.zipWithNext().all { (a, b) -> a.tick < b.tick })
@@ -277,6 +328,7 @@ internal object ShotImpactDetector {
             val whiteOnset = frame.armCount >= 3 && frame.marker >= 28 && prior.marker < 22
             val redOnset = frame.redMarker >= 10 && (prior.redMarker < 6 ||
                 (prior.redMarker < 10 && frame.redMarker - prior.redMarker >= 10))
+            if (whiteOnset || redOnset) trace?.invoke("marker", "tick=${frame.tick} red=${frame.redMarker} priorRed=${prior.redMarker} white=${frame.marker} arms=${frame.armCount} spacing=$spacing cut=${frame.cut || prior.cut}")
             if (frame.cut || prior.cut || spacing > 50 * TICKS_PER_MS || (!whiteOnset && !redOnset)) continue
             val impulses = audio.filter { frame.tick - it.tick in -15 * TICKS_PER_MS..95 * TICKS_PER_MS }
             if (impulses.isEmpty()) continue
@@ -293,7 +345,9 @@ internal object ShotImpactDetector {
             val firing = neighborhood.filter {
                 (it.flash || it.localMotion) &&
                     it.tick - impulse.tick in -43 * TICKS_PER_MS..firingLead * TICKS_PER_MS
-            }.minByOrNull { abs(it.tick - impulse.tick) } ?: continue
+            }.minByOrNull { abs(it.tick - impulse.tick) }
+            trace?.invoke("recoil", "marker=${frame.tick} audio=${impulse.tick} leadLimitMs=$firingLead recoil=${firing?.tick} flash=${firing?.flash} motion=${firing?.localMotion}")
+            if (firing == null) continue
             if (impulse.soft) {
                 // A weaker acoustic cue needs a strong marker and closer firing evidence.
                 val strongMarker = (redOnset && frame.redMarker >= 14) || (whiteOnset && frame.armCount == 4)
@@ -303,6 +357,7 @@ internal object ShotImpactDetector {
             val confidence = 60 + (if (frame.armCount == 4 || redOnset) 10 else 0) +
                 (if (firing.flash) 10 else 0) + (if (firing.localMotion) 10 else 0) +
                 (if (impulse.strength >= 8) 10 else 0)
+            trace?.invoke("score", "tick=${frame.tick} score=$confidence minimum=80")
             if (confidence >= 80) hits += Hit(frame, impulse, firing, maxOf(10 * TICKS_PER_MS, spacing), confidence)
         }
         if (hits.isEmpty()) return Result(emptyList(), "no-corroborated-hit")
@@ -346,7 +401,7 @@ internal object ShotImpactDetector {
             nextHit = index + 1
             val signal = hits[index]
             SniperImpact(event.id, signal.frame.tick, signal.uncertainty,
-                "ghost-av-impact/1:${signal.confidence}:${signal.audio.tick}:${signal.fire.tick}")
+                "ghost-av-impact/1:${signal.confidence}:${signal.audio.tick}:${signal.fire.tick}", signal.audio.tick)
         }
         return Result(impacts, null)
     }

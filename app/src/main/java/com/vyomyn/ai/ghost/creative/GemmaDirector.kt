@@ -3,10 +3,12 @@ package com.vyomyn.ai.ghost.creative
 import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import com.vyomyn.ai.feature.diagnostics.BenchmarkTrace
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.vyomyn.ai.domain.model.AutoMontageMode
 import com.vyomyn.ai.domain.model.ProjectDocument
 import java.io.File
 import java.io.FileOutputStream
@@ -19,6 +21,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
+import org.json.JSONArray
+import org.json.JSONObject
 
 internal class GemmaDirector(private val context: Context) {
     companion object {
@@ -73,15 +78,20 @@ internal class GemmaDirector(private val context: Context) {
         return !info.lowMemory && info.availMem >= 4L * 1024 * 1024 * 1024
     }
 
-    private suspend fun infer(prompt: String, check: () -> Unit): String? {
+    private data class Inference(val raw: String?, val backend: String?, val reason: String? = null,
+                                 val generationMs: Long? = null)
+
+    private suspend fun infer(prompt: String, check: () -> Unit): Inference {
         if (!installed() || !enoughMemory()) {
-            BenchmarkTrace.hit("Gemma.skipped", if (!installed()) "model absent" else "memory gate")
-            return null
+            val reason = if (!installed()) "model-absent" else "memory-gate"
+            BenchmarkTrace.hit("Gemma.skipped", reason)
+            return Inference(null, null, reason)
         }
         // Only retry on a recoverable runtime/initialization error; never swallow cancellation.
+        var lastFailure = "inference-failed"
         for (backend in listOf(Backend.GPU(), Backend.CPU())) {
             check()
-            if (!enoughMemory()) return null
+            if (!enoughMemory()) return Inference(null, null, "memory-gate")
             try {
                 val result = withTimeoutOrNull(150_000L) {
                     Engine(EngineConfig(modelPath = model.absolutePath, backend = backend,
@@ -91,63 +101,125 @@ internal class GemmaDirector(private val context: Context) {
                         check()
                         engine.createConversation().use { conversation ->
                             val text = StringBuilder()
+                            val start = SystemClock.elapsedRealtime()
                             conversation.sendMessageAsync(prompt).collect { message ->
                                 check()
                                 text.append(message.toString())
                                 require(text.length <= 4096) { "Creative response exceeded limit." }
                             }
-                            text.toString()
+                            Inference(text.toString(), backend.javaClass.simpleName,
+                                generationMs = SystemClock.elapsedRealtime() - start)
                         }
                     }
                 }
                 BenchmarkTrace.hit(if (result != null) "Gemma.inference.completed" else "Gemma.inference.timeout", backend.javaClass.simpleName)
-                return result
+                return result ?: Inference(null, backend.javaClass.simpleName, "timeout")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                BenchmarkTrace.hit("Gemma.inference.failed", e.javaClass.simpleName)
+                lastFailure = e.javaClass.simpleName
+                BenchmarkTrace.hit("Gemma.inference.failed", lastFailure)
                 check()
             } catch (e: LinkageError) {
                 BenchmarkTrace.hit("Gemma.inference.failed", e.javaClass.simpleName)
-                return null
+                return Inference(null, backend.javaClass.simpleName, e.javaClass.simpleName)
             }
         }
-        return null
+        return Inference(null, null, lastFailure)
+    }
+
+    suspend fun evaluate(scenario: GemmaScenario, check: () -> Unit): GemmaContract.Decision {
+        val offered = scenario.safe.take(48)
+        val prompt = scenario.prompt(offered)
+        val start = SystemClock.elapsedRealtime()
+        val result = if (offered.isEmpty()) Inference(null, null, "no-candidates") else infer(prompt, check)
+        val decision = result.raw?.let { GemmaContract.inspect(it, offered.size) }
+            ?: GemmaContract.Decision(rejection = result.reason)
+        check()
+        if (decision.ids != null) BenchmarkTrace.hit("Gemma.selection.accepted", "selected=" + decision.ids.size)
+        else BenchmarkTrace.hit("Gemma.selection.rejected", decision.rejection.orEmpty())
+        if (BenchmarkTrace.enabled) BenchmarkTrace.detail("Gemma.evaluation", JSONObject()
+            .put("scenario", scenario.name)
+            .put("expected", scenario.evaluation ?: JSONObject.NULL)
+            .put("inputModality", "text only")
+            .put("candidatesBeforeFiltering", JSONArray(scenario.safe.map { it.description() } + scenario.excluded))
+            .put("guardRejectedCandidates", JSONArray(scenario.excluded))
+            .put("candidatesAfterFiltering", JSONArray(offered.map { it.description() }))
+            .put("prompt", prompt)
+            .put("rawResponse", result.raw ?: JSONObject.NULL)
+            .put("backend", result.backend ?: JSONObject.NULL)
+            .put("elapsedMs", SystemClock.elapsedRealtime() - start)
+            .put("generationMs", result.generationMs ?: JSONObject.NULL)
+            .put("acceptedIds", decision.ids?.let { JSONArray(it) } ?: JSONObject.NULL)
+            .put("acceptedDescriptions", decision.ids?.map { offered[it].description() }?.let { JSONArray(it) } ?: JSONObject.NULL)
+            .put("rejection", decision.rejection ?: JSONObject.NULL))
+        return decision
     }
 
     suspend fun choose(doc: ProjectDocument, candidates: Direction.Plan, check: () -> Unit): GemmaSelection? {
         val plan = requireNotNull(doc.montagePlan)
         if (doc.sniperSync?.version == 1 || !installed()) return null
-        val joins = candidates.joins.take(48)
-        val accents = candidates.accents.take(64 - joins.size)
-        val options = joins.map { "pan at ${it.us / 1000}ms" } +
-            accents.map { "${it.kind} at ${it.us / 1000}ms, strength ${it.strength}" }
-        if (options.isEmpty()) { BenchmarkTrace.hit("Gemma.skipped.noCandidates"); return null }
-        val prefs = context.getSharedPreferences("ghost_gemma_history_v1", Context.MODE_PRIVATE)
-        val recent = prefs.getString("last", "none").orEmpty().take(1024)
-        val clipSummary = plan.spans.take(64).mapIndexed { i, s ->
-            "clip $i: ${(s.endExclusive-s.start)/6000}ms, ${s.eventIds.size} kill candidates"
-        }.joinToString("; ")
-        val prompt = """
-            You are GHOST, a creative editor of CODM gameplay montages.
-            Select a tasteful subset of the native safe effects below. Use pacing and kill density.
-            Avoid repeated patterns from the previous montage. Prefer variety and clean gameplay.
-            Effects are optional; choose none if that is better. Do not invent any option or change footage.
-            Total montage: ${doc.totalDurationUs/1000}ms. Music: ${if (doc.audioClips.isEmpty()) "none" else "present"}.
-            Clip evidence: $clipSummary
-            Previous edit choices: $recent
-            Allowed IDs:
-            ${options.mapIndexed { index, label -> "$index: $label" }.joinToString("\n")}
-            Respond with only a JSON object {"ids":[0,2]} using the allowed IDs, or {"ids":[]}.
-        """.trimIndent()
-        val selected = GemmaContract.parse(infer(prompt, check) ?: return null, options.size) ?: return null
-        check()
-        BenchmarkTrace.hit("Gemma.selection.accepted", "selected=" + selected.size)
-        val result = GemmaSelection(doc.revision, plan.evidenceSha256, MODEL_SHA,
-            selected.filter { it < joins.size }.map { joins[it].us },
-            selected.filter { it >= joins.size }.map { accents[it-joins.size] }
-                .map { GemmaAccentKey(it.us, it.kind) })
-        prefs.edit().putString("last", selected.joinToString("; ") { options[it] }.take(1024)).apply()
-        return result
+        val impacts = doc.sniperVisualImpacts.associateBy { it.eventId }
+        val events = plan.candidates.associateBy { it.id }
+        fun cue(timeUs: Long): String {
+            val nearest = candidates.beats.minByOrNull { abs(it.sec * 1_000_000 - timeUs) }
+                ?: return "No beat detected."
+            val difference = (nearest.sec * 1000).toLong() - timeUs / 1000
+            return "Nearest ${nearest.kind} is ${abs(difference)} ms ${if (difference < 0) "earlier" else "later"}."
+        }
+        val cuts = doc.videoClips.drop(1).map { it.timelineStartUs }
+        val joins = candidates.joins
+        val accents = if (doc.autoConfig.mode == AutoMontageMode.SNIPER) emptyList() else candidates.accents
+        val choices = joins.map { join ->
+            val index = cuts.binarySearch(join.us) + 1
+            val before = plan.spans[index - 1]
+            val after = plan.spans[index]
+            CreativeCandidate(if (join.us in candidates.scopeJoins) "scope aperture and pan" else "horizontal pan",
+                join.us / 1000, "Joins clips $index and ${index + 1}, with ${before.eventIds.size} then ${after.eventIds.size} counter events. ${cue(join.us)}")
+        } + accents.map { accent ->
+            CreativeCandidate(when (accent.kind) {
+                "open" -> "opening title"
+                "close" -> "closing title"
+                else -> "drop shutter"
+            }, accent.us / 1000, "Safe window ${accent.start / 1000}–${accent.end / 1000} ms. ${cue(accent.us)}")
+        }
+        if (choices.isEmpty()) {
+            BenchmarkTrace.hit("Gemma.skipped.noCandidates")
+            return null
+        }
+        val offered = choices.indices.sortedWith(compareByDescending<Int> {
+            val time = choices[it].timeMs
+            when {
+                it >= joins.size -> 2
+                joins[it].us in candidates.scopeJoins -> 2
+                candidates.beats.any { beat -> beat.kind != "beat" && abs(beat.sec * 1000 - time) <= 100 } -> 1
+                else -> 0
+            }
+        }.thenBy { choices[it].timeMs })
+        val relevant = if (plan.spans.size <= 32) plan.spans.indices.toList() else
+            offered.take(48).map { id -> cuts.count { it / 1000 <= choices[id].timeMs } }
+                .flatMap { listOf((it - 1).coerceAtLeast(0), it) }.distinct().take(32).sorted()
+        val clips = relevant.map { i ->
+            val span = plan.spans[i]
+            val clip = doc.videoClips[i]
+            val times = span.eventIds.take(8).joinToString { id ->
+                val hit = impacts[id]
+                val event = events.getValue(id)
+                val t = clip.timelineStartUs / 1000 + ((hit?.beatTick ?: event.firstChangedTick) - span.start) / 6000
+                if (hit != null) "verified shot $t ms" else if (event.reviewRequired) "review event $t ms" else "counter increment $t ms"
+            }
+            "Clip ${i + 1}: ${clip.timelineStartUs / 1000}–${clip.timelineEndUs / 1000} ms. $times."
+        }
+        val safeJoins = joins.map { it.us }.toSet()
+        val excluded = if (BenchmarkTrace.enabled) cuts.filterNot { it in safeJoins }
+            .map { "Join at ${it / 1000} ms excluded by native source, protection, or transition guards." } else emptyList()
+        val scenario = GemmaScenario("hybrid", "${doc.autoConfig.mode} montage, ${doc.totalDurationUs / 1000} ms. " +
+            "${candidates.beats.size} mapped music cues, ${impacts.size} verified shots.", clips, offered.map { choices[it] }, excluded)
+        val selected = evaluate(scenario, check).ids ?: return null
+        val indices = selected.map { offered[it] }
+        return GemmaSelection(doc.revision, plan.evidenceSha256, MODEL_SHA,
+            indices.filter { it < joins.size }.map { joins[it].us }.sorted(),
+            indices.filter { it >= joins.size }.map { accents[it-joins.size] }
+                .map { GemmaAccentKey(it.us, it.kind) }.sortedBy { it.us }, version = 2)
     }
 }

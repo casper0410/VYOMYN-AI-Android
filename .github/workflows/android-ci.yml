@@ -2,7 +2,7 @@ name: VYOMYN AI Android CI
 
 on:
   push:
-    branches: [ main, diagnostics/device-benchmarks ]
+    branches: [ main, integration/ghost-v2, diagnostics/device-benchmarks ]
   pull_request:
     branches: [ main ]
 
@@ -11,8 +11,8 @@ permissions:
 
 # Combined integration APK enables Small0; standalone Gradle default remains DSP-only.
 env:
-  ORG_GRADLE_PROJECT_ghostBeatThis: ${{ (github.head_ref == 'integration/ghost-v2' || github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks') && 'true' || 'false' }}
-  ORG_GRADLE_PROJECT_vyomynDiagnostics: ${{ (github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks') && 'true' || 'false' }}
+  ORG_GRADLE_PROJECT_ghostBeatThis: ${{ (github.head_ref == 'integration/ghost-v2' || github.ref == 'refs/heads/integration/ghost-v2' || github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks') && 'true' || 'false' }}
+  ORG_GRADLE_PROJECT_vyomynDiagnostics: ${{ (github.head_ref == 'integration/ghost-v2' || github.ref == 'refs/heads/integration/ghost-v2' || github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks') && 'true' || 'false' }}
 
 concurrency:
   group: vyomyn-android-ci-${{ github.ref }}
@@ -185,7 +185,7 @@ jobs:
           sha256sum app-debug.apk > app-debug.apk.sha256
 
       - name: Check GHOST integration binary packaging
-        if: github.head_ref == 'integration/ghost-v2' || github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks'
+        if: github.head_ref == 'integration/ghost-v2' || github.ref == 'refs/heads/integration/ghost-v2' || github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks'
         shell: bash
         run: |
           set -euo pipefail

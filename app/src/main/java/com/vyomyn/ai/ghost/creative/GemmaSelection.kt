@@ -18,24 +18,30 @@ data class GemmaSelection(
     val evidenceSha256: String,
     val modelSha256: String,
     val joins: List<Long>,
-    val accents: List<GemmaAccentKey>
+    val accents: List<GemmaAccentKey>,
+    val version: Int = 1
 )
 
 internal object GemmaContract {
     private val json = Json { ignoreUnknownKeys = false }
-    fun parse(raw: String, count: Int): List<Int>? {
-        if (raw.length > 4096 || count !in 1..64) return null
+    data class Decision(val ids: List<Int>? = null, val rejection: String? = null)
+
+    fun parse(raw: String, count: Int): List<Int>? = inspect(raw, count).ids
+
+    fun inspect(raw: String, count: Int): Decision {
+        if (raw.length > 4096) return Decision(rejection = "oversize-response")
+        if (count !in 1..64) return Decision(rejection = "candidate-count")
         val obj = try { json.parseToJsonElement(raw.trim()) as? JsonObject }
-            catch (_: IllegalArgumentException) { return null } ?: return null
-        if (obj.keys != setOf("ids")) return null
-        val array = obj["ids"] as? JsonArray ?: return null
+            catch (_: IllegalArgumentException) { null } ?: return Decision(rejection = "invalid-json-object")
+        if (obj.keys != setOf("ids")) return Decision(rejection = "unexpected-keys")
+        val array = obj["ids"] as? JsonArray ?: return Decision(rejection = "ids-not-array")
         val ids = array.map { value ->
-            val p = value as? JsonPrimitive ?: return null
-            if (p.isString) return null
-            p.intOrNull ?: return null
+            val p = value as? JsonPrimitive ?: return Decision(rejection = "non-integer-id")
+            if (p.isString) return Decision(rejection = "non-integer-id")
+            p.intOrNull ?: return Decision(rejection = "non-integer-id")
         }
-        if (ids.size > count || ids.distinct().size != ids.size ||
-            ids.any { it !in 0 until count }) return null
-        return ids.sorted()
+        if (ids.any { it !in 0 until count }) return Decision(rejection = "id-out-of-range")
+        if (ids.distinct().size != ids.size) return Decision(rejection = "duplicate-id")
+        return Decision(ids.sorted())
     }
 }

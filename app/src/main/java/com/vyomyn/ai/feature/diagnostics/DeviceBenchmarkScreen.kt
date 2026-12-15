@@ -87,10 +87,15 @@ internal fun DeviceBenchmarkScreen(container: AppContainer, onBack: () -> Unit) 
                     item { ObsidianSecondaryButton(if (truth == null) "Import labelled reference JSON (optional)" else "Reference labels selected · change",
                         { truthPicker.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }, Modifier.fillMaxWidth(), enabled = !busy) }
                     item {
-                        Text("Without independent labels, accuracy is reported as NOT_TESTED, not passed. This first runner does not automate every Pro Studio tool.",
+                        Text("For the sniper recovery check, select the original Hardpoint replay, a soundtrack, and optionally the supported E4B model. Save the report with videos for decoded comparison.",
                             style = MaterialTheme.typography.bodySmall)
                     }
-                    item { ObsidianPrimaryButton("Run device benchmarks", {
+                    item { ObsidianPrimaryButton("Run targeted Sniper check", {
+                        message = null
+                        job = scope.launch { runner.run(BenchInputs(hp?.let(Uri::parse), null, music?.let(Uri::parse),
+                            truth?.let(Uri::parse), gemma?.let(Uri::parse), targeted = true)) }
+                    }, Modifier.fillMaxWidth(), enabled = !busy && hp != null && music != null) }
+                    item { ObsidianSecondaryButton("Run full device benchmarks", {
                         message = null
                         job = scope.launch { runner.run(BenchInputs(hp?.let(Uri::parse), snd?.let(Uri::parse), music?.let(Uri::parse),
                             truth?.let(Uri::parse), gemma?.let(Uri::parse))) }

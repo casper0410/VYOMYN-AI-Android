@@ -96,6 +96,7 @@ internal class MontageService(
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null,
                         sniper: SniperRequest? = null, review: ScanReviewDecision? = null,
+                        useGemma: Boolean = true,
                         stage: (String) -> Unit = {}): ProjectDocument =
         withContext(Dispatchers.IO) {
             check(!policy.exportPending && policy.mediaStage.tryLock()) { "Wait for media processing to finish." }
@@ -130,9 +131,10 @@ internal class MontageService(
                 }
                 val evidence = fresh ?: file.inputStream().buffered().use { Json.decodeFromStream<ReplayEvidence>(it) }
                 verifyReplay(evidence)
+                val scanReview = if (fresh == null) saved?.scanReview else review ?: ScanReviewDecision()
                 val plan = EditNet.fromScan(video.id, source, evidenceHash, evidence,
                     if (fresh == null) requireNotNull(doc.pinnedMontageRevision) else doc.revision + 1,
-                    if (fresh == null) saved?.scanReview else review ?: ScanReviewDecision(), ::checkpoint)
+                    scanReview, doc.autoConfig.mode, if (fresh == null) doc.sniperVisualImpacts else emptyList(), ::checkpoint)
                 checkpoint()
                 fun presentationTicks() = LongArray(evidence.framePtsUs.size + 1) { index ->
                     evidence.framePtsUs.getOrElse(index) { evidence.durationUs } * 6L
@@ -144,10 +146,10 @@ internal class MontageService(
                         plan.copy(revision = doc.revision + 1)
                     }
                     suspend fun direct(montage: ProjectDocument, cues: List<BeatSync.Cue>? = null): ProjectDocument {
-                        if (!gemma.installed()) return montage
+                        if (!useGemma || !gemma.installed()) return montage
                         val selection = try {
                             stage("Checking music and preparing creative options")
-                            val candidates = cues?.let { Direction.plan(montage, it) }
+                            val candidates = cues?.let { Direction.plan(montage, it, allSafeJoins = true) }
                                 ?: MontageAudio.creativeCandidates(context, montage, ::checkpoint)
                             stage("Selecting effects with Gemma")
                             gemma.choose(montage, candidates) {
@@ -179,11 +181,15 @@ internal class MontageService(
                         requested.copy(impacts = automatic)
                     } else requested
                     if (sniper == null && request.impacts.isEmpty()) return@withContext direct(original)
-                    val visual = original.copy(sniperVisualImpacts = request.impacts)
-                    if (sniper == null && original.audioClips.isEmpty()) return@withContext direct(visual)
+                    val shotPlan = if (evidence.creativeSamples.isEmpty() || request.impacts.isEmpty()) baseline else
+                        EditNet.fromScan(video.id, source, evidenceHash, evidence, baseline.revision,
+                            scanReview, doc.autoConfig.mode, request.impacts, ::checkpoint)
+                    val shotMontage = if (shotPlan == baseline) original else EditNet.assemble(doc, shotPlan)
+                    val visual = shotMontage.copy(sniperVisualImpacts = request.impacts)
+                    if (sniper == null && shotMontage.audioClips.isEmpty()) return@withContext direct(visual)
                     val decision = try {
                         stage("Aligning verified shots to music")
-                        MontageAudio.prepareSniper(context, original, pts, request, ::checkpoint)
+                        MontageAudio.prepareSniper(context, shotMontage, pts, request, ::checkpoint)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -195,7 +201,7 @@ internal class MontageService(
                     if (sniper == null && decision.plan.alignments.none { it.cueTick != null }) {
                         return@withContext direct(visual)
                     }
-                    val adjusted = SniperSync.apply(baseline, pts, decision.plan)
+                    val adjusted = SniperSync.apply(shotPlan, pts, decision.plan)
                     val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision.plan,
                         sniperMusicPeaks = decision.musicPeaks, sniperVisualImpacts = request.impacts)
                     EditNet.verifyTimeline(result, adjusted)

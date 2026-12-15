@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.media.Image
 import android.media.MediaFormat
+import android.util.Log
 import com.vyomyn.ai.domain.model.AudioClip
 import com.vyomyn.ai.domain.model.MediaAssetRef
+import com.vyomyn.ai.feature.diagnostics.BenchmarkTrace
 import com.vyomyn.ai.ghost.api.CounterChange
 import com.vyomyn.ai.ghost.edit.MontagePlan
 import com.vyomyn.ai.ghost.sniper.ShotAudio
@@ -17,6 +19,7 @@ import com.vyomyn.ai.ghost.sniper.TICKS_PER_MS
 import com.vyomyn.ai.media.audio.VyomynMultiTrackAudioMixer
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import org.json.JSONObject
 
 /** Narrow, source-clock-only pass. Decoders run serially under the MontageService lease. */
 internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: MontagePlan,
@@ -28,12 +31,26 @@ internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: M
     val impacts = mutableListOf<SniperImpact>()
     for (window in ShotImpactDetector.windows(plan)) {
         check()
+        fun report(stage: String, detail: String) {
+            BenchmarkTrace.detail("shot.$stage", JSONObject()
+                .put("startTick", window.startTick).put("endTick", window.endTick)
+                .put("events", window.events.joinToString(",") { "${it.after}@${it.firstChangedTick}" })
+                .put("detail", detail))
+            if (stage == "result") Log.d("GhostShot", "${window.startTick}..${window.endTick} $detail")
+        }
         val length = window.endTick - window.startTick
-        if (length > 9_000 * TICKS_PER_MS || window.events.size > 32) continue
-        if (length > decodeBudget) break
+        if (length > 9_000 * TICKS_PER_MS || window.events.size > 32) {
+            report("result", "window-limit")
+            continue
+        }
+        if (length > decodeBudget) {
+            report("result", "decode-budget")
+            break
+        }
         decodeBudget -= length
         try {
-            val audio = ShotAudio()
+            val trace = if (BenchmarkTrace.enabled) ::report else null
+            val audio = ShotAudio(trace)
             val fromUs = window.startTick / 6
             val throughUs = window.endTick / 6
             val audioClip = AudioClip(assetId = video.id, label = video.displayName,
@@ -41,7 +58,10 @@ internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: M
             VyomynMultiTrackAudioMixer.decode(context, video, audioClip, null, check,
                 observer = VyomynMultiTrackAudioMixer.PcmObserver(audio::accept))
             val impulses = audio.transients().filter { it.tick in window.startTick..window.endTick }
-            if (impulses.isEmpty()) continue
+            if (impulses.isEmpty()) {
+                report("result", "no-pcm-transient")
+                continue
+            }
             val vision = ShotVision()
             val frames = mutableListOf<ShotVisualFrame>()
             val start = presentation.binarySearch(window.startTick).let { if (it < 0) -it - 1 else it }
@@ -55,15 +75,23 @@ internal fun detectSniperImpacts(context: Context, video: MediaAssetRef, plan: M
                 cursor++
                 frames += observe(vision, tick, image, rotation, decoder.colorRange)
             }
-            if (cursor < presentation.lastIndex && presentation[cursor] <= window.endTick) continue
-            impacts += ShotImpactDetector.analyze(window, impulses, frames, plan, excludedCounters).impacts
+            if (cursor < presentation.lastIndex && presentation[cursor] <= window.endTick) {
+                report("result", "incomplete-presentation-index")
+                continue
+            }
+            val result = ShotImpactDetector.analyze(window, impulses, frames, plan, excludedCounters, trace)
+            report("result", "impulses=${impulses.size} frames=${frames.size} decoder=${decoder.name} range=${decoder.colorRange} outcome=${result.reason ?: "verified:${result.impacts.map { it.evidenceId }}"}")
+            impacts += result.impacts
         } catch (cancellation: CancellationException) {
             throw cancellation
-        } catch (_: IOException) {
+        } catch (failure: IOException) {
+            report("result", "decode-io: ${failure.javaClass.simpleName}")
             check() // Propagate resource and thermal shutdown at the shared checkpoint.
-        } catch (_: IllegalArgumentException) {
+        } catch (failure: IllegalArgumentException) {
+            report("result", "decode-argument: ${failure.message}")
             check()
-        } catch (_: IllegalStateException) {
+        } catch (failure: IllegalStateException) {
+            report("result", "decode-state: ${failure.message}")
             check()
         }
     }

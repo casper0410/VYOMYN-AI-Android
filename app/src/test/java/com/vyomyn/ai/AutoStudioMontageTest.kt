@@ -88,7 +88,7 @@ class AutoStudioMontageTest {
         assertTrue(ramp.rateAt(ramp.startOffsetUs + 144_000) < 0.85f)
         assertTrue(ramp.rateAt(ramp.startOffsetUs + 480_000) > 1.1f)
         assertEquals(impactUs.toDouble(), ramp.sourceTime(impactUs.toDouble()), 0.0)
-        val end = ramp.outputStartUs + SniperMotion.durationUs
+        val end = ramp.outputStartUs + ramp.durationUs
         assertEquals(end.toDouble(), ramp.sourceTime(end.toDouble()), 0.0)
         assertEquals(end - 1.0, ramp.sourceTime(end - 1.0), 0.6)
         assertEquals(1, Direction.plan(doc).pulses.size)

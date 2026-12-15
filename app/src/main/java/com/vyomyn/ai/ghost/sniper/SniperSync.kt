@@ -15,8 +15,12 @@ data class SniperImpact(
     val eventId: String,
     val sourceTick: Long,
     val uncertaintyTicks: Long,
-    val evidenceId: String
-)
+    val evidenceId: String,
+    val acousticTick: Long? = null
+) {
+    internal val beatTick get() = acousticTick ?: sourceTick
+    internal val beatUncertainty get() = if (acousticTick == null) uncertaintyTicks else 30_000L
+}
 
 /** A caller may certify disposable footage at the edges of an original EditNet span.
  * All other footage in that span is retained. Extension uses only adjacent source footage. */
@@ -81,6 +85,9 @@ internal object SniperSync {
             require(pts == null || pts.binarySearch(impact.sourceTick) >= 0) { "Impact must identify a source presentation frame" }
             require(impact.sourceTick - impact.uncertaintyTicks >= span.start &&
                 impact.sourceTick + impact.uncertaintyTicks < span.endExclusive)
+            impact.acousticTick?.let {
+                require(it in span.start until span.endExclusive && impact.sourceTick - it in -90_000L..570_000L)
+            }
         }
     }
 
@@ -97,7 +104,7 @@ internal object SniperSync {
                         val impact = verified[id]
                         // A proxy may inform music selection but receives the lower cut reward.
                         if (impact != null || includeProxies) {
-                            add(BeatSync.Target(cursor + (impact?.sourceTick ?: event.firstChangedTick) - span.start,
+                            add(BeatSync.Target(cursor + (impact?.beatTick ?: event.firstChangedTick) - span.start,
                                 impact != null))
                         }
                     }
@@ -116,7 +123,7 @@ internal object SniperSync {
     }
 
     private fun cues(input: List<BeatSync.Cue>): List<Cue> = input.mapNotNull {
-        if (!it.sec.isFinite() || it.sec !in 0.0..600.0 || !it.weight.isFinite() || it.weight <= 0.0)
+        if (!it.sec.isFinite() || it.sec !in 0.0..BeatSync.MAX_SECONDS.toDouble() || !it.weight.isFinite() || it.weight <= 0.0)
             return@mapNotNull null
         val priority = when (it.kind) {
             "drop" -> 1.35
@@ -139,7 +146,10 @@ internal object SniperSync {
         if (owned != null && owned.ownedAt(left)?.let { right <= it.endExclusive } != true) return false
         return base.candidates.filter { it.id in span.eventIds }.all {
             left <= it.protectStartTick && right >= minOf(base.sourceEnd, it.protectEndExclusiveTick)
-        } && impacts.all { left <= it.sourceTick - it.uncertaintyTicks && right > it.sourceTick + it.uncertaintyTicks }
+        } && impacts.all {
+            left <= minOf(it.sourceTick - it.uncertaintyTicks, it.beatTick) &&
+                right > maxOf(it.sourceTick + it.uncertaintyTicks, it.beatTick)
+        }
     }
 
     private fun match(music: List<Cue>, tick: Long, uncertainty: Long): Cue? =
@@ -158,11 +168,11 @@ internal object SniperSync {
                     val event = candidates.getValue(id)
                     if (event.reviewRequired) continue
                     val impact = verified[id]
-                    val sourceTick = impact?.sourceTick ?: event.firstChangedTick
+                    val sourceTick = impact?.beatTick ?: event.firstChangedTick
                     val outputTick = cursor + sourceTick - span.start - shifts[i]
-                    val cue = impact?.let { match(localMusic, outputTick, it.uncertaintyTicks) }
+                    val cue = impact?.let { match(localMusic, outputTick, it.beatUncertainty) }
                     add(SniperAlignment(id, if (impact != null) SniperAnchor.SHOT_IMPACT else SniperAnchor.COUNTER_PROXY,
-                        sourceTick, outputTick, impact?.uncertaintyTicks, cue?.tick, cue?.kind))
+                        sourceTick, outputTick, impact?.beatUncertainty, cue?.tick, cue?.kind))
                 }
                 cursor = end
             }
@@ -191,8 +201,8 @@ internal object SniperSync {
             val impacts = request.impacts.filter { it.eventId in span.eventIds }
             fun score(shift: Long): Double {
                 val matches = impacts.mapNotNull { impact ->
-                    val tick = cursor + impact.sourceTick - span.start - shift
-                    match(localMusic, tick, impact.uncertaintyTicks)?.let { it.tick to it.score(tick, impact.uncertaintyTicks) }
+                    val tick = cursor + impact.beatTick - span.start - shift
+                    match(localMusic, tick, impact.beatUncertainty)?.let { it.tick to it.score(tick, impact.beatUncertainty) }
                 }
                 return matches.groupBy { it.first }.values.sumOf { it.singleOrNull()?.second ?: 0.0 } -
                     .12 * abs(shift) / MAX_SHIFT

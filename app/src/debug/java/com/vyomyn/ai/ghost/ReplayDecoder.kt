@@ -184,7 +184,11 @@ internal class ReplayDecoder(
         decodeOwned(fromUs, throughUs) { time, read -> onFrame(time) { read().rgb } }
 
     fun decodeOwned(fromUs: Long = 0, throughUs: Long? = null,
-                    onOwnership: ((Long, Boolean) -> Unit)? = null, onFrame: (Long, () -> Sample) -> Unit) {
+                    onOwnership: ((Long, Boolean) -> Unit)? = null,
+                    onCreative: ((Long, ByteArray) -> Unit)? = null,
+                    onFrame: (Long, () -> Sample) -> Unit) {
+        var nextCreativeUs = fromUs
+        var creativeCrop: ReplayCrop? = null
         decodeFrames(fromUs, throughUs, counterLayout = true) { time, image, displayRotation ->
             fun sample(frame: Image, owned: Boolean?): Sample {
                 if (counterRegion != null) {
@@ -195,11 +199,23 @@ internal class ReplayDecoder(
                 }
                 return Sample(crop.extract(frame), owned)
             }
-            if (onOwnership == null) {
+            val creativeDue = onCreative != null && time >= nextCreativeUs
+            if (onOwnership == null && !creativeDue) {
                 onFrame(time) { image.read { sample(it, ownership(it, displayRotation)) } }
             } else image.read {
-                val owned = checkNotNull(ownership(it, displayRotation))
-                onOwnership(time, owned)
+                val owned = ownership(it, displayRotation)
+                onOwnership?.invoke(time, checkNotNull(owned))
+                if (creativeDue) {
+                    nextCreativeUs = time + 125_000
+                    if (owned != false) {
+                        val rect = it.cropRect
+                        val crop = creativeCrop?.takeIf { c ->
+                            c.width == rect.width() && c.height == rect.height() && c.rotation == displayRotation
+                        } ?: ReplayCrop(rect.width(), rect.height(), displayRotation,
+                            HudRegion(.16, .20, .84, .80), 24, 14).also { c -> creativeCrop = c }
+                        onCreative?.invoke(time, crop.extract(it))
+                    }
+                }
                 onFrame(time) { sample(it, owned) }
             }
         }

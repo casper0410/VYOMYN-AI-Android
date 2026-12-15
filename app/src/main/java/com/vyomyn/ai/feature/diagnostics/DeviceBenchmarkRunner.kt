@@ -10,9 +10,14 @@ import com.vyomyn.ai.BuildConfig
 import com.vyomyn.ai.app.di.AppContainer
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.*
+import com.vyomyn.ai.ghost.beat.BeatSync
+import com.vyomyn.ai.ghost.creative.Direction
+import com.vyomyn.ai.ghost.creative.GemmaDirector
+import com.vyomyn.ai.ghost.creative.GemmaEvaluation
 import com.vyomyn.ai.ghost.edit.ScanReview
 import com.vyomyn.ai.ghost.edit.ScanReviewDecision
 import com.vyomyn.ai.ghost.sniper.SniperMotion
+import com.vyomyn.ai.media.audio.MontageAudio
 import com.vyomyn.ai.media.export.ExportBackendOutcome
 import com.vyomyn.ai.media.export.ExportCancellationToken
 import com.vyomyn.ai.media.export.ExportCancelReason
@@ -49,7 +54,8 @@ internal fun matchBenchEvents(expected: List<BenchEvent>, actual: List<BenchEven
     return BenchMatch(matched, actual.size - matched, expected.size - matched)
 }
 
-internal data class BenchInputs(val hp: Uri?, val snd: Uri?, val music: Uri?, val truth: Uri?, val gemma: Uri?)
+internal data class BenchInputs(val hp: Uri?, val snd: Uri?, val music: Uri?, val truth: Uri?, val gemma: Uri?,
+                                val targeted: Boolean = false)
 internal data class BenchRow(val name: String, val status: String, val detail: String)
 internal data class BenchUi(val running: Boolean = false, val stage: String = "", val progress: Float? = null,
     val rows: List<BenchRow> = emptyList(), val folder: File? = null)
@@ -121,7 +127,7 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
         BenchmarkTrace.drain()
         return try {
             val (value, metrics) = block()
-            record(name, "PASS", "Execution completed; see measured evidence.", SystemClock.elapsedRealtime() - start, metrics.put("runtimeTrace", BenchmarkTrace.drain()))
+            record(name, "EXECUTED", "See measured evidence.", SystemClock.elapsedRealtime() - start, metrics.put("runtimeTrace", BenchmarkTrace.drain()))
             value
         } catch (e: CancellationException) {
             record(name, "CANCELLED", "Cancelled", SystemClock.elapsedRealtime() - start)
@@ -260,7 +266,33 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
         }
     }
 
-    private suspend fun fixture(label: String, uri: Uri, snd: Boolean, music: MediaAssetRef?, modes: List<AutoMontageMode>) {
+    private suspend fun pairedExports(doc: ProjectDocument) {
+        testExport("A native", doc)
+        val director = GemmaDirector(context)
+        if (!director.installed()) {
+            record("C hybrid", "BLOCKED", "The offline E4B model is absent.")
+            return
+        }
+        val hybrid = stage("C Gemma's choices on the A timeline") {
+            val policy = container.resourcePolicyManager
+            check(!policy.exportPending && policy.mediaStage.tryLock())
+            try {
+                val job = currentCoroutineContext()
+                val check = { job.ensureActive(); check(!policy.policy.value.lowMemoryPressure) }
+                val candidates = MontageAudio.creativeCandidates(context, doc, check)
+                val directed = doc.copy(id = doc.id + "-hybrid", gemmaSelection = director.choose(doc, candidates, check))
+                fun joins(value: ProjectDocument) = JSONArray(Direction.plan(value, candidates.beats).joins.map { it.us })
+                directed to json("nativeJoinsUs" to joins(doc), "hybridJoinsUs" to joins(directed),
+                    "sameVideoClips" to (doc.videoClips == directed.videoClips),
+                    "sameMusicAndAlignment" to (doc.audioClips == directed.audioClips && doc.sniperSync == directed.sniperSync))
+            } finally { policy.mediaStage.unlock() }
+        } ?: return
+        testExport("C hybrid", hybrid)
+        record("A/C editing quality", "NOT_VERIFIED", "Compare decoded transitions in the two exported files. Pacing, timing, ramps, and grading use the same native decisions.")
+    }
+
+    private suspend fun fixture(label: String, uri: Uri, snd: Boolean, music: MediaAssetRef?, modes: List<AutoMontageMode>,
+                                targeted: Boolean = false) {
         val project = "bench-" + UUID.randomUUID().toString()
         try {
             val asset = stage(label + " import") {
@@ -292,13 +324,23 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                     "ownedRangeCount" to owned?.size)
             } ?: return
             val queue = ScanReview.inspect(scan)
+            val subset = if (targeted) {
+                val event = queue.ready.singleOrNull { it.before == 3 && it.after == 4 }
+                if (event == null || scan.sourceSha256 != "0c848a62a7b311d973641da53061129200ca72711fa59019c21b5a937c5bf60f") {
+                    record("HP Event 4", "BLOCKED", "The source SHA or automatic counter result differs from the reference.")
+                    return
+                }
+                listOfNotNull(event.id, queue.ready.firstOrNull {
+                    it.firstChangedTick > event.firstChangedTick + 6 * BeatSync.CLOCK
+                }?.id)
+            } else null
             accuracy(label, scan, queue.ready)
             if (queue.ready.isEmpty()) {
                 record(label + " automatic highlights", "FAIL", "Zero automatically supported highlights. No manual confirmations used.")
                 modes.forEach { record(label + " " + it.label, "BLOCKED", "No reliable automatic anchors.") }
                 return
             }
-            record(label + " automatic highlights", "PASS", queue.ready.size.toString() + " automatic anchors; accuracy reported separately.")
+            record(label + " automatic highlights", "EXECUTED", queue.ready.size.toString() + " automatic anchors; accuracy reported separately.")
             if (snd) record("SnD spectator exclusion accuracy", "NOT_TESTED", "Internal containment checked; independent full ownership labels required.")
             for (mode in modes) {
                 val tag = label + " " + mode.name
@@ -307,7 +349,8 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                         assets = listOf(asset) + listOfNotNull(music),
                         autoConfig = AutoStudioConfig(targetDurationUs = 0L, musicAssetId = music?.id,
                             musicLabel = music?.displayName ?: "No Music", mode = mode))
-                    val result = container.montageService.resolve(draft, scan, review = ScanReviewDecision()) { updateStage(tag + ": " + it) }
+                    val result = container.montageService.resolve(draft, scan,
+                        review = ScanReviewDecision(diagnosticSubset = subset), useGemma = !targeted) { updateStage(tag + ": " + it) }
                     val impacts = result.sniperVisualImpacts.size
                     val alignments = result.sniperSync?.alignments?.count { it.cueTick != null } ?: 0
                     val ramps = SniperMotion.ramps(result).size
@@ -321,15 +364,19 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                         "nonNeutralGradeClips" to result.videoClips.count { !it.colorGrade.isNeutral })
                 } ?: continue
                 if (mode == AutoMontageMode.SNIPER) {
-                    record(tag + " impact qualification", if (doc.sniperVisualImpacts.isEmpty()) "NOT_TESTED" else "PASS",
-                        "Verified impacts: " + doc.sniperVisualImpacts.size + "; no independent impact oracle applied.")
-                    record(tag + " encoded shot-to-beat accuracy", "NOT_TESTED", "A decoded AAC and shot timestamp oracle is required.")
+                    val reference = subset?.firstOrNull()?.let { id -> doc.sniperVisualImpacts.firstOrNull { it.eventId == id } }
+                    val impactStatus = if (!targeted) "NOT_VERIFIED" else if (reference?.let {
+                            kotlin.math.abs(it.sourceTick - 258_223_866L) <= 81_000L &&
+                                it.acousticTick?.let { t -> kotlin.math.abs(t - 257_738_875L) <= 30_000L } == true
+                        } == true) "PASS" else "FAIL"
+                    record(tag + " impact qualification", impactStatus,
+                        "Verified impacts: ${doc.sniperVisualImpacts.size}. Reference acoustic and visual ticks: ${reference?.acousticTick}, ${reference?.sourceTick}.")
+                    record(tag + " encoded shot-to-beat accuracy", "NOT_VERIFIED", "Compare decoded AAC against the source attack and matched beat.")
                 }
-                record(tag + " Gemma contribution", if (doc.gemmaSelection != null) "PASS" else "NOT_TESTED",
-                    if (doc.gemmaSelection != null) "Validated selection produced by the existing pipeline." else "Model missing, no eligible candidates, or inference fell back.")
-                if (doc.videoClips.all { it.colorGrade.isNeutral })
-                    record(tag + " automatic grading", "FAIL", "All generated clip color grades are neutral.")
-                else record(tag + " automatic grading", "NOT_TESTED", "Grade assigned; decoded before/after comparison still required.")
+                if (!targeted) record(tag + " Gemma contribution", "NOT_VERIFIED",
+                    "Accepted model choices: ${doc.gemmaSelection?.let { it.joins.size + it.accents.size } ?: 0}. Editing quality requires a paired comparison.")
+                record(tag + " automatic grading", "NOT_VERIFIED",
+                    "Graded clips: ${doc.videoClips.count { !it.colorGrade.isNeutral }}. Compare decoded footage and source.")
                 stage(tag + " snapshot and encoding revision") {
                     container.storageManager.writeVerifiedDocumentSnapshot(doc).getOrThrow()
                     val read = container.storageManager.readDocumentFromFile(container.storageManager.currentDocFile(doc.id).absolutePath)
@@ -347,8 +394,9 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                     try { stage(tag + " playback and seek") { Unit to testPreview(doc, mixHolder.first) } }
                     finally { mixHolder.first?.delete() }
                 } else record(tag + " playback", "BLOCKED", "Preview mix failed.")
-                testExport(tag + " landscape", doc)
-                if (!snd && mode == AutoMontageMode.NORMAL) {
+                if (targeted && mode == AutoMontageMode.SNIPER) pairedExports(doc)
+                else testExport(tag + " landscape", doc)
+                if (!targeted && !snd && mode == AutoMontageMode.NORMAL) {
                     for (ratio in listOf(AspectRatio.RATIO_9_16, AspectRatio.RATIO_1_1)) {
                         val variant = doc.withExportSettings(doc.exportSettings.copy(aspectRatio = ratio), doc.aspectRatio)
                         if (variant.hasPinnedMontage && variant.videoClips == doc.videoClips)
@@ -397,6 +445,21 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                         a to json("durationUs" to a.durationUs)
                     } }
                     if (music == null) record("Music and beat alignment input", "NOT_TESTED", "No imported soundtrack.")
+                    if (inputs.targeted) {
+                        val director = GemmaDirector(context)
+                        if (!director.installed()) record("B isolated Gemma", "BLOCKED", "The offline E4B model is absent.")
+                        else for (scenario in GemmaEvaluation.isolated) {
+                            val job = currentCoroutineContext()
+                            stage("B isolated Gemma: ${scenario.name}") {
+                                val result = director.evaluate(scenario, job::ensureActive)
+                                Unit to json("acceptedIds" to result.ids?.let { JSONArray(it) }, "rejection" to result.rejection,
+                                    "qualityExpectation" to scenario.evaluation)
+                            }
+                        }
+                        fixture("HP", requireNotNull(inputs.hp), false, music, listOf(AutoMontageMode.SNIPER), targeted = true)
+                        phase = "completed"
+                        return@coroutineScope
+                    }
                     inputs.hp?.let { fixture("HP", it, false, music, listOf(AutoMontageMode.NORMAL, AutoMontageMode.SNIPER)) }
                         ?: record("Hardpoint fixture", "NOT_TESTED", "Not selected.")
                     inputs.snd?.let { fixture("SnD", it, true, music, listOf(AutoMontageMode.NORMAL, AutoMontageMode.SNIPER)) }

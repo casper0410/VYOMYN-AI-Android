@@ -43,10 +43,10 @@ class ShotImpactDetectorTest {
         val pts = (0..2500 step 10).map(::ms).toLongArray()
         val request = SniperRequest(hash, hash, result.impacts)
         val synced = SniperSync.compile(p, pts, request, "music", hash,
-            listOf(BeatSync.Cue(1.020, "strong", 1.0, 1)))
+            listOf(BeatSync.Cue(.995, "strong", 1.0, 1)))
         val target = synced.alignments.single()
         assertEquals(SniperAnchor.SHOT_IMPACT, target.anchor)
-        assertEquals(ms(1020), target.outputTick)
+        assertEquals(ms(995), target.outputTick)
         assertEquals(target.outputTick, target.cueTick)
     }
 
@@ -168,7 +168,7 @@ class ShotImpactDetectorTest {
         chunk(990_000, 240)
         repeat(6) { chunk(1_000_000L + it * 10_000, null) }
         chunk(2_000_000, 0)
-        assertEquals(ms(995), audio.transients().single().tick)
+        assertEquals(ms(995) + 125L, audio.transients().single().tick)
     }
 
     @Test fun displayRelativeLumaDetectsAMarkerAndLocalFlashWithoutUsingCounterPixels() {

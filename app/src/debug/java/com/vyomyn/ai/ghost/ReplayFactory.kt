@@ -10,6 +10,7 @@ import com.vyomyn.ai.data.storage.ProjectStorageManager
 import com.vyomyn.ai.domain.model.MediaAssetKind
 import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.ghost.api.*
+import com.vyomyn.ai.ghost.edit.ReplayCreativeSampler
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -136,7 +137,12 @@ private class AndroidReplayAnalyzer(
                 }
             }
         }
-        decoder.decodeOwned(onOwnership = recordOwnership) { us, read ->
+        val creative = mutableListOf<CreativeSample>()
+        val creativeSampler = ReplayCreativeSampler()
+        val capture: ((Long, ByteArray) -> Unit)? = if (qualifyTransitions) { us, rgb ->
+            creative.add(creativeSampler.sample(ticks(us), rgb))
+        } else null
+        decoder.decodeOwned(onOwnership = recordOwnership, onCreative = capture) { us, read ->
             val index = times.size
             times += us
             if (index % 60 == 0) {
@@ -181,7 +187,8 @@ private class AndroidReplayAnalyzer(
             }, issues, ReplayDiagnostics(
                 decoder.name, decoder.hardware, "BT.601 limited SDR", sampler.duplicates, calls,
                 inferenceNs / 1_000_000, adaptiveStart - baselineStart, end - adaptiveStart, end - start
-            ), ownedPovRanges = ownedRanges, qualificationVersion = if (qualifyTransitions) 1 else 0
+            ), ownedPovRanges = ownedRanges, qualificationVersion = if (qualifyTransitions) 1 else 0,
+            creativeSamples = creative
         )
     }
 
@@ -233,6 +240,17 @@ internal fun verifyReplay(scan: ReplayEvidence) {
     }
     require(correct(scan.baseline.map { it.copy(corrected = it.raw) }, scan.ownedPovRanges) == scan.baseline)
     require(scan.qualificationVersion in 0..1)
+    var priorCreative = -750_000L
+    require(scan.creativeSamples.size <= scan.durationUs / 125_000L + 1)
+    for (sample in scan.creativeSamples) {
+        require(sample.tick % 6 == 0L && sample.tick - priorCreative >= 750_000L &&
+            scan.framePtsUs.binarySearch(sample.tick / 6) >= 0)
+        require(scan.ownedPovRanges == null || scan.ownedPovRanges.ownedAt(sample.tick) != null)
+        require(listOf(sample.movement, sample.dark, sample.mid, sample.light, sample.saturation).all { it in 0f..1f } &&
+            sample.dark <= sample.mid && sample.mid <= sample.light &&
+            sample.redBlueCast in -.18f.. .18f && sample.greenCast in -.18f.. .18f)
+        priorCreative = sample.tick
+    }
     val qualifyTransitions = scan.qualificationVersion == 1
     require(windows(scan.baseline, ticks(scan.durationUs), qualifyTransitions) == scan.windows)
     val timeline = CounterTimeline(scan.sourceSha256, scan.framePtsUs, scan.durationUs, scan.ownedPovRanges)

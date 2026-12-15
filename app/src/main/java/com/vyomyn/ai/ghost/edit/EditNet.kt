@@ -2,9 +2,11 @@ package com.vyomyn.ai.ghost.edit
 
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.CounterChange
+import com.vyomyn.ai.ghost.api.CreativeSample
 import com.vyomyn.ai.ghost.api.PovRange
 import com.vyomyn.ai.ghost.api.ReplayEvidence
 import com.vyomyn.ai.ghost.api.ownedAt
+import com.vyomyn.ai.ghost.sniper.SniperImpact
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -17,7 +19,8 @@ data class MontagePlan(
     val candidates: List<CounterChange>, val spans: List<MontageSpan>,
     val policy: String = "editnet/52.4.2", val clockHz: Int = 6_000_000,
     val ownedPovRanges: List<PovRange>? = null,
-    val scanReview: ScanReviewDecision? = null
+    val scanReview: ScanReviewDecision? = null,
+    val grades: List<ColorGradeSettings> = emptyList()
 )
 
 /** Port of ghost.py short_policy, generate, decide and the independent frame sweep.
@@ -28,6 +31,7 @@ internal object EditNet {
     const val MODEL = "bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
     const val H = 6_000_000L
     private const val QUALIFIED_POLICY = "editnet/52.4.3"
+    private const val CONTEXTUAL_POLICY = "editnet/52.4.4"
     private val sha = Regex("[a-f0-9]{64}")
     data class Event(
         val id: String, val prior: Long, val change: Long, val last: Long?, val review: Boolean,
@@ -39,7 +43,10 @@ internal object EditNet {
         val cues: List<Long> = emptyList(), val barriers: Set<Int> = emptySet(),
         val locks: List<Window> = emptyList(), val partitions: Set<Long> = emptySet(),
         val ownedPovRanges: List<PovRange>? = null,
-        val compactVerifiedEvents: Boolean = false
+        val compactVerifiedEvents: Boolean = false,
+        val creativeSamples: List<CreativeSample> = emptyList(),
+        val verifiedImpacts: Map<String, Long> = emptyMap(),
+        val mode: AutoMontageMode = AutoMontageMode.NORMAL
     )
 
     fun plan(pts: LongArray, events: List<Event>, context: Context = Context(),
@@ -95,7 +102,12 @@ internal object EditNet {
                 compact -> 5 * H / 4
                 else -> 2 * H
             }
-            val guard = Window(minOf(maxOf(0, start), e.protectStart), maxOf(minOf(end, tail), e.protectEnd))
+            val impact = context.verifiedImpacts[e.id]
+            val requested = if (!e.review && context.creativeSamples.isNotEmpty()) {
+                ReplayCreative.context(e, impact, context.creativeSamples, context.mode)
+            } else Window(start, tail)
+            val guard = Window(minOf(maxOf(0, requested.start), e.protectStart),
+                maxOf(minOf(end, requested.end), e.protectEnd))
             if (context.ownedPovRanges == null) guard else {
                 val owned = requireNotNull(context.ownedPovRanges.ownedAt(e.protectStart))
                 require(e.protectEnd <= owned.endExclusive)
@@ -150,6 +162,7 @@ internal object EditNet {
 
     fun fromScan(assetId: String, expectedSource: String, evidenceHash: String,
                  scan: ReplayEvidence, revision: Long, review: ScanReviewDecision? = null,
+                 mode: AutoMontageMode = AutoMontageMode.NORMAL, impacts: List<SniperImpact> = emptyList(),
                  checkpoint: () -> Unit = {}): MontagePlan {
         require(assetId.isNotBlank() && expectedSource.matches(sha) && expectedSource == scan.sourceSha256)
         require(evidenceHash.matches(sha) && revision > 0 && scan.modelSha256 == MODEL)
@@ -185,19 +198,31 @@ internal object EditNet {
         }
         // No live qualified life hulls. Never infer them from HUD presence.
         val compact = scan.qualificationVersion == 1
+        val contextual = scan.creativeSamples.isNotEmpty()
         val spans = plan(pts, events, Context(ownedPovRanges = scan.ownedPovRanges,
-            compactVerifiedEvents = compact), checkpoint)
+            compactVerifiedEvents = compact, creativeSamples = scan.creativeSamples,
+            verifiedImpacts = impacts.associate { it.eventId to minOf(it.beatTick, it.sourceTick - it.uncertaintyTicks) },
+            mode = mode), checkpoint)
+        val grades = if (contextual) {
+            val footage = spans.map { ReplayCreative.inRange(scan.creativeSamples, it.start, it.endExclusive) }
+            val reference = ReplayCreative.grade(footage.flatten(), mode)
+            footage.map { ReplayCreative.grade(it, mode, reference) }
+        } else emptyList()
         val retained = events.map { it.id }.toHashSet()
         return MontagePlan(assetId, expectedSource, evidenceHash, MODEL, end, revision,
             scan.candidates.filter { it.id in retained }.map { reviewed?.getValue(it.id) ?: it }, spans,
-            policy = if (compact) QUALIFIED_POLICY else "editnet/52.4.2",
-            ownedPovRanges = scan.ownedPovRanges, scanReview = review)
+            policy = when {
+                contextual -> CONTEXTUAL_POLICY
+                compact -> QUALIFIED_POLICY
+                else -> "editnet/52.4.2"
+            }, ownedPovRanges = scan.ownedPovRanges, scanReview = review, grades = grades)
     }
 
     private fun validate(plan: MontagePlan) {
         require(plan.spans.isNotEmpty()) { "No validated highlights for this recording" }
-        require(plan.policy in setOf("editnet/52.4.2", QUALIFIED_POLICY) && plan.clockHz == H.toInt() &&
+        require(plan.policy in setOf("editnet/52.4.2", QUALIFIED_POLICY, CONTEXTUAL_POLICY) && plan.clockHz == H.toInt() &&
             plan.sourceSha256.matches(sha) && plan.evidenceSha256.matches(sha) && plan.modelSha256 == MODEL)
+        require(if (plan.policy == CONTEXTUAL_POLICY) plan.grades.size == plan.spans.size else plan.grades.isEmpty())
         require(plan.candidates.map { it.id }.distinct().size == plan.candidates.size)
         require(plan.spans.flatMap { it.eventIds } == plan.candidates.map { it.id })
         var end = 0L
@@ -221,8 +246,7 @@ internal object EditNet {
         require(source.id == plan.assetId && !source.isMissing && plan.revision == draft.revision + 1)
         var cursor = 0L
         val clips = plan.spans.mapIndexed { index, s ->
-            VideoClip(id = "ghost-${plan.revision}-$index", assetId = source.id, timelineStartUs = cursor,
-                sourceStartUs = s.start / 6, sourceEndUs = s.endExclusive / 6).also { cursor = it.timelineEndUs }
+            pinnedClip(plan, index, s, cursor).also { cursor = it.timelineEndUs }
         }
         val music = draft.assets.singleOrNull { it.id == draft.autoConfig.musicAssetId && it.kind == MediaAssetKind.AUDIO }
         val audio = music?.let {
@@ -235,6 +259,11 @@ internal object EditNet {
             updatedAtMs = System.currentTimeMillis())
     }
 
+    private fun pinnedClip(plan: MontagePlan, index: Int, span: MontageSpan, cursor: Long) =
+        VideoClip(id = "ghost-${plan.revision}-$index", assetId = plan.assetId, timelineStartUs = cursor,
+            sourceStartUs = span.start / 6, sourceEndUs = span.endExclusive / 6,
+            colorGrade = plan.grades.getOrElse(index) { ColorGradeSettings() })
+
     fun verifyTimeline(doc: ProjectDocument, expected: MontagePlan) {
         val saved = requireNotNull(doc.montagePlan)
         require(saved == expected) { "Evidence or montage revision changed." }
@@ -244,8 +273,7 @@ internal object EditNet {
         var time = 0L
         doc.videoClips.forEachIndexed { i, clip ->
             val s = saved.spans[i]
-            require(clip == VideoClip(id = "ghost-${saved.revision}-$i", assetId = saved.assetId,
-                timelineStartUs = time, sourceStartUs = s.start / 6, sourceEndUs = s.endExclusive / 6))
+            require(clip == pinnedClip(saved, i, s, time))
             time = clip.timelineEndUs
         }
         require(time == doc.totalDurationUs && doc.textOverlays.isEmpty() && doc.imageOverlays.isEmpty())

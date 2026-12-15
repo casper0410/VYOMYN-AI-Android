@@ -17,11 +17,11 @@ internal object Direction {
     data class Accent(val us: Long,val start: Long,val end: Long,val kind: String,val strength: Float)
     data class Pulse(val impactUs: Long, val endUs: Long, val zoomStartUs: Long, val strength: Float)
     data class Plan(val joins: List<Join>,val accents: List<Accent>, val pulses: List<Pulse> = emptyList(),
-                    val scopeJoins: Set<Long> = emptySet()) {
+                    val scopeJoins: Set<Long> = emptySet(), val beats: List<BeatSync.Cue> = emptyList()) {
         fun bakesVisuals() = joins.isNotEmpty() || accents.isNotEmpty() || pulses.isNotEmpty()
     }
 
-    fun plan(doc: ProjectDocument, beats: List<BeatSync.Cue> = emptyList()): Plan {
+    fun plan(doc: ProjectDocument, beats: List<BeatSync.Cue> = emptyList(), allSafeJoins: Boolean = false): Plan {
         val edl = requireNotNull(doc.montagePlan)
         EditNet.verifyTimeline(doc,edl)
         val byId = edl.candidates.associateBy { it.id }
@@ -98,8 +98,19 @@ internal object Direction {
             }
         }
         val selection = doc.gemmaSelection?.takeIf { doc.sniperSync?.version != 1 &&
-            it.revision == edl.revision && it.evidenceSha256 == edl.evidenceSha256 }
-        val selectedJoins = if (selection == null) joins else joins.filter { it.us in selection.joins }
+            it.revision == edl.revision && it.evidenceSha256 == edl.evidenceSha256 &&
+            (it.version == 1 || it.joins.isNotEmpty() || it.accents.isNotEmpty()) }
+        val contextualSniper = sniper && edl.grades.isNotEmpty()
+        val selectedJoins = when {
+            selection != null -> joins.filter { it.us in selection.joins }
+            !contextualSniper || allSafeJoins -> joins
+            else -> joins.fold(mutableListOf<Join>()) { kept, join ->
+                val establishedAction = pulses.any { abs(it.impactUs - join.us) in 650_000..1_850_000 }
+                if (establishedAction && join.after - join.before >= 160_000 &&
+                    kept.lastOrNull()?.let { join.us - it.us >= 1_500_000 } != false) kept.add(join)
+                kept
+            }
+        }
         val scopeJoins = if (!sniper) emptySet() else selectedJoins.take(64).filter { join ->
             pulses.any { abs(join.us - it.impactUs) in 650_000..1_800_000 }
         }.fold(mutableSetOf<Long>()) { result, join ->
@@ -107,8 +118,9 @@ internal object Direction {
             result
         }
         return Plan(selectedJoins,
-            effects.sortedBy { it.us }.filter { selection == null || GemmaAccentKey(it.us, it.kind) in selection.accents },
-            pulses, scopeJoins)
+            effects.sortedBy { it.us }.filter { selection == null || (sniper && selection.version == 2) ||
+                GemmaAccentKey(it.us, it.kind) in selection.accents },
+            pulses, scopeJoins, beats)
 
     }
 }

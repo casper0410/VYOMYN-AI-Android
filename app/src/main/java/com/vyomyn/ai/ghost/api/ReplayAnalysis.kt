@@ -37,6 +37,20 @@ data class CounterObservation(
 @Serializable
 data class ReviewWindow(val start: Long, val endInclusive: Long, val reasons: List<String>)
 
+/** Sparse, display-relative measurements from the gameplay area. */
+@Serializable
+data class CreativeSample(
+    val tick: Long,
+    val movement: Float,
+    val dark: Float,
+    val mid: Float,
+    val light: Float,
+    val saturation: Float,
+    val sceneChange: Boolean,
+    val redBlueCast: Float = 0f,
+    val greenCast: Float = 0f
+)
+
 /** Half-open interval of consecutive decoded frames with a matching player name. */
 @Serializable
 data class PovRange(val start: Long, val endExclusive: Long)
@@ -97,5 +111,6 @@ data class ReplayEvidence(
     val povRegion: HudRegion? = null,
     val povTimeUs: Long? = null,
     val ownedPovRanges: List<PovRange>? = null,
-    val qualificationVersion: Int = 0
+    val qualificationVersion: Int = 0,
+    val creativeSamples: List<CreativeSample> = emptyList()
 )

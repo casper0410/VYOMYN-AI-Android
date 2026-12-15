@@ -40,7 +40,7 @@ internal object GhostMix {
                 peaks: List<Small0Peak>? = null, sourceRhythm: (List<BeatSync.Cue>) -> Unit = {},
                 rhythm: (List<BeatSync.Cue>) -> Unit = {}): BeatSync.Warp? {
         com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("BeatSync.arrange.started", if (peaks == null) "DSP" else "Small0 plus DSP")
-        if (song.frames > 600*RATE || frames > 600*RATE) return null
+        if (song.frames > BeatSync.MAX_SECONDS*RATE || frames > BeatSync.MAX_SECONDS*RATE) return null
         val p = power(song,RATE/4,false,check)
         val threshold = BeatSync.percentile(p,.70)*10.0.pow(-1.6)
         val end = p.indexOfLast { it > threshold }

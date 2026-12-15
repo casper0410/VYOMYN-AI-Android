@@ -7,6 +7,7 @@ import kotlin.math.*
  * No method here can change a video clip or an event. */
 internal object BeatSync {
     const val CLOCK = 6_000_000L
+    const val MAX_SECONDS = 720
     data class Cue(val sec: Double, val kind: String, val weight: Double, val bar: Int,
                    val beatConfidence: Float? = null, val downbeatConfidence: Float? = null)
     data class Pulse(val bpm: Double, val score: Double, val cues: List<Cue>)
@@ -123,7 +124,7 @@ internal object BeatSync {
     fun cuePulse(count: Int, checkpoint: () -> Unit, peaks: List<Small0Peak>?,
                  sample: (Int) -> Double): Pulse? {
         if (count < 4 * 16000) return null
-        require(count <= 600 * 16000)
+        require(count <= MAX_SECONDS * 16000)
         val envelope = novelty(count, checkpoint, sample)
         return peaks?.let { refineSmall0(it, envelope.on, envelope.bass) } ?: dsp(envelope, checkpoint)
     }
@@ -263,7 +264,7 @@ internal object BeatSync {
      * An unsupported window keeps native song timing and never shortens gameplay. */
     fun plan(cues: List<Cue>, targets: List<Target>, duration: Double, usable: Double,
              checkpoint: () -> Unit): Warp? {
-        if (duration > 600 || cues.isEmpty()) return null
+        if (duration > MAX_SECONDS || cues.isEmpty()) return null
         val rows = ceil(duration*2).toInt()+1
         val cols = min(4_000_000/rows, ceil((usable-duration-.09)*500).toInt())
         if (cols <= 20) return null
