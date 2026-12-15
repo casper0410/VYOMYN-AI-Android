@@ -319,7 +319,8 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                 old.spans.map { it.eventIds } == new.spans.map { it.eventIds }
             check(sameCoverage) { "Creative variant changed protected events." }
             val joins = variant?.let { Direction.plan(it, candidates.beats).joins }
-            Pair(variant, Unit) to json("planApplied" to (variant != null), "sameProtectedEvents" to sameCoverage,
+            Pair(variant, Unit) to json("visionResponseValidated" to (variant != null),
+                "proposedClipEdits" to variant?.gemmaCreativePlan?.edits?.size, "sameProtectedEvents" to sameCoverage,
                 "changesSourceBounds" to (new != null && old.spans != new.spans),
                 "changesNativeGrade" to (new != null && old.grades != new.grades),
                 "A ramps" to SniperMotion.ramps(doc).values.toString(),
@@ -330,7 +331,7 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
         } ?: return
         val directed = compared.first
         if (directed != null) testExport("C multimodal Gemma", directed)
-        else record("C multimodal render", "NOT_TESTED", "Vision runtime was unavailable, output failed validation, or Gemma abstained. See trace.")
+        else record("C multimodal render", "NOT_TESTED", "Vision runtime was unavailable or output failed validation. See trace.")
         record("A/B/C editing quality", "NOT_VERIFIED", "Use the decoded videos and audio at the reported anchors. Check beat error, rate smoothness, contextual cuts, transitions and HUD readability. A valid edit is not a quality result.")
     }
 

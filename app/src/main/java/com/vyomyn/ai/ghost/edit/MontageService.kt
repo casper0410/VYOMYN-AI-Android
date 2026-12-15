@@ -101,10 +101,11 @@ internal class MontageService(
         val nativePlan = requireNotNull(doc.montagePlan)
         val raw = nativePlan.copy(spans = doc.sniperSync?.originalSpans ?: nativePlan.spans)
         val spec = gemma.storyboard(doc, scan, candidates, check) ?: return null
+        if (spec.edits.isEmpty()) return doc.copy(gemmaCreativePlan = spec)
         val pts = LongArray(scan.framePtsUs.size + 1) { i -> scan.framePtsUs.getOrElse(i) { scan.durationUs } * 6 }
         val base = GemmaCreativeContract.apply(raw, spec, pts, doc.sniperVisualImpacts, scan.creativeSamples)
-        val hats = GemmaCreativeContract.edits(base, spec)
-        val preferred = hats.mapNotNull { (i, edit) ->
+        val edits = GemmaCreativeContract.edits(base, spec)
+        val preferred = edits.mapNotNull { (i, edit) ->
             val ms = edit.beatMs ?: return@mapNotNull null
             val span = nativePlan.spans[i]
             val clip = doc.videoClips[i]

@@ -207,7 +207,7 @@ internal class GemmaDirector(private val context: Context) {
             .put("prompt", prompt)
             .put("response", result.raw ?: JSONObject.NULL)
             .put("result", result.reason ?: if (proposed == null) "invalid-contract" else if (proposed.isEmpty()) "abstained" else "proposed"))
-        return proposed?.takeIf { it.isNotEmpty() }?.let { GemmaCreativeContract.bound(timeline, it) }
+        return proposed?.let { GemmaCreativeContract.bound(timeline, it) }
     }
 
     suspend fun evaluate(scenario: GemmaScenario, check: () -> Unit): GemmaContract.Decision {

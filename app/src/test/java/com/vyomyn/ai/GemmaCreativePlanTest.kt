@@ -18,10 +18,10 @@ class GemmaCreativePlanTest {
         19_900_000, 3, "kill_candidate", false, 19_180_000, 20_000_000)
     private val shot = SniperImpact("shot", 18_060_000, 60_000, "pixels", 18_000_000)
     private val plan = MontagePlan("video", "a".repeat(64), "b".repeat(64), EditNet.MODEL, 42_000_000,
-        1, listOf(event), listOf(MontageSpan(6_000_000, 24_000_000, listOf("shot"))),
+        2, listOf(event), listOf(MontageSpan(6_000_000, 24_000_000, listOf("shot"))),
         policy = "editnet/52.4.4", ownedPovRanges = listOf(PovRange(6_000_000, 30_000_000)),
         grades = listOf(ColorGradeSettings(exposure = .05f, contrast = .04f, shadows = .02f)))
-    private val pts = LongArray(421) { it * 100_000L }
+    private val pts = LongArray(701) { it * 60_000L }
     private fun doc() = EditNet.assemble(ProjectDocument(name = "Gemma fixture", assets = listOf(MediaAssetRef(id = "video",
         displayName = "Gameplay", kind = MediaAssetKind.VIDEO, uriString = "content://video",
         durationUs = 7_000_000)), autoConfig = AutoStudioConfig(mode = AutoMontageMode.SNIPER)), plan)
@@ -59,7 +59,7 @@ class GemmaCreativePlanTest {
         val proposal = GemmaCreativeContract.bound(plan, listOf(GemmaClipEdit(0, headMs = 55, tailMs = -72, gradePercent = 60)))
         val changed = GemmaCreativeContract.apply(plan, proposal, pts, listOf(shot), emptyList())
         assertEquals(6_300_000L, changed.spans.single().start)
-        assertEquals(23_600_000L, changed.spans.single().endExclusive)
+        assertEquals(23_580_000L, changed.spans.single().endExclusive)
         assertEquals(.03f, changed.grades.single().exposure, .000001f)
         assertEquals(plan.candidates, changed.candidates)
         val cut = CreativeSample(6_200_000L, .3f, .1f, .5f, .9f, .1f, true)
