@@ -437,8 +437,26 @@ data class ProjectDocument(
     val sniperSync: com.vyomyn.ai.ghost.sniper.SniperSyncPlan? = null,
     val gemmaSelection: com.vyomyn.ai.ghost.creative.GemmaSelection? = null,
     val sniperMusicPeaks: List<com.vyomyn.ai.ghost.beat.Small0Peak>? = null,
-    val sniperVisualImpacts: List<com.vyomyn.ai.ghost.sniper.SniperImpact> = emptyList()
+    val sniperVisualImpacts: List<com.vyomyn.ai.ghost.sniper.SniperImpact> = emptyList(),
+    // Only encoding-setting edits may explicitly carry forward an approved editorial revision.
+    val montageEncodingRevision: Long? = null
 ) {
+    val pinnedMontageRevision: Long?
+        get() = montagePlan?.revision?.takeIf { it == revision ||
+            (montageEncodingRevision == revision && it < revision) }
+
+    val hasPinnedMontage: Boolean get() = pinnedMontageRevision != null
+
+    /** The caller may change encoding settings, not framing or editorial content. */
+    fun withExportSettings(settings: ExportSettings, framing: AspectRatio): ProjectDocument {
+        if (settings == exportSettings && framing == aspectRatio) return this
+        val nextRevision = Math.addExact(revision, 1L)
+        val encodingOnly = framing == aspectRatio && settings.aspectRatio == exportSettings.aspectRatio
+        return copy(aspectRatio = framing, exportSettings = settings, revision = nextRevision,
+            montageEncodingRevision = nextRevision.takeIf { encodingOnly && hasPinnedMontage },
+            updatedAtMs = System.currentTimeMillis())
+    }
+
     val totalDurationUs: Long
         get() {
             val maxVideo = videoClips.maxOfOrNull { it.timelineEndUs } ?: 0L

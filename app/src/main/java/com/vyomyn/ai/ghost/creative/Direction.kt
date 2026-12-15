@@ -98,7 +98,7 @@ internal object Direction {
             }
         }
         val selection = doc.gemmaSelection?.takeIf { doc.sniperSync?.version != 1 &&
-            it.revision == doc.revision && it.evidenceSha256 == edl.evidenceSha256 }
+            it.revision == edl.revision && it.evidenceSha256 == edl.evidenceSha256 }
         val selectedJoins = if (selection == null) joins else joins.filter { it.us in selection.joins }
         val scopeJoins = if (!sniper) emptySet() else selectedJoins.take(64).filter { join ->
             pulses.any { abs(join.us - it.impactUs) in 650_000..1_800_000 }

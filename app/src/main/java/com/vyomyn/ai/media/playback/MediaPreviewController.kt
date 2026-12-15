@@ -157,7 +157,7 @@ class ExoPlayerPreviewController(
         val assetsById = doc.assets.associateBy { it.id }
         // Signature includes asset URI, availability, managed copy, and proxy path so relinking or
         // proxy generation immediately refreshes playback (Audit D2, P1).
-        val signature = primary.joinToString("|",prefix = "${doc.montagePlan?.revision == doc.revision}|") { c ->
+        val signature = primary.joinToString("|",prefix = "${doc.hasPinnedMontage}|") { c ->
             val a = assetsById[c.assetId]
             val proxy = proxyPathsByAssetId[c.assetId].orEmpty()
             "${c.id}:${c.assetId}:${a?.isMissing}:${a?.uriString}:${a?.managedCopyPath}:$proxy:${c.sourceStartUs}:${c.sourceEndUs}:${c.speed}:${c.speedRampPoints.size}:${c.muted}:${c.volume}"
@@ -189,7 +189,7 @@ class ExoPlayerPreviewController(
         val mediaItems = primary.mapNotNull { clip ->
             val asset = assetsById[clip.assetId] ?: return@mapNotNull null
             if (asset.isMissing) return@mapNotNull null
-            val proxyPath = proxyPathsByAssetId[clip.assetId]?.takeIf { doc.montagePlan?.revision != doc.revision && File(it).exists() && File(it).length() > 0L }
+            val proxyPath = proxyPathsByAssetId[clip.assetId]?.takeIf { !doc.hasPinnedMontage && File(it).exists() && File(it).length() > 0L }
             val uri = when {
                 proxyPath != null -> Uri.fromFile(File(proxyPath))
                 !asset.managedCopyPath.isNullOrBlank() -> Uri.fromFile(File(asset.managedCopyPath))
@@ -210,7 +210,7 @@ class ExoPlayerPreviewController(
 
         val wasPlaying = p.isPlaying
         _events.value = _events.value.copy(errorMessage = null, ended = false)
-        val automatic = doc.montagePlan?.revision == doc.revision
+        val automatic = doc.hasPinnedMontage
         val wav = mix.takeIf { automatic }
         if (automatic || creative != null) p.setVideoEffects(listOfNotNull(creative.takeIf { automatic }))
         if (wav != null) {

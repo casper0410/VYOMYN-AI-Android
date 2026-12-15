@@ -38,7 +38,7 @@ internal object SniperMotion {
     }
 
     fun ramps(doc: ProjectDocument): Map<String, Ramp> {
-        if (doc.autoConfig.mode != AutoMontageMode.SNIPER || doc.montagePlan?.revision != doc.revision ||
+        if (doc.autoConfig.mode != AutoMontageMode.SNIPER || !doc.hasPinnedMontage ||
             doc.sniperVisualImpacts.isEmpty()) return emptyMap()
         val plan = requireNotNull(doc.montagePlan)
         val events = plan.candidates.associateBy { it.id }

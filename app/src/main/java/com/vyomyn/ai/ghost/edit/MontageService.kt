@@ -130,7 +130,7 @@ internal class MontageService(
                 val evidence = fresh ?: file.inputStream().buffered().use { Json.decodeFromStream<ReplayEvidence>(it) }
                 verifyReplay(evidence)
                 val plan = EditNet.fromScan(video.id, source, evidenceHash, evidence,
-                    if (fresh == null) doc.revision else doc.revision + 1,
+                    if (fresh == null) requireNotNull(doc.pinnedMontageRevision) else doc.revision + 1,
                     if (fresh == null) saved?.scanReview else review ?: ScanReviewDecision(), ::checkpoint)
                 checkpoint()
                 fun presentationTicks() = LongArray(evidence.framePtsUs.size + 1) { index ->
