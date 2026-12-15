@@ -447,11 +447,11 @@ data class ProjectDocument(
 
     val hasPinnedMontage: Boolean get() = pinnedMontageRevision != null
 
-    /** The caller may change encoding settings, not framing or editorial content. */
+    /** The output frame may change while the project canvas and editorial content remain pinned. */
     fun withExportSettings(settings: ExportSettings, framing: AspectRatio): ProjectDocument {
         if (settings == exportSettings && framing == aspectRatio) return this
         val nextRevision = Math.addExact(revision, 1L)
-        val encodingOnly = framing == aspectRatio && settings.aspectRatio == exportSettings.aspectRatio
+        val encodingOnly = framing == aspectRatio
         return copy(aspectRatio = framing, exportSettings = settings, revision = nextRevision,
             montageEncodingRevision = nextRevision.takeIf { encodingOnly && hasPinnedMontage },
             updatedAtMs = System.currentTimeMillis())

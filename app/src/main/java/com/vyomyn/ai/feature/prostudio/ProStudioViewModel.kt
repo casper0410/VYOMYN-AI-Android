@@ -1162,7 +1162,7 @@ class ProStudioViewModel(
                 },
                 codec = codec ?: d.exportSettings.codec
             )
-            d.withExportSettings(updatedSettings, aspectRatio ?: d.aspectRatio)
+            d.withExportSettings(updatedSettings, if (d.hasPinnedMontage) d.aspectRatio else aspectRatio ?: d.aspectRatio)
         }
     }
 

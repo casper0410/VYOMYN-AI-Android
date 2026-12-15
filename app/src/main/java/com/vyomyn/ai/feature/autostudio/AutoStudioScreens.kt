@@ -94,6 +94,7 @@ import com.vyomyn.ai.core.designsystem.ObsidianSecondaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianTopBar
 import com.vyomyn.ai.domain.model.AutoMontageMode
 import com.vyomyn.ai.domain.model.ProjectDocument
+import com.vyomyn.ai.domain.model.AspectRatio
 import com.vyomyn.ai.domain.model.ExportResolution
 import com.vyomyn.ai.ghost.api.CounterChange
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
@@ -322,6 +323,7 @@ fun AutoStudioWorkflowScreen(
                     onClearMusic = viewModel::clearMusic,
                     onPickGemma = { gemmaPicker.launch(arrayOf("*/*")) },
                     onSelectOutput = viewModel::setExportOutput,
+                    onSelectAspectRatio = viewModel::setExportAspectRatio,
                     onSelectMode = viewModel::selectMode,
                     onNext = if (viewModel.canAnalyzeReplay) viewModel::analyze else onOpenGhostManagement,
                     enabled = viewModel.canAnalyzeReplay,
@@ -461,6 +463,7 @@ private fun AutoStepConfigure(
     onClearMusic: () -> Unit,
     onPickGemma: () -> Unit,
     onSelectOutput: (ExportResolution, Int) -> Unit,
+    onSelectAspectRatio: (AspectRatio) -> Unit,
     onSelectMode: (AutoMontageMode) -> Unit,
     onNext: () -> Unit,
     enabled: Boolean,
@@ -526,6 +529,14 @@ private fun AutoStepConfigure(
                                 "Output: ${state.exportSettings.resolution.label} ${state.exportSettings.frameRate}fps",
                                 style = MaterialTheme.typography.titleMedium
                             )
+                        }
+                        Text("Reels & Shorts", style = MaterialTheme.typography.labelMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("Landscape" to AspectRatio.RATIO_16_9, "9:16" to AspectRatio.RATIO_9_16,
+                                "1:1" to AspectRatio.RATIO_1_1).forEach { (label, ratio) ->
+                                ObsidianFilterPill(label, state.exportSettings.aspectRatio == ratio,
+                                    { onSelectAspectRatio(ratio) }, modifier = Modifier.weight(1f))
+                            }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(
@@ -686,9 +697,17 @@ private fun MontageReview(
         Text(doc.autoConfig.mode.label, style = MaterialTheme.typography.titleMedium)
         if (doc.autoConfig.mode == AutoMontageMode.SNIPER) {
             val syncCount = doc.sniperSync?.alignments?.count { it.cueTick != null } ?: 0
-            Text(if (syncCount > 0) "$syncCount shot-to-beat alignments" else
-                "No qualified shot-to-beat alignment for this montage.", style = MaterialTheme.typography.bodySmall)
+            val impacts = doc.sniperVisualImpacts.size
+            val rhythm = when {
+                syncCount > 0 -> "$syncCount shot-to-beat alignments from $impacts verified impacts"
+                impacts == 0 -> "No shots met the audio, frame and counter evidence requirements."
+                doc.autoConfig.musicAssetId == null -> "$impacts verified impacts · add music to align shots to beats"
+                else -> "$impacts verified impacts · no safe beat alignment was applied"
+            }
+            Text(rhythm, style = MaterialTheme.typography.bodySmall)
         }
+        Text(if (doc.gemmaSelection != null) "Gemma-selected effects" else "Native creative editing",
+            style = MaterialTheme.typography.bodySmall)
         Text("${doc.videoClips.size} clips · ${plan.candidates.size} candidates",style = MaterialTheme.typography.titleMedium)
         val uncertainCount = (queue?.reviewable?.size ?: 0) + (queue?.conflicts?.size ?: 0)
         if (uncertainCount > 0) TextButton(onClick = { vm.showScanReview(true) }) {

@@ -50,6 +50,21 @@ class MontageEncodingRevisionTest {
         assertThrows(IllegalArgumentException::class.java) { EditNet.verifyTimeline(invalid,checkNotNull(original.montagePlan)) }
     }
 
+    @Test fun reelsOutputKeepsTimelineMusicAndCreativeRevision() {
+        val doc = montage()
+        for ((ratio, dimensions) in listOf(AspectRatio.RATIO_9_16 to (1080 to 1920),
+            AspectRatio.RATIO_1_1 to (1080 to 1080))) {
+            val formatted = doc.withExportSettings(doc.exportSettings.copy(
+                aspectRatio = ratio, resolution = ExportResolution.FHD_1080, frameRate = 60), doc.aspectRatio)
+            assertEquals(doc.aspectRatio, formatted.aspectRatio)
+            assertEquals(dimensions, ratio.resolveDimensions(formatted.exportSettings.resolution.shortEdge))
+            assertEquals(doc.montagePlan, formatted.montagePlan)
+            assertEquals(doc.audioClips, formatted.audioClips)
+            assertEquals(Direction.plan(doc), Direction.plan(formatted))
+            EditNet.verifyTimeline(formatted, checkNotNull(doc.montagePlan))
+        }
+    }
+
     @Test fun aspectRatioChangeDoesNotClaimEncodingOnlyApproval() {
         val doc=montage()
         val changed=doc.withExportSettings(doc.exportSettings.copy(aspectRatio=AspectRatio.RATIO_9_16),AspectRatio.RATIO_9_16)

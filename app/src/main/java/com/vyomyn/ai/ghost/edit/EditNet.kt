@@ -27,6 +27,7 @@ data class MontagePlan(
 internal object EditNet {
     const val MODEL = "bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
     const val H = 6_000_000L
+    private const val QUALIFIED_POLICY = "editnet/52.4.3"
     private val sha = Regex("[a-f0-9]{64}")
     data class Event(
         val id: String, val prior: Long, val change: Long, val last: Long?, val review: Boolean,
@@ -37,7 +38,8 @@ internal object EditNet {
         val alive: List<LongRange> = emptyList(), val dead: Set<String> = emptySet(),
         val cues: List<Long> = emptyList(), val barriers: Set<Int> = emptySet(),
         val locks: List<Window> = emptyList(), val partitions: Set<Long> = emptySet(),
-        val ownedPovRanges: List<PovRange>? = null
+        val ownedPovRanges: List<PovRange>? = null,
+        val compactVerifiedEvents: Boolean = false
     )
 
     fun plan(pts: LongArray, events: List<Event>, context: Context = Context(),
@@ -74,7 +76,8 @@ internal object EditNet {
             require(prev == null || prev.change <= e.change)
             val hull = context.alive.firstOrNull { e.change in it }
             val eligible = !e.review && hull != null && e.id !in context.dead && e.change - e.prior <= H
-            var start = e.change - 4 * H
+            val compact = context.compactVerifiedEvents && !e.review
+            var start = if (compact) e.prior - 2 * H else e.change - 4 * H
             if (eligible) {
                 start = e.prior - 9_000_000
                 val cap = e.change - 3 * H
@@ -87,7 +90,11 @@ internal object EditNet {
                 }
             }
             priorEligible = eligible
-            val tail = e.change + if (eligible) H else 2 * H
+            val tail = e.change + when {
+                eligible -> H
+                compact -> 5 * H / 4
+                else -> 2 * H
+            }
             val guard = Window(minOf(maxOf(0, start), e.protectStart), maxOf(minOf(end, tail), e.protectEnd))
             if (context.ownedPovRanges == null) guard else {
                 val owned = requireNotNull(context.ownedPovRanges.ownedAt(e.protectStart))
@@ -177,16 +184,19 @@ internal object EditNet {
                 retained.reviewRequired, c.protectStartTick, minOf(end, c.protectEndExclusiveTick))
         }
         // No live qualified life hulls. Never infer them from HUD presence.
-        val spans = plan(pts, events, Context(ownedPovRanges = scan.ownedPovRanges), checkpoint)
+        val compact = scan.qualificationVersion == 1
+        val spans = plan(pts, events, Context(ownedPovRanges = scan.ownedPovRanges,
+            compactVerifiedEvents = compact), checkpoint)
         val retained = events.map { it.id }.toHashSet()
         return MontagePlan(assetId, expectedSource, evidenceHash, MODEL, end, revision,
             scan.candidates.filter { it.id in retained }.map { reviewed?.getValue(it.id) ?: it }, spans,
+            policy = if (compact) QUALIFIED_POLICY else "editnet/52.4.2",
             ownedPovRanges = scan.ownedPovRanges, scanReview = review)
     }
 
     private fun validate(plan: MontagePlan) {
         require(plan.spans.isNotEmpty()) { "No validated highlights for this recording" }
-        require(plan.policy == "editnet/52.4.2" && plan.clockHz == H.toInt() &&
+        require(plan.policy in setOf("editnet/52.4.2", QUALIFIED_POLICY) && plan.clockHz == H.toInt() &&
             plan.sourceSha256.matches(sha) && plan.evidenceSha256.matches(sha) && plan.modelSha256 == MODEL)
         require(plan.candidates.map { it.id }.distinct().size == plan.candidates.size)
         require(plan.spans.flatMap { it.eventIds } == plan.candidates.map { it.id })

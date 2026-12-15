@@ -95,7 +95,8 @@ internal class MontageService(
 
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null,
-                        sniper: SniperRequest? = null, review: ScanReviewDecision? = null): ProjectDocument =
+                        sniper: SniperRequest? = null, review: ScanReviewDecision? = null,
+                        stage: (String) -> Unit = {}): ProjectDocument =
         withContext(Dispatchers.IO) {
             check(!policy.exportPending && policy.mediaStage.tryLock()) { "Wait for media processing to finish." }
             try {
@@ -145,16 +146,19 @@ internal class MontageService(
                     suspend fun direct(montage: ProjectDocument, cues: List<BeatSync.Cue>? = null): ProjectDocument {
                         if (!gemma.installed()) return montage
                         val selection = try {
+                            stage("Checking music and preparing creative options")
                             val candidates = cues?.let { Direction.plan(montage, it) }
                                 ?: MontageAudio.creativeCandidates(context, montage, ::checkpoint)
+                            stage("Selecting effects with Gemma")
                             gemma.choose(montage, candidates) {
                                 checkpoint()
                                 check(!policy.policy.value.lowMemoryPressure) { "Creative inference stopped for memory protection." }
                             }
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
-                        } catch (_: Exception) {
+                        } catch (error: Exception) {
                             checkpoint()
+                            android.util.Log.w("GhostDirector", "Using native creative planning", error)
                             null
                         }
                         return montage.copy(gemmaSelection = selection)
@@ -167,8 +171,9 @@ internal class MontageService(
                     val requested = sniper ?: SniperRequest(source, evidenceHash)
                     SniperSync.validateRequest(baseline, pts, requested)
                     val request = if (requested.impacts.isEmpty()) {
+                        stage("Checking sniper shots against gameplay audio and frames")
                         val retained = baseline.candidates.map { it.id }.toHashSet()
-                        val excluded = evidence.candidates.filter { it.id !in retained }
+                        val excluded = evidence.candidates.filter { it.id !in retained && it.after > it.before }
                         val automatic = detectSniperImpacts(context, video, baseline, pts, excluded, ::checkpoint)
                         if (automatic.isNotEmpty()) verifySource()
                         requested.copy(impacts = automatic)
@@ -177,12 +182,14 @@ internal class MontageService(
                     val visual = original.copy(sniperVisualImpacts = request.impacts)
                     if (sniper == null && original.audioClips.isEmpty()) return@withContext direct(visual)
                     val decision = try {
+                        stage("Aligning verified shots to music")
                         MontageAudio.prepareSniper(context, original, pts, request, ::checkpoint)
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         checkpoint()
                         if (sniper != null) throw e
+                        android.util.Log.w("GhostSniperSync", "Keeping verified shot effects without beat retiming", e)
                         return@withContext direct(visual)
                     }
                     if (sniper == null && decision.plan.alignments.none { it.cueTick != null }) {

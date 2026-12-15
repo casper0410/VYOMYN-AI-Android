@@ -2,13 +2,9 @@ package com.vyomyn.ai.media.playback
 
 import android.annotation.SuppressLint
 import android.content.Context
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.FilteringMediaSource
-import androidx.media3.exoplayer.source.MergingMediaSource
 import com.vyomyn.ai.media.timeline.mediaRange
 import com.vyomyn.ai.media.timeline.Media3CompositionCompiler
 import androidx.media3.transformer.CompositionPlayer
-import com.vyomyn.ai.ghost.sniper.SniperMotion
 import android.net.Uri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -115,10 +111,13 @@ class ExoPlayerPreviewController(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            android.util.Log.e("VyomynPreview", "Playback failed (${error.errorCodeName})", error)
+            val cause = generateSequence<Throwable>(error) { it.cause }.take(8).last()
             _events.value = _events.value.copy(
                 isPlaying = false,
                 isBuffering = false,
-                errorMessage = error.message ?: "Preview playback error"
+                errorMessage = "Preview stopped (${error.errorCodeName}, ${cause.javaClass.simpleName}). " +
+                    "Retry playback. If it persists, reopen the saved project."
             )
         }
     }
@@ -163,13 +162,16 @@ class ExoPlayerPreviewController(
             "${c.id}:${c.assetId}:${a?.isMissing}:${a?.uriString}:${a?.managedCopyPath}:$proxy:${c.sourceStartUs}:${c.sourceEndUs}:${c.speed}:${c.speedRampPoints.size}:${c.muted}:${c.volume}"
         }
         if (signature == lastPreparedSignature && player != null) return
-        lastPreparedSignature = signature
-        if (SniperMotion.ramps(doc).isNotEmpty()) {
-            val audio = requireNotNull(mix) { "Prepare the montage mix before playing the sniper timeline." }
+        if (doc.hasPinnedMontage) {
+            val audio = mix
+            require(!com.vyomyn.ai.media.audio.MontageAudio.active(doc) || (audio != null && audio.length() > 44)) {
+                "Reopen the montage to prepare its soundtrack."
+            }
             val compiled = Media3CompositionCompiler.compileForExport(doc, context,
                 mixedAudioTrackFile = audio, creative = creative, montagePreview = true).getOrThrow()
             val wasPlaying = player?.isPlaying == true
             releasePlayers()
+            _events.value = PreviewPlaybackEvents()
             val arranged = CompositionPlayer.Builder(context).build()
             compositionPlayer = arranged
             try {
@@ -178,6 +180,7 @@ class ExoPlayerPreviewController(
                 arranged.prepare()
                 if ((preservePlayheadUs ?: 0L) > 0) arranged.seekTo(requireNotNull(preservePlayheadUs) / 1_000)
                 arranged.playWhenReady = wasPlaying
+                lastPreparedSignature = signature
             } catch (failure: Throwable) {
                 releasePlayers()
                 throw failure
@@ -210,28 +213,7 @@ class ExoPlayerPreviewController(
 
         val wasPlaying = p.isPlaying
         _events.value = _events.value.copy(errorMessage = null, ended = false)
-        val automatic = doc.hasPinnedMontage
-        val wav = mix.takeIf { automatic }
-        if (automatic || creative != null) p.setVideoEffects(listOfNotNull(creative.takeIf { automatic }))
-        if (wav != null) {
-            require(wav.length() > 44 && primary.size == mediaItems.size) { "Reopen montage to rebuild audio." }
-            val factory = DefaultMediaSourceFactory(context)
-            // One clock, one audio renderer, one focus owner. ClippingMediaSource
-            // exposes a negative period offset for each independent source trim.
-            val sources = mediaItems.mapIndexed { index, item ->
-                val clip = primary[index]
-                val audio = MediaItem.Builder().setUri(Uri.fromFile(wav))
-                    .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionUs(clip.timelineStartUs)
-                        .setEndPositionUs(clip.timelineEndUs).build()).build()
-                MergingMediaSource(true, false,
-                    FilteringMediaSource(factory.createMediaSource(item), C.TRACK_TYPE_VIDEO),
-                    factory.createMediaSource(audio))
-            }
-            p.setMediaSources(sources, true)
-        } else {
-            p.setMediaItems(mediaItems, true)
-        }
+        p.setMediaItems(mediaItems, true)
         p.prepare()
         if (preservePlayheadUs != null && preservePlayheadUs > 0L) {
             seekToTimelineUs(preservePlayheadUs, doc)
@@ -239,6 +221,7 @@ class ExoPlayerPreviewController(
             primary.firstOrNull()?.let { applyClipPlaybackParams(it) }
         }
         p.playWhenReady = wasPlaying
+        lastPreparedSignature = signature
     }
 
     override fun seekToTimelineUs(timelineUs: Long, doc: ProjectDocument) {

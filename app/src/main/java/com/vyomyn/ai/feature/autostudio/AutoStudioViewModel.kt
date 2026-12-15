@@ -18,6 +18,7 @@ import com.vyomyn.ai.ghost.api.ReplayEvidence
 import com.vyomyn.ai.ghost.edit.ReviewSegment
 import com.vyomyn.ai.ghost.edit.ScanReview
 import com.vyomyn.ai.ghost.edit.ScanReviewDecision
+import com.vyomyn.ai.domain.model.AspectRatio
 import com.vyomyn.ai.domain.model.ExportResolution
 import com.vyomyn.ai.domain.model.ExportSettings
 import com.vyomyn.ai.domain.model.MediaAssetKind
@@ -529,7 +530,9 @@ class AutoStudioViewModel(
 
     private suspend fun finishMontage(draft: ProjectDocument, scan: ReplayEvidence, decision: ScanReviewDecision) {
         _uiState.update { it.copy(scanMessage = "Planning and validating clips", measured = null) }
-        val doc = container.montageService.resolve(draft, scan, review = decision)
+        val doc = container.montageService.resolve(draft, scan, review = decision) { stage ->
+            _uiState.update { it.copy(scanMessage = stage, measured = null) }
+        }
         _uiState.update { it.copy(scanMessage = "Saving montage") }
         check(repository.loadProjectDocument(doc.id) == draft) { "Draft changed during analysis." }
         val saved = repository.commitProjectNow(doc).getOrThrow()
@@ -551,7 +554,9 @@ class AutoStudioViewModel(
             val doc = checkNotNull(repository.loadProjectDocument(state.draftProjectId))
             require(state.preview == null || state.preview == doc) { "Project changed. Open the latest version in Pro Studio." }
             container.montageService.resolve(doc)
-            if (state.preview == null || mix?.exists() == false) buildMix(doc)
+            if (state.preview == null || (com.vyomyn.ai.media.audio.MontageAudio.active(doc) && mix?.exists() != true)) {
+                buildMix(doc)
+            }
             check(repository.loadProjectDocument(doc.id) == doc) { "Project changed while checking the source." }
             _uiState.update { it.copy(preview = doc) }
             ready(doc)
@@ -625,6 +630,11 @@ class AutoStudioViewModel(
 
     fun setExportOutput(resolution: ExportResolution, fps: Int) {
         _uiState.update { it.copy(exportSettings = it.exportSettings.copy(resolution = resolution, frameRate = fps)) }
+        persist()
+    }
+
+    fun setExportAspectRatio(aspectRatio: AspectRatio) {
+        _uiState.update { it.copy(exportSettings = it.exportSettings.copy(aspectRatio = aspectRatio)) }
         persist()
     }
 

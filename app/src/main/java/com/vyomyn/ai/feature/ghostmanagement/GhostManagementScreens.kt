@@ -31,6 +31,7 @@ import com.vyomyn.ai.core.designsystem.ObsidianDimensions
 import com.vyomyn.ai.core.designsystem.ObsidianScreenBackground
 import com.vyomyn.ai.core.designsystem.ObsidianTopBar
 import com.vyomyn.ai.ghost.api.GhostModuleCategory
+import com.vyomyn.ai.ghost.beat.Small0Music
 
 @Composable
 fun GhostEngineScreen(container: AppContainer, onBack: () -> Unit, onOpenModelManagement: () -> Unit) {
@@ -54,19 +55,26 @@ private fun EngineStatus(container: AppContainer, onBack: () -> Unit) {
     val resources by container.resourcePolicyManager.policy.collectAsStateWithLifecycle()
     val active by container.exportCoordinator.globalActiveJob.collectAsStateWithLifecycle()
     val items = listOf(
-        "CounterNet and HUDGuard" to if (scanner) "Integrated · offline. Model verified on scan." else "Disabled in this build",
+        "CounterNet and HUDGuard" to if (scanner) "Available offline. CounterNet verifies its weights when a scan starts."
+            else "Unavailable in this build",
+        "POVGuard" to if (scanner) "Search & Destroy uses the player name selected at import." else "Unavailable in this build",
         "Adaptive gameplay scanner" to when {
             !scanner -> "Disabled in this build"
             running -> "Analyzing replay"
             active != null -> "Unavailable during export"
             resources.shouldInterruptHeavyBackgroundWork -> "Paused for temperature"
-            else -> "Experimental · single-player CODM"
+            else -> "Available for supported Match Replay HUD layouts"
         },
         "LifeGuard and DamageGuard" to if (scanner) "Unqualified pixel extraction · disabled" else "Disabled in this build",
-        "EditNet" to if (scanner) "Integrated · experimental montage preview" else "Disabled without replay evidence",
-        "Smooth transitions" to "Experimental · guarded horizontal pan and audio overlap",
-        "BeatSync" to "Experimental · automatic stereo timing with native-tempo fallback",
-        "Creative Director" to "Experimental · edge titles and drop shutters",
+        "EditNet" to if (scanner) "Builds a montage from supported gameplay highlights" else "Requires replay analysis",
+        "BeatSync DSP" to "Available offline for music timing and stereo mixing",
+        "Beat This! Small0" to if (Small0Music.enabled)
+            "Included. Used when a new soundtrack qualifies. DSP is the fallback." else "DSP-only build",
+        "SniperSync" to if (scanner) "Requires a verified shot impact and a compatible music beat." else "Requires replay analysis",
+        "Gemma 4 E4B and LiteRT-LM" to if (container.montageService.gemmaInstalled())
+            "Model installed. Auto Studio reports whether Gemma contributed to each montage."
+            else "Model absent. Native creative editing is available.",
+        "Creative Director" to "Applies validated transition and accent choices to the montage",
         "Asset Intelligence" to "Offline · CC0 particles and procedural fallback"
     )
     ObsidianScreenBackground {
@@ -79,7 +87,7 @@ private fun EngineStatus(container: AppContainer, onBack: () -> Unit) {
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         GhostHoodEmblem(size = 60.dp, withLayeredPlate = true)
-                        Text("On-device research build · review candidates before export")
+                        Text("On-device editing capabilities")
                     }
                 }
                 items(items) { (name, detail) ->

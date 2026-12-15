@@ -279,7 +279,11 @@ object Media3CompositionCompiler {
                     Presentation.createForWidthAndHeight(
                         outW,
                         outH,
-                        Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                        when (doc.exportSettings.aspectRatio) {
+                            com.vyomyn.ai.domain.model.AspectRatio.RATIO_9_16,
+                            com.vyomyn.ai.domain.model.AspectRatio.RATIO_1_1 -> Presentation.LAYOUT_SCALE_TO_FIT
+                            else -> Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                        }
                     )
                 )
                 globalVideoEffects.add(
