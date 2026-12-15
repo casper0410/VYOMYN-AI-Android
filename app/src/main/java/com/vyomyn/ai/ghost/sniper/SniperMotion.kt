@@ -47,6 +47,9 @@ internal object SniperMotion {
         }
 
         internal fun neutralDuration() = abs(rates.sumOf { stepUs / it.toDouble() } - durationUs) <= 1.0
+
+        override fun toString(): String = "Ramp(clipStartUs=$clipStartUs, startOffsetUs=$startOffsetUs" +
+            (if (fine) ", fine=true)" else ")")
     }
 
     fun ramps(doc: ProjectDocument): Map<String, Ramp> {

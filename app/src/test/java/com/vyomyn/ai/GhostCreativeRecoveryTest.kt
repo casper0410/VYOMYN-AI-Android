@@ -58,6 +58,7 @@ class GhostCreativeRecoveryTest {
         val b = VyomynColorMatrixEffect.buildColorMatrix4x4(lightGrade)
         assertFalse(a.contentEquals(b))
         assertTrue(a.all { it.isFinite() && abs(it) <= 1.2f })
+        assertTrue("positive contrast keeps a nonnegative black intercept", a[12] >= -1e-6f)
     }
 
     @Test fun smoothRampPreservesShotClockAndReturnsToUnitSpeed() {

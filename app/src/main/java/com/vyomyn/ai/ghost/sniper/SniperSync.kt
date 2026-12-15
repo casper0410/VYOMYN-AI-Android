@@ -20,6 +20,10 @@ data class SniperImpact(
 ) {
     internal val beatTick get() = acousticTick ?: sourceTick
     internal val beatUncertainty get() = if (acousticTick == null) uncertaintyTicks else 30_000L
+
+    override fun toString(): String = "SniperImpact(eventId=$eventId, sourceTick=$sourceTick, " +
+        "uncertaintyTicks=$uncertaintyTicks, evidenceId=$evidenceId" +
+        (acousticTick?.let { ", acousticTick=$it)" } ?: ")")
 }
 
 /** A caller may certify disposable footage at the edges of an original EditNet span.

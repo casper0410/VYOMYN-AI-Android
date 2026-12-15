@@ -67,7 +67,7 @@ internal object MontageAudio {
         return sha.digest().joinToString("") { "%02x".format(it) }
     }
 
-    data class SniperRhythm(val plan: SniperSyncPlan, val musicPeaks: List<Small0Peak>?, val cues: List<BeatSync.Cue>)
+    data class SniperRhythm(val plan: SniperSyncPlan, val musicPeaks: List<Small0Peak>?)
 
     /** Called while MontageService holds the heavy-media lock. Same BeatSync and decoder
      * as preview/export, with a pinned original target clock and bounded scratch storage. */
@@ -111,7 +111,7 @@ internal object MontageAudio {
                     cues = wsola.mapCues(bus, frames, wsola.offsets(bus, frames, warp, ::guard), original, ::guard)
                 }
             }
-            return SniperRhythm(SniperSync.compile(base, pts, request, song.id, hash, cues, ::guard), peaks, cues)
+            return SniperRhythm(SniperSync.compile(base, pts, request, song.id, hash, cues, ::guard), peaks)
         } finally {
             raw.delete()
         }

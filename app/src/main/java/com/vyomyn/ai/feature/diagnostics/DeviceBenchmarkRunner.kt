@@ -350,7 +350,7 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                         autoConfig = AutoStudioConfig(targetDurationUs = 0L, musicAssetId = music?.id,
                             musicLabel = music?.displayName ?: "No Music", mode = mode))
                     val result = container.montageService.resolve(draft, scan,
-                        review = ScanReviewDecision(diagnosticSubset = subset), useGemma = !targeted) { updateStage(tag + ": " + it) }
+                        review = ScanReviewDecision(diagnosticSubset = subset)) { updateStage(tag + ": " + it) }
                     val impacts = result.sniperVisualImpacts.size
                     val alignments = result.sniperSync?.alignments?.count { it.cueTick != null } ?: 0
                     val ramps = SniperMotion.ramps(result).size

@@ -213,7 +213,7 @@ internal class ReplayDecoder(
                             c.width == rect.width() && c.height == rect.height() && c.rotation == displayRotation
                         } ?: ReplayCrop(rect.width(), rect.height(), displayRotation,
                             HudRegion(.16, .20, .84, .80), 24, 14).also { c -> creativeCrop = c }
-                        onCreative?.invoke(time, crop.extract(it))
+                        onCreative.invoke(time, crop.extract(it))
                     }
                 }
                 onFrame(time) { sample(it, owned) }

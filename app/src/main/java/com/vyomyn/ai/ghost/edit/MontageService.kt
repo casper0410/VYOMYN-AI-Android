@@ -6,8 +6,6 @@ import com.vyomyn.ai.core.performance.ResourcePolicyManager
 import com.vyomyn.ai.data.storage.ProjectStorageManager
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.ReplayEvidence
-import com.vyomyn.ai.ghost.beat.BeatSync
-import com.vyomyn.ai.ghost.creative.Direction
 import com.vyomyn.ai.ghost.creative.GemmaDirector
 import com.vyomyn.ai.ghost.detectSniperImpacts
 import com.vyomyn.ai.ghost.verifyReplay
@@ -96,7 +94,6 @@ internal class MontageService(
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null,
                         sniper: SniperRequest? = null, review: ScanReviewDecision? = null,
-                        useGemma: Boolean = true,
                         stage: (String) -> Unit = {}): ProjectDocument =
         withContext(Dispatchers.IO) {
             check(!policy.exportPending && policy.mediaStage.tryLock()) { "Wait for media processing to finish." }
@@ -145,12 +142,12 @@ internal class MontageService(
                         EditNet.verifyTimeline(doc, plan)
                         plan.copy(revision = doc.revision + 1)
                     }
-                    suspend fun direct(montage: ProjectDocument, cues: List<BeatSync.Cue>? = null): ProjectDocument {
-                        if (!useGemma || !gemma.installed()) return montage
+                    suspend fun direct(montage: ProjectDocument): ProjectDocument {
+                        if (montage.autoConfig.mode == AutoMontageMode.SNIPER || !gemma.installed())
+                            return montage
                         val selection = try {
                             stage("Checking music and preparing creative options")
-                            val candidates = cues?.let { Direction.plan(montage, it, allSafeJoins = true) }
-                                ?: MontageAudio.creativeCandidates(context, montage, ::checkpoint)
+                            val candidates = MontageAudio.creativeCandidates(context, montage, ::checkpoint)
                             stage("Selecting effects with Gemma")
                             gemma.choose(montage, candidates) {
                                 checkpoint()
@@ -205,7 +202,7 @@ internal class MontageService(
                     val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision.plan,
                         sniperMusicPeaks = decision.musicPeaks, sniperVisualImpacts = request.impacts)
                     EditNet.verifyTimeline(result, adjusted)
-                    direct(result, decision.cues)
+                    result
                 } else {
                     val expected = doc.sniperSync?.let { SniperSync.apply(plan, presentationTicks(), it) } ?: plan
                     if (doc.sniperVisualImpacts.isNotEmpty()) {

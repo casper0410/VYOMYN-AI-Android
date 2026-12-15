@@ -104,15 +104,19 @@ internal object ReplayCreative {
         fun shared(local: Float, global: Float?) = if (global == null) local else .78f * local + .22f * global
         val exposure = shared((.46f - mid) * .18f, reference?.exposure)
             .coerceIn(-.05f, if (light >= .88f) .02f else .065f)
+        val contrast = shared((.69f - (light - dark)) * .15f, reference?.contrast)
+            .coerceIn(-.032f, if (sniper && dark > .09f) .055f else .033f)
+        val lift = contrast.coerceAtLeast(0f)
         return ColorGradeSettings(
             exposure = exposure,
-            contrast = shared((.69f - (light - dark)) * .15f, reference?.contrast)
-                .coerceIn(-.032f, if (sniper && dark > .09f) .055f else .033f),
+            contrast = contrast,
+            // Offset the matrix's negative intercept before it can clip dark pixel detail.
+            brightness = lift * .85f / .7f,
             saturation = shared((.34f - saturation) * .24f + if (sniper) .018f else 0f, reference?.saturation)
                 .coerceIn(-.055f, if (saturation > .5f) 0f else .06f),
             temperature = shared(-median { it.redBlueCast } * .85f, reference?.temperature).coerceIn(-.085f, .085f),
             tint = shared(median { it.greenCast } * 1.15f, reference?.tint).coerceIn(-.065f, .065f),
-            highlights = -((light - .82f).coerceAtLeast(0f) * .36f),
+            highlights = -((light - .82f).coerceAtLeast(0f) * .36f + lift * .52f),
             shadows = ((.13f - dark).coerceAtLeast(0f) * .48f)
         )
     }
