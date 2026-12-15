@@ -192,6 +192,9 @@ jobs:
           apk=app/build/outputs/apk/debug/app-debug.apk
           aapt2="$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt2 | sort -V | tail -1)"
           python3 tools/beat_this/verify_apk.py "$apk" --build-tools "$(dirname "$aapt2")" --mode small0
+          if [ "$ORG_GRADLE_PROJECT_vyomynDiagnostics" = true ]; then
+            "$aapt2" dump badging "$apk" | grep -F "package: name='com.aistudio.vyomynai.vymnkr.diagnostics'"
+          fi
           python3 - "$apk" <<'PY'
           import hashlib, sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as apk:

@@ -7,6 +7,7 @@ import ai.onnxruntime.OrtSession
 import android.app.ActivityManager
 import android.content.Context
 import android.util.Log
+import com.vyomyn.ai.feature.diagnostics.BenchmarkTrace
 import java.io.DataInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -28,13 +29,18 @@ internal object Small0Music {
     fun analyze(context: Context, bus: StereoBus, pcmSha256: String,
                 check: () -> Unit): List<Small0Peak>? {
         check()
-        if (bus.frames !in (4 * RATE)..(180 * RATE)) return null
-        cached?.takeIf { it.pcmSha256 == pcmSha256 && it.frames == bus.frames }?.let { return it.peaks }
+        if (bus.frames !in (4 * RATE)..(180 * RATE)) { BenchmarkTrace.hit("Small0.skipped.duration"); return null }
+        cached?.takeIf { it.pcmSha256 == pcmSha256 && it.frames == bus.frames }?.let {
+            BenchmarkTrace.hit("Small0.cached", "peaks=" + (it.peaks?.size ?: -1)); return it.peaks
+        }
         val manager = context.getSystemService(ActivityManager::class.java) ?: return null
         val memory = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
-        if (memory.lowMemory || memory.availMem - memory.threshold < 256L * 1024 * 1024) return null
+        if (memory.lowMemory || memory.availMem - memory.threshold < 256L * 1024 * 1024) {
+            BenchmarkTrace.hit("Small0.skipped.memory"); return null
+        }
         val result = try {
-            infer(context, bus, check)
+            BenchmarkTrace.hit("Small0.inference.started")
+            infer(context, bus, check).also { BenchmarkTrace.hit("Small0.inference.completed", "peaks=" + it.size) }
         } catch (exception: IOException) {
             fallback(exception, check)
         } catch (exception: OrtException) {
@@ -51,6 +57,7 @@ internal object Small0Music {
 
     private fun fallback(problem: Throwable, check: () -> Unit): Nothing? {
         check()
+        BenchmarkTrace.hit("Small0.fallback", problem.javaClass.simpleName)
         Log.w("Small0Music", "Small0 unavailable. Using BeatSync DSP (${problem.javaClass.simpleName}).")
         return null
     }

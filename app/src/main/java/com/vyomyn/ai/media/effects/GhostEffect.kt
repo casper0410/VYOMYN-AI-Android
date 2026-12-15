@@ -196,6 +196,11 @@ private class Program(val frames: CreativeFrames) : BaseGlShaderProgram(false,1)
         shader.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4)
         GlUtil.checkGlError()
+        if (impact > 0f) com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("Render.impactFrame")
+        if (zoom > 0f) com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("Render.zoomFrame")
+        if (scope > 0f) com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("Render.scopeFrame")
+        if (weight > 0f || radius > 0) com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("Render.panFrame")
+        if (overlay) com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("Render.artFrame")
     }
     override fun release() {
         super.release()

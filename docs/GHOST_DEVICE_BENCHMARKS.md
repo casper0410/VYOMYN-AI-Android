@@ -12,4 +12,6 @@ Independent truth JSON format (no fabricated labels):
 ```
 Example timestamp is illustrative only. The labels must be independently established before accuracy can be scored. A successful scan, render or model package check does not establish accuracy.
 
-Outstanding: standalone runtime invocation and fallback instrumentation for Small0/Gemma, actual effect-level render witnesses and encoded AAC timing oracles, independent SnD ownership ground truth, real UI instrumentation including all existing Pro Studio tools, visual grading acceptance, reliable durable recovery across process death, and persistent diagnostics APK signing. No claims of full device qualification. Do not merge this branch into integration or main without review. See Issue #11.
+Runtime trace hooks record Small0 fresh/cached inference, fallbacks, Gemma initialization and accepted decisions, DSP rhythm processing, nonzero GHOST shader frame counts and non-unit sniper speed-provider calls. These are execution witnesses, not decoded quality evidence.
+
+Outstanding: decoded effect-level and encoded AAC timing oracles, independent SnD ownership ground truth, real UI instrumentation including all existing Pro Studio tools, visual grading acceptance, reliable durable recovery across process death, and persistent diagnostics APK signing. No claims of full device qualification. Do not merge this branch into integration or main without review. See Issue #11.

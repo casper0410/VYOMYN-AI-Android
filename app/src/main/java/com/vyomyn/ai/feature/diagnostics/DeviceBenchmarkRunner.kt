@@ -78,7 +78,7 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
     private var cancelled = false
 
     fun cancel() { exportToken?.cancel() }
-    private fun sample() {
+    @Synchronized private fun sample() {
         val p = container.resourcePolicyManager.policy.value
         peakPssKb = maxOf(peakPssKb, Debug.getPss().toInt())
         val runtime = Runtime.getRuntime()
@@ -92,15 +92,15 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
     private fun json(vararg pairs: Pair<String, Any?>) = JSONObject().apply {
         pairs.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) }
     }
-    private fun persist() {
+    @Synchronized private fun persist() {
         val dir = folder ?: return
         val report = json("schema" to "vyomyn.device-benchmark/1", "device" to (Build.MANUFACTURER + " " + Build.MODEL),
             "sdk" to Build.VERSION.SDK_INT, "applicationId" to BuildConfig.APPLICATION_ID,
-            "version" to BuildConfig.VERSION_NAME, "phase" to phase, "cancelled" to cancelled,
+            "version" to BuildConfig.VERSION_NAME, "buildSha" to BuildConfig.DIAGNOSTIC_BUILD_SHA, "phase" to phase, "cancelled" to cancelled,
             "elapsedMs" to (SystemClock.elapsedRealtime() - runStarted), "processCpuMs" to (android.os.Process.getElapsedCpuTime() - cpuStarted),
             "peakSampledPssKb" to peakPssKb, "peakSampledJavaBytes" to peakJavaBytes, "minimumBatteryPercent" to minBattery,
             "thermalTiersObserved" to JSONArray(thermal.toList()), "results" to records, "observations" to observations,
-            "limitations" to JSONArray(listOf("PSS and Java heap are sampled process metrics, not GPU memory.",
+            "limitations" to JSONArray(listOf("Runtime counters prove calls and outputs, not artistic quality or exact synchronization.", "PSS and Java heap are sampled process metrics, not GPU memory.",
                 "Preview requires a real rendered first-frame callback and advancing playback.",
                 "A validated MP4 does not establish visual quality, exact AAC beat alignment or every Pro UI operation.",
                 "Only independently labelled source events can establish detection precision and recall.")))
@@ -118,20 +118,21 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
         currentCoroutineContext().ensureActive()
         updateStage(name)
         val start = SystemClock.elapsedRealtime()
+        BenchmarkTrace.drain()
         return try {
             val (value, metrics) = block()
-            record(name, "PASS", "Execution completed; see measured evidence.", SystemClock.elapsedRealtime() - start, metrics)
+            record(name, "PASS", "Execution completed; see measured evidence.", SystemClock.elapsedRealtime() - start, metrics.put("runtimeTrace", BenchmarkTrace.drain()))
             value
         } catch (e: CancellationException) {
             record(name, "CANCELLED", "Cancelled", SystemClock.elapsedRealtime() - start)
             throw e
         } catch (e: Exception) {
             record(name, "FAIL", (e.message ?: e.javaClass.simpleName), SystemClock.elapsedRealtime() - start,
-                json("exception" to e.stackTraceToString()))
+                json("exception" to e.stackTraceToString(), "runtimeTrace" to BenchmarkTrace.drain()))
             null
         } catch (e: LinkageError) {
             record(name, "FAIL", e.javaClass.simpleName, SystemClock.elapsedRealtime() - start,
-                json("exception" to e.stackTraceToString()))
+                json("exception" to e.stackTraceToString(), "runtimeTrace" to BenchmarkTrace.drain()))
             null
         }
     }
@@ -177,15 +178,16 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
             try {
                 controller.setMontageAudio(mix?.file, mix?.effect)
                 controller.prepareForProject(doc)
-                player = checkNotNull(controller.player)
-                player.addListener(listener)
-                _player.value = player
+                val activePlayer = checkNotNull(controller.player)
+                player = activePlayer
+                activePlayer.addListener(listener)
+                _player.value = activePlayer
                 val started = SystemClock.elapsedRealtime()
                 controller.setPlaying(true)
                 withTimeout(30_000L) {
                     while (!firstFrame || controller.currentTimelinePositionUs(doc) < minOf(300_000L, doc.totalDurationUs / 4)) {
                         controller.events.value.errorMessage?.let { error(it) }
-                        player.playerError?.let { throw it }
+                        activePlayer.playerError?.let { throw it }
                         delay(80)
                     }
                 }
@@ -196,9 +198,9 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                 controller.seekToTimelineUs(target, doc)
                 withTimeout(20_000L) {
                     while (kotlin.math.abs(controller.currentTimelinePositionUs(doc) - target) > 150_000L ||
-                        player.playbackState != Player.STATE_READY) {
+                        activePlayer.playbackState != Player.STATE_READY) {
                         controller.events.value.errorMessage?.let { error(it) }
-                        player.playerError?.let { throw it }
+                        activePlayer.playerError?.let { throw it }
                         delay(80)
                     }
                 }
@@ -370,6 +372,7 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
         truth = null; peakPssKb = 0; peakJavaBytes = 0; minBattery = 100; thermal = mutableSetOf()
         cancelled = false; runStarted = SystemClock.elapsedRealtime(); cpuStarted = android.os.Process.getElapsedCpuTime()
         phase = "running"
+        BenchmarkTrace.begin()
         _ui.value = BenchUi(running = true, stage = "Starting", folder = dir)
         val musicProject = "bench-music-" + UUID.randomUUID().toString()
         try {
@@ -401,18 +404,19 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                     record("LifeGuard and DamageGuard", "NOT_TESTED", "Gated research components remain disabled.")
                     record("Pro Studio individual tools and navigation", "NOT_TESTED", "Separate native UI instrumentation required; snapshot and revision checks above are not UI acceptance.")
                     record("Visual editing quality and A/V beat accuracy", "NOT_TESTED", "Decoded output inspection and independently labelled timing required.")
-                    record("Small0 standalone runtime and fallback", "NOT_TESTED", "Saved peak counts alone do not prove new on-device inference.")
-                    record("Creative effects and speed-ramp rendered frames", "NOT_TESTED", "Plan and export evidence collected; effect-level frame oracle not yet implemented.")
+                    record("Small0 runtime", "SEE_TRACE", "Each mix stage reports fresh inference, cached results, fallback and DSP beat analysis. Missing trace means not exercised.")
+                    record("Creative effects and speed ramps", "SEE_TRACE", "Nonzero rendered GHOST shader frames and non-unit speed-provider calls are counted. A decoded frame oracle is still required for visual and timing correctness.")
                     phase = "completed"
                 } finally { monitor.cancelAndJoin() }
             }
         } catch (e: CancellationException) { cancelled = true; phase = "cancelled"; throw e }
         catch (e: Exception) { phase = "failed"; record("Runner", "FAIL", e.message ?: e.javaClass.simpleName,
-            metrics = json("exception" to e.stackTraceToString())) }
+            metrics = json("exception" to e.stackTraceToString(), "runtimeTrace" to BenchmarkTrace.drain())) }
         finally {
             withContext(NonCancellable) {
                 container.storageManager.deleteProjectPrivateData(musicProject)
                 sample()
+                BenchmarkTrace.end()
                 try { persist() } finally { _ui.value = _ui.value.copy(running = false, stage = phase, progress = null) }
             }
         }

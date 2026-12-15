@@ -39,6 +39,7 @@ internal object GhostMix {
     fun arrange(song: StereoBus, frames: Int, targets: List<BeatSync.Target>, check: () -> Unit,
                 peaks: List<Small0Peak>? = null, sourceRhythm: (List<BeatSync.Cue>) -> Unit = {},
                 rhythm: (List<BeatSync.Cue>) -> Unit = {}): BeatSync.Warp? {
+        com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("BeatSync.arrange.started", if (peaks == null) "DSP" else "Small0 plus DSP")
         if (song.frames > 600*RATE || frames > 600*RATE) return null
         val p = power(song,RATE/4,false,check)
         val threshold = BeatSync.percentile(p,.70)*10.0.pow(-1.6)
@@ -56,8 +57,10 @@ internal object GhostMix {
             for (j in fir.indices) sum += fir[j]*song.mono(i*3+j-24)
             sum
         } ?: return null
+        com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("BeatSync.cues.generated", "cues=" + pulse.cues.size)
         sourceRhythm(pulse.cues)
         val warp = BeatSync.plan(pulse.cues,targets,frames.toDouble()/RATE,length,check)
+        com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit(if (warp != null) "BeatSync.warp" else "BeatSync.nativeTempo")
         if (warp != null) rhythm(warp.mapped) else {
             val stride = (song.frames-min(12000,song.frames/4)).toDouble()/RATE
             val cues = mutableListOf<BeatSync.Cue>()

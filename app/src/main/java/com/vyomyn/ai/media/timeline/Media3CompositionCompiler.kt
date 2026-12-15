@@ -165,7 +165,9 @@ object Media3CompositionCompiler {
                 val sniperRamp = sniperRamps[clip.id]
                 if (sniperRamp != null) {
                     val provider = object : SpeedProvider {
-                        override fun getSpeed(timeUs: Long) = sniperRamp.rateAt(timeUs)
+                        override fun getSpeed(timeUs: Long) = sniperRamp.rateAt(timeUs).also { rate ->
+                            if (rate != 1f) com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("Render.sniperSpeedProvider", rate.toString())
+                        }
                         override fun getNextSpeedChangeTimeUs(timeUs: Long) =
                             sniperRamp.nextChangeAfter(timeUs) ?: C.TIME_UNSET
                     }

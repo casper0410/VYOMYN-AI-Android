@@ -3,6 +3,7 @@ package com.vyomyn.ai.ghost.creative
 import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import com.vyomyn.ai.feature.diagnostics.BenchmarkTrace
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
@@ -73,7 +74,10 @@ internal class GemmaDirector(private val context: Context) {
     }
 
     private suspend fun infer(prompt: String, check: () -> Unit): String? {
-        if (!installed() || !enoughMemory()) return null
+        if (!installed() || !enoughMemory()) {
+            BenchmarkTrace.hit("Gemma.skipped", if (!installed()) "model absent" else "memory gate")
+            return null
+        }
         // Only retry on a recoverable runtime/initialization error; never swallow cancellation.
         for (backend in listOf(Backend.GPU(), Backend.CPU())) {
             check()
@@ -83,6 +87,7 @@ internal class GemmaDirector(private val context: Context) {
                     Engine(EngineConfig(modelPath = model.absolutePath, backend = backend,
                         maxNumTokens = 4096, cacheDir = context.cacheDir.absolutePath)).use { engine ->
                         engine.initialize()
+                        BenchmarkTrace.hit("Gemma.initialized", backend.javaClass.simpleName)
                         check()
                         engine.createConversation().use { conversation ->
                             val text = StringBuilder()
@@ -95,12 +100,15 @@ internal class GemmaDirector(private val context: Context) {
                         }
                     }
                 }
+                BenchmarkTrace.hit(if (result != null) "Gemma.inference.completed" else "Gemma.inference.timeout", backend.javaClass.simpleName)
                 return result
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                BenchmarkTrace.hit("Gemma.inference.failed", e.javaClass.simpleName)
                 check()
-            } catch (_: LinkageError) {
+            } catch (e: LinkageError) {
+                BenchmarkTrace.hit("Gemma.inference.failed", e.javaClass.simpleName)
                 return null
             }
         }
@@ -114,7 +122,7 @@ internal class GemmaDirector(private val context: Context) {
         val accents = candidates.accents.take(64 - joins.size)
         val options = joins.map { "pan at ${it.us / 1000}ms" } +
             accents.map { "${it.kind} at ${it.us / 1000}ms, strength ${it.strength}" }
-        if (options.isEmpty()) return null
+        if (options.isEmpty()) { BenchmarkTrace.hit("Gemma.skipped.noCandidates"); return null }
         val prefs = context.getSharedPreferences("ghost_gemma_history_v1", Context.MODE_PRIVATE)
         val recent = prefs.getString("last", "none").orEmpty().take(1024)
         val clipSummary = plan.spans.take(64).mapIndexed { i, s ->
@@ -134,6 +142,7 @@ internal class GemmaDirector(private val context: Context) {
         """.trimIndent()
         val selected = GemmaContract.parse(infer(prompt, check) ?: return null, options.size) ?: return null
         check()
+        BenchmarkTrace.hit("Gemma.selection.accepted", "selected=" + selected.size)
         val result = GemmaSelection(doc.revision, plan.evidenceSha256, MODEL_SHA,
             selected.filter { it < joins.size }.map { joins[it].us },
             selected.filter { it >= joins.size }.map { accents[it-joins.size] }

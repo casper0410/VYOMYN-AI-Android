@@ -20,6 +20,8 @@ android {
         versionCode = 4
         versionName = "1.0.0-alpha.4"
         buildConfigField("boolean", "DEVICE_DIAGNOSTICS", deviceDiagnostics.toString())
+        val buildSha = providers.environmentVariable("GITHUB_SHA").orNull?.takeIf { it.matches(Regex("[a-f0-9]{40}")) } ?: "local"
+        buildConfigField("String", "DIAGNOSTIC_BUILD_SHA", "\"$buildSha\"")
         manifestPlaceholders["vyomynAppLabel"] = if (deviceDiagnostics) "VYOMYN Diagnostics" else "@string/app_name"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
