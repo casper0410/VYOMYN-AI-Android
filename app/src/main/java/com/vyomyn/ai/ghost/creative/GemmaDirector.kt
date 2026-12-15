@@ -3,6 +3,7 @@ package com.vyomyn.ai.ghost.creative
 import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
+import android.os.StatFs
 import android.os.SystemClock
 import com.vyomyn.ai.feature.diagnostics.BenchmarkTrace
 import com.google.ai.edge.litertlm.Backend
@@ -38,7 +39,9 @@ internal class GemmaDirector(private val context: Context) {
 
     suspend fun install(uri: Uri) = withContext(Dispatchers.IO) {
         check(dir.exists() || dir.mkdirs())
-        require(dir.usableSpace > MAX_BYTES + 256L * 1024 * 1024) { "Free at least 4.5 GB before importing E4B." }
+        require(StatFs(dir.absolutePath).availableBytes > MAX_BYTES + 256L * 1024 * 1024) {
+            "Free at least 4.5 GB before importing E4B."
+        }
         val tmp = File.createTempFile("e4b-", ".partial", dir)
         try {
             val digest = MessageDigest.getInstance("SHA-256")
