@@ -1,5 +1,7 @@
 package com.vyomyn.ai.domain.model
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
@@ -405,6 +407,7 @@ data class ExportSettings(
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ProjectDocument(
     val id: String = UUID.randomUUID().toString(),
@@ -413,8 +416,8 @@ data class ProjectDocument(
     val type: ProjectType = ProjectType.EDIT,
     val status: ProjectStatus = ProjectStatus.DRAFT,
     val folderName: String? = null,
-    val createdAtMs: Long = System.currentTimeMillis(),
-    val updatedAtMs: Long = System.currentTimeMillis(),
+    @EncodeDefault val createdAtMs: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAtMs: Long = System.currentTimeMillis(),
     val revision: Long = 1L,
     val commitSeq: Long = 1L,
     val aspectRatio: AspectRatio = AspectRatio.RATIO_16_9,
