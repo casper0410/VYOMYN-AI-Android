@@ -24,6 +24,7 @@ data class GemmaSelection(
 
 internal object GemmaContract {
     private val json = Json { ignoreUnknownKeys = false }
+    private val fence = Regex("\\A```(?:json)?[ \\t]*\\r?\\n(.*?)\\r?\\n```\\z", RegexOption.DOT_MATCHES_ALL)
     data class Decision(val ids: List<Int>? = null, val rejection: String? = null)
 
     fun parse(raw: String, count: Int): List<Int>? = inspect(raw, count).ids
@@ -31,7 +32,9 @@ internal object GemmaContract {
     fun inspect(raw: String, count: Int): Decision {
         if (raw.length > 4096) return Decision(rejection = "oversize-response")
         if (count !in 1..64) return Decision(rejection = "candidate-count")
-        val obj = try { json.parseToJsonElement(raw.trim()) as? JsonObject }
+        val text = raw.trim()
+        val body = fence.matchEntire(text)?.groupValues?.get(1) ?: text
+        val obj = try { json.parseToJsonElement(body) as? JsonObject }
             catch (_: IllegalArgumentException) { null } ?: return Decision(rejection = "invalid-json-object")
         if (obj.keys != setOf("ids")) return Decision(rejection = "unexpected-keys")
         val array = obj["ids"] as? JsonArray ?: return Decision(rejection = "ids-not-array")
