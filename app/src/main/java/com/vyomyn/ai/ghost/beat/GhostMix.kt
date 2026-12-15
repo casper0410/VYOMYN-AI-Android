@@ -38,6 +38,7 @@ internal object GhostMix {
 
     fun arrange(song: StereoBus, frames: Int, targets: List<BeatSync.Target>, check: () -> Unit,
                 peaks: List<Small0Peak>? = null, sourceRhythm: (List<BeatSync.Cue>) -> Unit = {},
+                preciseOnsets: Boolean = false,
                 rhythm: (List<BeatSync.Cue>) -> Unit = {}): BeatSync.Warp? {
         com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("BeatSync.arrange.started", if (peaks == null) "DSP" else "Small0 plus DSP")
         if (song.frames > BeatSync.MAX_SECONDS*RATE || frames > BeatSync.MAX_SECONDS*RATE) return null
@@ -58,15 +59,19 @@ internal object GhostMix {
             sum
         } ?: return null
         com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("BeatSync.cues.generated", "cues=" + pulse.cues.size)
-        sourceRhythm(pulse.cues)
-        val warp = BeatSync.plan(pulse.cues,targets,frames.toDouble()/RATE,length,check)
+        val sourceCues = if (preciseOnsets) pulse.cues.map { cue ->
+            check()
+            if (cue.kind == "strong" || cue.kind == "drop") refineAttack(song, cue) else cue
+        }.sortedBy { it.sec } else pulse.cues
+        sourceRhythm(sourceCues)
+        val warp = BeatSync.plan(sourceCues,targets,frames.toDouble()/RATE,length,check)
         com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit(if (warp != null) "BeatSync.warp" else "BeatSync.nativeTempo")
         if (warp != null) rhythm(warp.mapped) else {
             val stride = (song.frames-min(12000,song.frames/4)).toDouble()/RATE
             val cues = mutableListOf<BeatSync.Cue>()
             var base = 0.0
             while (base < frames.toDouble()/RATE) {
-                for (cue in pulse.cues) {
+                for (cue in sourceCues) {
                     val t = cue.sec+base
                     if (t*RATE < frames && (base == 0.0 || cue.sec >= .25) &&
                         (t*RATE >= frames-12000 || cue.sec < stride)) cues += cue.copy(sec=t)
@@ -76,6 +81,39 @@ internal object GhostMix {
             rhythm(cues)
         }
         return warp
+    }
+
+    /** The centred novelty window can place a cue ahead of an audible attack.
+     * Only move a strong cue when the local decoded waveform supports a fresh onset. */
+    private fun refineAttack(song: StereoBus, cue: BeatSync.Cue): BeatSync.Cue {
+        val center = (cue.sec * RATE).roundToInt()
+        val bins = DoubleArray(54)
+        val start = center - 1_296
+        var lastL = song.at(start - 1, 0)
+        var lastR = song.at(start - 1, 1)
+        for (bin in bins.indices) {
+            var sum = 0.0
+            for (sample in 0 until 48) {
+                val p = start + bin * 48 + sample
+                val l = song.at(p, 0)
+                val r = song.at(p, 1)
+                sum += abs(l - lastL) + abs(r - lastR)
+                lastL = l
+                lastR = r
+            }
+            bins[bin] = sum / 96
+        }
+        val candidates = 6..bins.lastIndex - 3
+        fun bed(i: Int) = (i - 6 until i).sumOf { bins[it] } / 6
+        fun edge(i: Int) = (bins[i] + bins[i + 1] + bins[i + 2]) / 3
+        val best = candidates.maxBy { edge(it) - bed(it) }
+        val floor = bed(best)
+        val high = edge(best)
+        if (high < .0008 || high < floor * 3) return cue
+        val onset = (maxOf(6, best - 4)..minOf(best + 2, bins.lastIndex)).firstOrNull {
+            bins[it] >= floor + (high - floor) * .27
+        } ?: return cue
+        return cue.copy(sec = ((start + onset * 48).toDouble() / RATE).coerceAtLeast(0.0))
     }
 
     private fun ride(bus: StereoBus?, game: Boolean, check: () -> Unit): DoubleArray {

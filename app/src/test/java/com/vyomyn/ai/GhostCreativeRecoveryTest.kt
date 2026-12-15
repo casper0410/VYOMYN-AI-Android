@@ -25,7 +25,7 @@ class GhostCreativeRecoveryTest {
         }
         val quiet = ReplayCreative.context(event, shot, samples(0f), AutoMontageMode.SNIPER)
         val active = ReplayCreative.context(event, shot, samples(.14f), AutoMontageMode.SNIPER)
-        val cut = ReplayCreative.context(event, shot, samples(.14f, 18_750_000L), AutoMontageMode.SNIPER)
+        val cut = ReplayCreative.context(event, shot, samples(.14f, 17_250_000L), AutoMontageMode.SNIPER)
         assertTrue(active.start < cut.start && cut.start < quiet.start)
         assertTrue(quiet.start < shot && quiet.end >= event.protectEnd)
         assertTrue(active.start >= shot - 15_750_000)

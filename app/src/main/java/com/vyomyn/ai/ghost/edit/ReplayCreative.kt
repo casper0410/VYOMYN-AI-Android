@@ -66,22 +66,27 @@ internal object ReplayCreative {
         val recovery = if (sniper && impact != null) 1_380_000L else 550_000L
         var start = minOf(event.protectStart, anchor - lead * 6)
         var end = maxOf(event.protectEnd, anchor + recovery * 6)
+        val beforeAction = minOf(event.protectStart, anchor)
+        val sceneStart = local.lastOrNull { it.sceneChange && it.tick <= beforeAction }?.tick ?: Long.MIN_VALUE
+        val sceneEnd = local.firstOrNull { it.sceneChange && it.tick >= event.protectEnd }?.tick ?: Long.MAX_VALUE
+        start = maxOf(start, sceneStart)
+        end = minOf(end, sceneEnd)
         var lastActive = start
         for (s in local.asReversed()) {
             if (s.tick >= start) continue
-            if (s.sceneChange || lastActive - s.tick > 3_000_000 || anchor - s.tick > 15_000_000) break
+            if (s.tick <= sceneStart || lastActive - s.tick > 3_000_000 || anchor - s.tick > 15_000_000) break
             if (s.movement >= floor) {
                 lastActive = s.tick
-                start = s.tick - 750_000
+                start = maxOf(sceneStart, s.tick - 750_000)
             }
         }
         lastActive = end
         for (s in local) {
             if (s.tick <= end) continue
-            if (s.sceneChange || s.tick - lastActive > 2_250_000 || s.tick - anchor > 10_500_000) break
+            if (s.tick >= sceneEnd || s.tick - lastActive > 2_250_000 || s.tick - anchor > 10_500_000) break
             if (s.movement >= floor) {
                 lastActive = s.tick
-                end = s.tick + 750_000
+                end = minOf(sceneEnd, s.tick + 750_000)
             }
         }
         return EditNet.Window(start, end)

@@ -9,4 +9,4 @@ If the model is absent, memory is insufficient, initialization fails or output i
 This draft has not yet passed Android CI or device inference. Model import needs free storage for a temporary copy. The Colab speed-ramp contract is not ported by this change; EditNet currently requires exact baseline clips. Future safe ramp execution requires a separate validated rendering contract. The Beat This! branch is independent and must be consolidated later. No LifeGuard, DamageGuard or Live Gameplay changes.
 
 Upstream SDK: https://developers.google.com/edge/litert-lm/android
-Model: https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/blob/main/gemma-4-E4B-it.litertlm
+Pinned model: https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/blob/f254b5ba6e36f7d89cc7892e268e9877bc20f0a0/gemma-4-E4B-it.litertlm

@@ -104,7 +104,8 @@ internal object MontageAudio {
                 val frames = StreamingPcm.framesFor(doc.totalDurationUs).toInt()
                 var original = emptyList<BeatSync.Cue>()
                 val warp = GhostMix.arrange(bus, frames, SniperSync.targets(base, request.impacts, includeProxies = false),
-                    ::guard, peaks, sourceRhythm = { original = it })
+                    ::guard, peaks, sourceRhythm = { original = it },
+                    preciseOnsets = request.impacts.any { it.acousticTick != null })
                 if (original.isNotEmpty()) {
                     val wsola = Wsola()
                     cues = wsola.mapCues(bus, frames, wsola.offsets(bus, frames, warp, ::guard), original, ::guard)
@@ -142,7 +143,7 @@ internal object MontageAudio {
                 val frames = StreamingPcm.framesFor(doc.totalDurationUs).toInt()
                 var original = emptyList<BeatSync.Cue>()
                 val warp = GhostMix.arrange(bus, frames, targets, check, peaks,
-                    sourceRhythm = { original = it }) { cues = it }
+                    sourceRhythm = { original = it }, preciseOnsets = verified.any { it.acousticTick != null }) { cues = it }
                 if (sniper?.version == 2) {
                     val wsola = Wsola()
                     cues = wsola.mapCues(bus, frames, wsola.offsets(bus, frames, warp, check), original, check)
@@ -233,7 +234,7 @@ internal object MontageAudio {
                         Small0Music.analyze(context, source, pcmHash(raw, ::guard), ::guard) else null
                     var original = emptyList<BeatSync.Cue>()
                     val warp = GhostMix.arrange(source, frames, musicTargets, ::guard, peaks,
-                        sourceRhythm = { original = it }) { cues -> beats = cues }
+                        sourceRhythm = { original = it }, preciseOnsets = newImpacts.isNotEmpty()) { cues -> beats = cues }
                     val wsola = Wsola()
                     val offsets = wsola.offsets(source, frames, warp, ::guard)
                     if (sniper?.version == 2) {
