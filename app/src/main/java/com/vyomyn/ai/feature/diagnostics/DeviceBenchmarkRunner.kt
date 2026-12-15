@@ -1,0 +1,432 @@
+package com.vyomyn.ai.feature.diagnostics
+
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Debug
+import android.os.SystemClock
+import androidx.media3.common.Player
+import com.vyomyn.ai.BuildConfig
+import com.vyomyn.ai.app.di.AppContainer
+import com.vyomyn.ai.domain.model.*
+import com.vyomyn.ai.ghost.api.*
+import com.vyomyn.ai.ghost.edit.ScanReview
+import com.vyomyn.ai.ghost.edit.ScanReviewDecision
+import com.vyomyn.ai.ghost.sniper.SniperMotion
+import com.vyomyn.ai.media.export.ExportBackendOutcome
+import com.vyomyn.ai.media.export.ExportCancellationToken
+import com.vyomyn.ai.media.export.ExportCancelReason
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+internal data class BenchEvent(val after: Int, val ptsUs: Long)
+internal data class BenchMatch(val matched: Int, val falsePositives: Int, val missed: Int)
+internal fun matchBenchEvents(expected: List<BenchEvent>, actual: List<BenchEvent>, toleranceUs: Long): BenchMatch {
+    require(toleranceUs in 0L..2_000_000L)
+    // For the same counter value, chronological matching maximizes matches within a fixed tolerance.
+    var matched = 0
+    for (value in (expected.map { it.after } + actual.map { it.after }).toSet()) {
+        val e = expected.filter { it.after == value }.map { it.ptsUs }.sorted()
+        val a = actual.filter { it.after == value }.map { it.ptsUs }.sorted()
+        var i = 0
+        var j = 0
+        while (i < e.size && j < a.size) {
+            val delta = a[j] - e[i]
+            when {
+                delta < -toleranceUs -> j++
+                delta > toleranceUs -> i++
+                else -> { matched++; i++; j++ }
+            }
+        }
+    }
+    return BenchMatch(matched, actual.size - matched, expected.size - matched)
+}
+
+internal data class BenchInputs(val hp: Uri?, val snd: Uri?, val music: Uri?, val truth: Uri?, val gemma: Uri?)
+internal data class BenchRow(val name: String, val status: String, val detail: String)
+internal data class BenchUi(val running: Boolean = false, val stage: String = "", val progress: Float? = null,
+    val rows: List<BenchRow> = emptyList(), val folder: File? = null)
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal class DeviceBenchmarkRunner(private val context: Context, private val container: AppContainer) {
+    private val base = File(context.filesDir, "device-benchmarks").apply { mkdirs() }
+    private val previous = base.listFiles()?.filter { it.isDirectory && File(it, "report.json").isFile }
+        ?.maxByOrNull { File(it, "report.json").lastModified() }
+    private val _ui = MutableStateFlow(BenchUi(folder = previous))
+    val ui = _ui.asStateFlow()
+    private val _player = MutableStateFlow<Player?>(null)
+    val player = _player.asStateFlow()
+    @Volatile private var exportToken: ExportCancellationToken? = null
+    private val records = JSONArray()
+    private val observations = JSONArray()
+    private var folder: File? = null
+    private var runStarted = 0L
+    private var cpuStarted = 0L
+    private var peakPssKb = 0
+    private var peakJavaBytes = 0L
+    private var minBattery = 100
+    private var thermal = mutableSetOf<String>()
+    private var phase = "idle"
+    private var truth: JSONArray? = null
+    private var cancelled = false
+
+    fun cancel() { exportToken?.cancel() }
+    private fun sample() {
+        val p = container.resourcePolicyManager.policy.value
+        peakPssKb = maxOf(peakPssKb, Debug.getPss().toInt())
+        val runtime = Runtime.getRuntime()
+        peakJavaBytes = maxOf(peakJavaBytes, runtime.totalMemory() - runtime.freeMemory())
+        minBattery = minOf(minBattery, p.batteryLevelPercent)
+        thermal.add(p.thermalTier.toString())
+    }
+    private fun updateStage(name: String, progress: Float? = null) {
+        _ui.value = _ui.value.copy(stage = name, progress = progress?.takeIf { it.isFinite() }?.coerceIn(0f, 1f))
+    }
+    private fun json(vararg pairs: Pair<String, Any?>) = JSONObject().apply {
+        pairs.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) }
+    }
+    private fun persist() {
+        val dir = folder ?: return
+        val report = json("schema" to "vyomyn.device-benchmark/1", "device" to (Build.MANUFACTURER + " " + Build.MODEL),
+            "sdk" to Build.VERSION.SDK_INT, "applicationId" to BuildConfig.APPLICATION_ID,
+            "version" to BuildConfig.VERSION_NAME, "phase" to phase, "cancelled" to cancelled,
+            "elapsedMs" to (SystemClock.elapsedRealtime() - runStarted), "processCpuMs" to (android.os.Process.getElapsedCpuTime() - cpuStarted),
+            "peakSampledPssKb" to peakPssKb, "peakSampledJavaBytes" to peakJavaBytes, "minimumBatteryPercent" to minBattery,
+            "thermalTiersObserved" to JSONArray(thermal.toList()), "results" to records, "observations" to observations,
+            "limitations" to JSONArray(listOf("PSS and Java heap are sampled process metrics, not GPU memory.",
+                "Preview requires a real rendered first-frame callback and advancing playback.",
+                "A validated MP4 does not establish visual quality, exact AAC beat alignment or every Pro UI operation.",
+                "Only independently labelled source events can establish detection precision and recall.")))
+        val out = android.util.AtomicFile(File(dir, "report.json"))
+        val stream = out.startWrite()
+        try { stream.write(report.toString(2).toByteArray(Charsets.UTF_8)); out.finishWrite(stream) }
+        catch (e: Exception) { out.failWrite(stream); throw e }
+    }
+    private fun record(name: String, status: String, detail: String, elapsedMs: Long = 0L, metrics: JSONObject? = null) {
+        records.put(json("test" to name, "status" to status, "detail" to detail, "elapsedMs" to elapsedMs, "metrics" to metrics))
+        _ui.value = _ui.value.copy(rows = _ui.value.rows + BenchRow(name, status, detail))
+        persist()
+    }
+    private suspend fun <T : Any> stage(name: String, block: suspend () -> Pair<T, JSONObject>): T? {
+        currentCoroutineContext().ensureActive()
+        updateStage(name)
+        val start = SystemClock.elapsedRealtime()
+        return try {
+            val (value, metrics) = block()
+            record(name, "PASS", "Execution completed; see measured evidence.", SystemClock.elapsedRealtime() - start, metrics)
+            value
+        } catch (e: CancellationException) {
+            record(name, "CANCELLED", "Cancelled", SystemClock.elapsedRealtime() - start)
+            throw e
+        } catch (e: Exception) {
+            record(name, "FAIL", (e.message ?: e.javaClass.simpleName), SystemClock.elapsedRealtime() - start,
+                json("exception" to e.stackTraceToString()))
+            null
+        } catch (e: LinkageError) {
+            record(name, "FAIL", e.javaClass.simpleName, SystemClock.elapsedRealtime() - start,
+                json("exception" to e.stackTraceToString()))
+            null
+        }
+    }
+
+    private fun accuracy(label: String, scan: ReplayEvidence, ready: List<CounterChange>) {
+        val fixtures = truth
+        val matching = (0 until (fixtures?.length() ?: 0)).map { fixtures!!.getJSONObject(it) }
+            .singleOrNull { it.optString("sourceSha256") == scan.sourceSha256 }
+        if (matching == null) {
+            record(label + " accuracy", "NOT_TESTED", "No independent event labels matching this source SHA-256.")
+            return
+        }
+        try {
+            val rows = matching.getJSONArray("events")
+            val expected = (0 until rows.length()).map { index ->
+                val e = rows.getJSONObject(index)
+                BenchEvent(e.getInt("after"), e.getLong("ptsUs"))
+            }
+            require(expected.all { it.ptsUs in 0 until scan.durationUs && it.after >= 0 })
+            val actual = ready.map { BenchEvent(it.after, it.firstChangedTick / 6L) }
+            val tolerance = matching.optLong("toleranceUs", 150_000L)
+            val m = matchBenchEvents(expected, actual, tolerance)
+            val precision = if (actual.isEmpty()) null else m.matched.toDouble() / actual.size
+            val recall = if (expected.isEmpty()) null else m.matched.toDouble() / expected.size
+            record(label + " accuracy", if (m.falsePositives == 0 && m.missed == 0) "PASS" else "FAIL",
+                "Independent labelled event comparison", metrics = json("matched" to m.matched, "falsePositives" to m.falsePositives,
+                    "missed" to m.missed, "precision" to precision, "recall" to recall, "toleranceUs" to tolerance))
+        } catch (e: Exception) {
+            record(label + " accuracy", "NOT_TESTED", "Invalid truth fixture: " + (e.message ?: e.javaClass.simpleName))
+        }
+    }
+
+    private suspend fun testPreview(doc: ProjectDocument, mix: com.vyomyn.ai.ghost.edit.MontageService.Preview?): JSONObject =
+        withContext(Dispatchers.Main.immediate) {
+            val policy = container.resourcePolicyManager
+            check(!policy.exportPending && policy.mediaStage.tryLock()) { "Media resources busy." }
+            val controller = container.createPreviewController(montage = true)
+            var player: Player? = null
+            var firstFrame = false
+            val listener = object : Player.Listener {
+                override fun onRenderedFirstFrame() { firstFrame = true }
+            }
+            try {
+                controller.setMontageAudio(mix?.file, mix?.effect)
+                controller.prepareForProject(doc)
+                player = checkNotNull(controller.player)
+                player.addListener(listener)
+                _player.value = player
+                val started = SystemClock.elapsedRealtime()
+                controller.setPlaying(true)
+                withTimeout(30_000L) {
+                    while (!firstFrame || controller.currentTimelinePositionUs(doc) < minOf(300_000L, doc.totalDurationUs / 4)) {
+                        controller.events.value.errorMessage?.let { error(it) }
+                        player.playerError?.let { throw it }
+                        delay(80)
+                    }
+                }
+                val playbackMs = SystemClock.elapsedRealtime() - started
+                controller.setPlaying(false)
+                val target = doc.totalDurationUs / 2
+                val seekStart = SystemClock.elapsedRealtime()
+                controller.seekToTimelineUs(target, doc)
+                withTimeout(20_000L) {
+                    while (kotlin.math.abs(controller.currentTimelinePositionUs(doc) - target) > 150_000L ||
+                        player.playbackState != Player.STATE_READY) {
+                        controller.events.value.errorMessage?.let { error(it) }
+                        player.playerError?.let { throw it }
+                        delay(80)
+                    }
+                }
+                json("firstFrameAndPlaybackMs" to playbackMs, "seekMs" to (SystemClock.elapsedRealtime() - seekStart),
+                    "seekTargetUs" to target, "firstFrameRendered" to firstFrame)
+            } catch (e: TimeoutCancellationException) {
+                throw IllegalStateException("Preview did not render or seek within the diagnostic observation window.", e)
+            } finally {
+                player?.removeListener(listener)
+                _player.value = null
+                controller.release()
+                policy.mediaStage.unlock()
+            }
+        }
+
+    private suspend fun testExport(label: String, doc: ProjectDocument) {
+        stage(label + " export") {
+            val policy = container.resourcePolicyManager
+            check(!policy.exportPending && policy.mediaStage.tryLock()) { "Media resources busy." }
+            val token = ExportCancellationToken(UUID.randomUUID().toString())
+            exportToken = token
+            try {
+                val output = File(checkNotNull(folder), label.replace(Regex("[^A-Za-z0-9_-]"), "_") + ".mp4")
+                val temp = File(output.parentFile, output.nameWithoutExtension + ".partial.mp4")
+                val result = coroutineScope {
+                    val guard = launch {
+                        while (isActive) {
+                            val p = policy.policy.value
+                            if (p.shouldInterruptHeavyBackgroundWork) token.cancel(ExportCancelReason.THERMAL_CRITICAL)
+                            if (p.lowMemoryPressure) token.cancel(ExportCancelReason.LOW_MEMORY)
+                            delay(1000)
+                        }
+                    }
+                    try {
+                        container.exportBackend.exportProject(doc, temp, output, token) { progress, name ->
+                            updateStage(label + ": " + name, progress)
+                        }
+                    } finally { guard.cancelAndJoin() }
+                }
+                when (result) {
+                    is ExportBackendOutcome.Success -> {
+                        val v = result.validation
+                        val expected = doc.exportSettings.aspectRatio.resolveDimensions(doc.exportSettings.resolution.shortEdge)
+                        check(v.isValid && v.width == expected.first && v.height == expected.second)
+                        Unit to json("width" to v.width, "height" to v.height, "durationUs" to v.durationUs,
+                            "bytes" to v.fileSizeBytes, "decodedFramesChecked" to v.decodedFrameCheckCount,
+                            "audioTrack" to v.hasAudioTrack, "warningsAndTimingAudit" to JSONArray(result.warnings),
+                            "file" to output.name)
+                    }
+                    is ExportBackendOutcome.Failure -> error(result.category + ": " + result.message)
+                    ExportBackendOutcome.Cancelled -> error("Export cancelled: " + token.reason)
+                }
+            } finally {
+                exportToken = null
+                policy.mediaStage.unlock()
+            }
+        }
+    }
+
+    private suspend fun fixture(label: String, uri: Uri, snd: Boolean, music: MediaAssetRef?, modes: List<AutoMontageMode>) {
+        val project = "bench-" + UUID.randomUUID().toString()
+        try {
+            val asset = stage(label + " import") {
+                val a = container.mediaImportManager.importMediaUri(project, uri, MediaAssetKind.VIDEO).getOrThrow()
+                a to json("durationUs" to a.durationUs, "width" to a.width, "height" to a.height, "fps" to a.frameRate,
+                    "rotation" to a.rotationDegrees, "hasAudio" to a.hasAudio, "bytes" to a.sizeBytes)
+            } ?: return
+            // These are the existing project reference recordings, not a universal HUD placement.
+            val profile = if (snd) ReplayHudProfile(1, REPLAY_COUNTER_FIELD,
+                HudRegion(1936.0 / 2400, 989.0 / 1080, 2166.0 / 2400, 1020.0 / 1080), 40_000_000L)
+            else ReplayHudProfile(1, REPLAY_COUNTER_FIELD)
+            val scan = stage(label + " calibrated native scan") {
+                val analyzer = checkNotNull(container.ghostGateway.replayAnalyzer)
+                val s = analyzer.analyzeCalibrated(project, asset, profile, true) { name, p -> updateStage(label + ": " + name, p) }
+                val q = ScanReview.inspect(s)
+                val owned = s.ownedPovRanges
+                check(if (snd) owned != null else owned == null)
+                if (owned != null) check(q.ready.all { c ->
+                    owned.ownedAt(c.protectStartTick)?.let { c.protectEndExclusiveTick <= it.endExclusive } == true
+                })
+                observations.put(json("fixture" to label, "sourceSha256" to s.sourceSha256,
+                    "modelSha256" to s.modelSha256, "readyEvents" to JSONArray(q.ready.map {
+                        json("before" to it.before, "after" to it.after, "ptsUs" to (it.firstChangedTick / 6L)) }),
+                    "ownedRanges" to JSONArray(owned.orEmpty().map { json("startTick" to it.start, "endTick" to it.endExclusive) })))
+                s to json("decodedPresentationFrames" to s.framePtsUs.size, "inferenceCalls" to s.diagnostics.inferenceCalls,
+                    "inferenceMs" to s.diagnostics.inferenceMs, "decoder" to s.diagnostics.decoder,
+                    "hardwareDecoder" to s.diagnostics.hardware, "supported" to q.ready.size,
+                    "reviewable" to q.reviewable.size, "conflicts" to q.conflicts.size,
+                    "ownedRangeCount" to owned?.size)
+            } ?: return
+            val queue = ScanReview.inspect(scan)
+            accuracy(label, scan, queue.ready)
+            if (queue.ready.isEmpty()) {
+                record(label + " automatic highlights", "FAIL", "Zero automatically supported highlights. No manual confirmations used.")
+                modes.forEach { record(label + " " + it.label, "BLOCKED", "No reliable automatic anchors.") }
+                return
+            }
+            record(label + " automatic highlights", "PASS", queue.ready.size.toString() + " automatic anchors; accuracy reported separately.")
+            if (snd) record("SnD spectator exclusion accuracy", "NOT_TESTED", "Internal containment checked; independent full ownership labels required.")
+            for (mode in modes) {
+                val tag = label + " " + mode.name
+                val doc = stage(tag + " montage planning") {
+                    val draft = ProjectDocument(id = project, name = tag, type = ProjectType.MONTAGE,
+                        assets = listOf(asset) + listOfNotNull(music),
+                        autoConfig = AutoStudioConfig(targetDurationUs = 0L, musicAssetId = music?.id,
+                            musicLabel = music?.displayName ?: "No Music", mode = mode))
+                    val result = container.montageService.resolve(draft, scan, review = ScanReviewDecision()) { updateStage(tag + ": " + it) }
+                    val impacts = result.sniperVisualImpacts.size
+                    val alignments = result.sniperSync?.alignments?.count { it.cueTick != null } ?: 0
+                    val ramps = SniperMotion.ramps(result).size
+                    File(checkNotNull(folder), tag.replace(' ', '_') + "-plan.json").writeText(
+                        kotlinx.serialization.json.Json.encodeToString(ProjectDocument.serializer(), result))
+                    result to json("clips" to result.videoClips.size, "durationUs" to result.totalDurationUs,
+                        "verifiedImpacts" to impacts, "alignedShots" to alignments, "plannedRamps" to ramps,
+                        "gemmaModelInstalled" to container.montageService.gemmaInstalled(),
+                        "gemmaSelectionPresent" to (result.gemmaSelection != null),
+                        "small0SavedPeakCount" to result.sniperMusicPeaks?.size,
+                        "nonNeutralGradeClips" to result.videoClips.count { !it.colorGrade.isNeutral })
+                } ?: continue
+                if (mode == AutoMontageMode.SNIPER) {
+                    record(tag + " impact qualification", if (doc.sniperVisualImpacts.isEmpty()) "NOT_TESTED" else "PASS",
+                        "Verified impacts: " + doc.sniperVisualImpacts.size + "; no independent impact oracle applied.")
+                    record(tag + " encoded shot-to-beat accuracy", "NOT_TESTED", "A decoded AAC and shot timestamp oracle is required.")
+                }
+                record(tag + " Gemma contribution", if (doc.gemmaSelection != null) "PASS" else "NOT_TESTED",
+                    if (doc.gemmaSelection != null) "Validated selection produced by the existing pipeline." else "Model missing, no eligible candidates, or inference fell back.")
+                if (doc.videoClips.all { it.colorGrade.isNeutral })
+                    record(tag + " automatic grading", "FAIL", "All generated clip color grades are neutral.")
+                else record(tag + " automatic grading", "NOT_TESTED", "Grade assigned; decoded before/after comparison still required.")
+                stage(tag + " snapshot and encoding revision") {
+                    container.storageManager.writeVerifiedDocumentSnapshot(doc).getOrThrow()
+                    val read = container.storageManager.readDocumentFromFile(container.storageManager.currentDocFile(doc.id).absolutePath)
+                    check(read == doc)
+                    val revised = doc.withExportSettings(doc.exportSettings.copy(bitratePreset = BitratePreset.MEDIUM), doc.aspectRatio)
+                    check(revised.hasPinnedMontage && revised.videoClips == doc.videoClips && revised.audioClips == doc.audioClips &&
+                        revised.gemmaSelection == doc.gemmaSelection && revised.sniperSync == doc.sniperSync)
+                    Unit to json("roundTrip" to true, "encodingRevisionPreserved" to true)
+                }
+                val mixHolder = stage(tag + " preview mix") {
+                    val mix = container.montageService.previewMix(doc) { name, progress -> updateStage(tag + ": " + name, progress) }
+                    Pair(mix, Unit) to json("wavBytes" to mix?.file?.length(), "creativeEffectPrepared" to (mix?.effect != null))
+                }
+                if (mixHolder != null) {
+                    try { stage(tag + " playback and seek") { Unit to testPreview(doc, mixHolder.first) } }
+                    finally { mixHolder.first?.delete() }
+                } else record(tag + " playback", "BLOCKED", "Preview mix failed.")
+                testExport(tag + " landscape", doc)
+                if (!snd && mode == AutoMontageMode.NORMAL) {
+                    for (ratio in listOf(AspectRatio.RATIO_9_16, AspectRatio.RATIO_1_1)) {
+                        val variant = doc.withExportSettings(doc.exportSettings.copy(aspectRatio = ratio), doc.aspectRatio)
+                        if (variant.hasPinnedMontage && variant.videoClips == doc.videoClips)
+                            testExport(tag + " " + ratio.name, variant)
+                        else record(tag + " " + ratio.name, "FAIL", "Output settings invalidated creative revision.")
+                    }
+                }
+            }
+        } finally {
+            withContext(NonCancellable) { container.storageManager.deleteProjectPrivateData(project) }
+        }
+    }
+
+    suspend fun run(inputs: BenchInputs) = withContext(Dispatchers.IO) {
+        check(!_ui.value.running)
+        check(inputs.hp != null || inputs.snd != null)
+        val dir = File(base, "run-" + UUID.randomUUID()).apply { mkdirs() }
+        folder = dir
+        while (records.length() > 0) records.remove(records.length() - 1)
+        while (observations.length() > 0) observations.remove(observations.length() - 1)
+        truth = null; peakPssKb = 0; peakJavaBytes = 0; minBattery = 100; thermal = mutableSetOf()
+        cancelled = false; runStarted = SystemClock.elapsedRealtime(); cpuStarted = android.os.Process.getElapsedCpuTime()
+        phase = "running"
+        _ui.value = BenchUi(running = true, stage = "Starting", folder = dir)
+        val musicProject = "bench-music-" + UUID.randomUUID().toString()
+        try {
+            coroutineScope {
+                val monitor = launch { while (isActive) { sample(); delay(2000) } }
+                try {
+                    persist()
+                    if (inputs.truth != null) stage("Import independent truth") {
+                        val stream = checkNotNull(context.contentResolver.openInputStream(inputs.truth))
+                        val content = stream.bufferedReader().use { it.readText() }
+                        truth = JSONObject(content).getJSONArray("fixtures")
+                        Unit to json("labelledSources" to truth!!.length())
+                    }
+                    if (inputs.gemma != null) stage("Install Gemma in diagnostics app") {
+                        container.montageService.installGemma(inputs.gemma)
+                        check(container.montageService.gemmaInstalled())
+                        Unit to json("modelInstalled" to true)
+                    }
+                    if (!container.montageService.gemmaInstalled()) record("Gemma model", "NOT_TESTED", "Not installed in the separate diagnostics application.")
+                    val music = inputs.music?.let { uri -> stage("Import music") {
+                        val a = container.mediaImportManager.importMediaUri(musicProject, uri, MediaAssetKind.AUDIO).getOrThrow()
+                        a to json("durationUs" to a.durationUs)
+                    } }
+                    if (music == null) record("Music and beat alignment input", "NOT_TESTED", "No imported soundtrack.")
+                    inputs.hp?.let { fixture("HP", it, false, music, listOf(AutoMontageMode.NORMAL, AutoMontageMode.SNIPER)) }
+                        ?: record("Hardpoint fixture", "NOT_TESTED", "Not selected.")
+                    inputs.snd?.let { fixture("SnD", it, true, music, listOf(AutoMontageMode.NORMAL, AutoMontageMode.SNIPER)) }
+                        ?: record("SnD fixture", "NOT_TESTED", "Not selected.")
+                    record("LifeGuard and DamageGuard", "NOT_TESTED", "Gated research components remain disabled.")
+                    record("Pro Studio individual tools and navigation", "NOT_TESTED", "Separate native UI instrumentation required; snapshot and revision checks above are not UI acceptance.")
+                    record("Visual editing quality and A/V beat accuracy", "NOT_TESTED", "Decoded output inspection and independently labelled timing required.")
+                    record("Small0 standalone runtime and fallback", "NOT_TESTED", "Saved peak counts alone do not prove new on-device inference.")
+                    record("Creative effects and speed-ramp rendered frames", "NOT_TESTED", "Plan and export evidence collected; effect-level frame oracle not yet implemented.")
+                    phase = "completed"
+                } finally { monitor.cancelAndJoin() }
+            }
+        } catch (e: CancellationException) { cancelled = true; phase = "cancelled"; throw e }
+        catch (e: Exception) { phase = "failed"; record("Runner", "FAIL", e.message ?: e.javaClass.simpleName,
+            metrics = json("exception" to e.stackTraceToString())) }
+        finally {
+            withContext(NonCancellable) {
+                container.storageManager.deleteProjectPrivateData(musicProject)
+                sample()
+                try { persist() } finally { _ui.value = _ui.value.copy(running = false, stage = phase, progress = null) }
+            }
+        }
+    }
+
+    suspend fun saveReport(uri: Uri, includeVideos: Boolean) = withContext(Dispatchers.IO) {
+        check(!_ui.value.running)
+        val dir = checkNotNull(_ui.value.folder)
+        val stream = checkNotNull(context.contentResolver.openOutputStream(uri, "w"))
+        ZipOutputStream(stream.buffered()).use { zip ->
+            dir.listFiles().orEmpty().filter { it.isFile && !it.name.contains(".partial") &&
+                (it.extension == "json" || includeVideos && it.extension == "mp4") }.sortedBy { it.name }.forEach { f ->
+                zip.putNextEntry(ZipEntry(f.name)); f.inputStream().use { it.copyTo(zip) }; zip.closeEntry()
+            }
+        }
+    }
+}

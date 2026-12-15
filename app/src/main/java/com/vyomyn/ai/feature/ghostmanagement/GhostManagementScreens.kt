@@ -16,6 +16,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.vyomyn.ai.BuildConfig
+import com.vyomyn.ai.feature.diagnostics.DeviceBenchmarkScreen
+import com.vyomyn.ai.core.designsystem.ObsidianPrimaryButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,6 +55,11 @@ fun GhostModelDetailsScreen(category: GhostModuleCategory, container: AppContain
 
 @Composable
 private fun EngineStatus(container: AppContainer, onBack: () -> Unit) {
+    var diagnostics by rememberSaveable { mutableStateOf(false) }
+    if (BuildConfig.DEBUG && BuildConfig.DEVICE_DIAGNOSTICS && diagnostics) {
+        DeviceBenchmarkScreen(container) { diagnostics = false }
+        return
+    }
     val scanner = container.ghostGateway.replayAnalyzer != null
     val running by container.ghostGateway.operationCoordinator.isOperationActive.collectAsStateWithLifecycle()
     val resources by container.resourcePolicyManager.policy.collectAsStateWithLifecycle()
@@ -89,6 +99,9 @@ private fun EngineStatus(container: AppContainer, onBack: () -> Unit) {
                         GhostHoodEmblem(size = 60.dp, withLayeredPlate = true)
                         Text("On-device editing capabilities")
                     }
+                }
+                if (BuildConfig.DEBUG && BuildConfig.DEVICE_DIAGNOSTICS) item {
+                    ObsidianPrimaryButton("Device benchmarks", { diagnostics = true }, Modifier.fillMaxWidth())
                 }
                 items(items) { (name, detail) ->
                     ObsidianCard(Modifier.fillMaxWidth()) {

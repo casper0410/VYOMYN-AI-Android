@@ -7,6 +7,8 @@ plugins {
 
 val ghostBeatThis = providers.gradleProperty("ghostBeatThis").map { it.toBooleanStrict() }.orElse(false).get()
 
+val deviceDiagnostics = providers.gradleProperty("vyomynDiagnostics").map { it.toBooleanStrict() }.orElse(false).get()
+
 android {
     namespace = "com.vyomyn.ai"
     compileSdk = 36
@@ -17,6 +19,8 @@ android {
         targetSdk = 36
         versionCode = 4
         versionName = "1.0.0-alpha.4"
+        buildConfigField("boolean", "DEVICE_DIAGNOSTICS", deviceDiagnostics.toString())
+        manifestPlaceholders["vyomynAppLabel"] = if (deviceDiagnostics) "VYOMYN Diagnostics" else "@string/app_name"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -36,6 +40,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (deviceDiagnostics) {
+                applicationIdSuffix = ".diagnostics"
+                versionNameSuffix = "-diagnostics"
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
