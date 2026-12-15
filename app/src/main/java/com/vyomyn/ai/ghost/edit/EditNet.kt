@@ -255,7 +255,7 @@ internal object EditNet {
         }.orEmpty()
         return draft.copy(videoClips = clips, audioClips = audio, revision = plan.revision,
             autoConfig = draft.autoConfig.copy(targetDurationUs = cursor), montagePlan = plan, sniperSync = null, gemmaSelection = null, sniperMusicPeaks = null,
-            sniperVisualImpacts = emptyList(), montageEncodingRevision = null,
+            sniperVisualImpacts = emptyList(), montageEncodingRevision = null, gemmaCreativePlan = null,
             updatedAtMs = System.currentTimeMillis())
     }
 

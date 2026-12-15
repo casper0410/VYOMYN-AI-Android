@@ -7,6 +7,9 @@ import com.vyomyn.ai.data.storage.ProjectStorageManager
 import com.vyomyn.ai.domain.model.*
 import com.vyomyn.ai.ghost.api.ReplayEvidence
 import com.vyomyn.ai.ghost.creative.GemmaDirector
+import com.vyomyn.ai.ghost.creative.Direction
+import com.vyomyn.ai.ghost.creative.GemmaCreativeContract
+import com.vyomyn.ai.ghost.sniper.SniperHandles
 import com.vyomyn.ai.ghost.detectSniperImpacts
 import com.vyomyn.ai.ghost.verifyReplay
 import com.vyomyn.ai.ghost.sniper.SniperRequest
@@ -89,6 +92,51 @@ internal class MontageService(
             sha.update(buffer, 0, n)
         }
         sha.digest().joinToString("") { b -> "%02x".format(b) }
+    }
+
+    /** Comparison entry point. The caller owns the media lease and supplies the
+     * same source evidence and music used by the native and text variants. */
+    suspend fun multimodal(doc: ProjectDocument, scan: ReplayEvidence, candidates: Direction.Plan,
+                           check: () -> Unit): ProjectDocument? {
+        val nativePlan = requireNotNull(doc.montagePlan)
+        val raw = nativePlan.copy(spans = doc.sniperSync?.originalSpans ?: nativePlan.spans)
+        val spec = gemma.storyboard(doc, scan, candidates, check) ?: return null
+        val pts = LongArray(scan.framePtsUs.size + 1) { i -> scan.framePtsUs.getOrElse(i) { scan.durationUs } * 6 }
+        val base = GemmaCreativeContract.apply(raw, spec, pts, doc.sniperVisualImpacts, scan.creativeSamples)
+        val hats = GemmaCreativeContract.edits(base, spec)
+        val preferred = hats.mapNotNull { (i, edit) ->
+            val ms = edit.beatMs ?: return@mapNotNull null
+            val span = nativePlan.spans[i]
+            val clip = doc.videoClips[i]
+            val closeToShot = doc.sniperVisualImpacts.any { shot ->
+                shot.acousticTick != null && shot.eventId in span.eventIds &&
+                    kotlin.math.abs((clip.timelineStartUs * 6 + shot.beatTick - span.start) - ms * 6_000L) <= 900_000L
+            }
+            if (!closeToShot || candidates.beats.none { kotlin.math.abs(it.sec * 1000 - ms) <= .5 })
+                return@mapNotNull null
+            i to ms
+        }.toMap()
+        val handles = preferred.keys.mapNotNull { i ->
+            val span = base.spans[i]
+            val sceneNearEdges = listOf(span.start, span.endExclusive).any { edge ->
+                ReplayCreative.inRange(scan.creativeSamples, edge - 540_000L, edge + 540_001L).any { it.sceneChange }
+            }
+            if (sceneNearEdges) null else i to SniperHandles(540_000L, 540_000L)
+        }.toMap()
+        fun materialize(plan: MontagePlan) =
+            EditNet.assemble(doc.copy(revision = plan.revision - 1), plan).copy(
+                sniperVisualImpacts = doc.sniperVisualImpacts, gemmaCreativePlan = spec)
+        val changedCuts = base.spans != raw.spans
+        val prepared = if ((changedCuts || handles.isNotEmpty()) && doc.audioClips.isNotEmpty() &&
+            doc.sniperVisualImpacts.isNotEmpty()) {
+            MontageAudio.prepareSniper(context, materialize(base), pts, SniperRequest(base.sourceSha256,
+                base.evidenceSha256, doc.sniperVisualImpacts, handles, preferred), check)
+        } else null
+        val sync = prepared?.plan ?: doc.sniperSync?.takeIf { !changedCuts }
+        val adjusted = sync?.let { SniperSync.apply(base, pts, it) } ?: base
+        EditNet.verifyTimeline(materialize(adjusted), adjusted)
+        return materialize(adjusted).copy(sniperSync = sync,
+            sniperMusicPeaks = prepared?.musicPeaks ?: doc.sniperMusicPeaks)
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -204,7 +252,9 @@ internal class MontageService(
                     EditNet.verifyTimeline(result, adjusted)
                     result
                 } else {
-                    val expected = doc.sniperSync?.let { SniperSync.apply(plan, presentationTicks(), it) } ?: plan
+                    val base = if (doc.gemmaCreativePlan == null) plan else GemmaCreativeContract.apply(plan,
+                        doc.gemmaCreativePlan, presentationTicks(), doc.sniperVisualImpacts, evidence.creativeSamples)
+                    val expected = doc.sniperSync?.let { SniperSync.apply(base, presentationTicks(), it) } ?: base
                     if (doc.sniperVisualImpacts.isNotEmpty()) {
                         require(doc.autoConfig.mode == AutoMontageMode.SNIPER)
                         require(doc.sniperSync == null || doc.sniperSync.impacts == doc.sniperVisualImpacts)

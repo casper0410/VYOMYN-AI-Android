@@ -13,7 +13,6 @@ import com.vyomyn.ai.ghost.api.*
 import com.vyomyn.ai.ghost.beat.BeatSync
 import com.vyomyn.ai.ghost.creative.Direction
 import com.vyomyn.ai.ghost.creative.GemmaDirector
-import com.vyomyn.ai.ghost.creative.GemmaEvaluation
 import com.vyomyn.ai.ghost.edit.ScanReview
 import com.vyomyn.ai.ghost.edit.ScanReviewDecision
 import com.vyomyn.ai.ghost.sniper.SniperMotion
@@ -77,6 +76,8 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
     private var cpuStarted = 0L
     private var peakPssKb = 0
     private var peakJavaBytes = 0L
+    private var stagePssKb = 0
+    private var stageJavaBytes = 0L
     private var minBattery = 100
     private var thermal = mutableSetOf<String>()
     private var phase = "idle"
@@ -86,9 +87,13 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
     fun cancel() { exportToken?.cancel() }
     @Synchronized private fun sample() {
         val p = container.resourcePolicyManager.policy.value
-        peakPssKb = maxOf(peakPssKb, Debug.getPss().toInt())
+        val pss = Debug.getPss().toInt()
+        peakPssKb = maxOf(peakPssKb, pss)
+        stagePssKb = maxOf(stagePssKb, pss)
         val runtime = Runtime.getRuntime()
-        peakJavaBytes = maxOf(peakJavaBytes, runtime.totalMemory() - runtime.freeMemory())
+        val javaBytes = runtime.totalMemory() - runtime.freeMemory()
+        peakJavaBytes = maxOf(peakJavaBytes, javaBytes)
+        stageJavaBytes = maxOf(stageJavaBytes, javaBytes)
         minBattery = minOf(minBattery, p.batteryLevelPercent)
         thermal.add(p.thermalTier.toString())
     }
@@ -125,8 +130,14 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
         updateStage(name)
         val start = SystemClock.elapsedRealtime()
         BenchmarkTrace.drain()
+        synchronized(this) { stagePssKb = 0; stageJavaBytes = 0L }
+        sample()
         return try {
             val (value, metrics) = block()
+            sample()
+            synchronized(this) {
+                metrics.put("peakSampledPssKb", stagePssKb).put("peakSampledJavaBytes", stageJavaBytes)
+            }
             record(name, "EXECUTED", "See measured evidence.", SystemClock.elapsedRealtime() - start, metrics.put("runtimeTrace", BenchmarkTrace.drain()))
             value
         } catch (e: CancellationException) {
@@ -266,29 +277,61 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
         }
     }
 
-    private suspend fun pairedExports(doc: ProjectDocument) {
+    private suspend fun comparativeExports(doc: ProjectDocument, scan: ReplayEvidence) {
         testExport("A native", doc)
         val director = GemmaDirector(context)
         if (!director.installed()) {
-            record("C hybrid", "BLOCKED", "The offline E4B model is absent.")
+            record("B text and C multimodal", "BLOCKED", "The offline E4B model is absent.")
             return
         }
-        val hybrid = stage("C Gemma's choices on the A timeline") {
+        suspend fun <T> creativeStage(block: suspend (() -> Unit) -> T): T {
             val policy = container.resourcePolicyManager
             check(!policy.exportPending && policy.mediaStage.tryLock())
             try {
                 val job = currentCoroutineContext()
-                val check = { job.ensureActive(); check(!policy.policy.value.lowMemoryPressure) }
-                val candidates = MontageAudio.creativeCandidates(context, doc, check)
-                val directed = doc.copy(id = doc.id + "-hybrid", gemmaSelection = director.choose(doc, candidates, check))
-                fun joins(value: ProjectDocument) = JSONArray(Direction.plan(value, candidates.beats).joins.map { it.us })
-                directed to json("nativeJoinsUs" to joins(doc), "hybridJoinsUs" to joins(directed),
-                    "sameVideoClips" to (doc.videoClips == directed.videoClips),
-                    "sameMusicAndAlignment" to (doc.audioClips == directed.audioClips && doc.sniperSync == directed.sniperSync))
-            } finally { policy.mediaStage.unlock() }
+                return block {
+                    job.ensureActive()
+                    val state = policy.policy.value
+                    check(!state.lowMemoryPressure && !state.shouldInterruptHeavyBackgroundWork && !policy.exportPending)
+                }
+            } finally {
+                policy.mediaStage.unlock()
+            }
+        }
+        val candidates = stage("Shared reference music and editing evidence") {
+            val plan = creativeStage { check -> MontageAudio.creativeCandidates(context, doc, check) }
+            plan to json("beats" to plan.beats.size, "guardedJoins" to plan.joins.size)
         } ?: return
-        testExport("C hybrid", hybrid)
-        record("A/C editing quality", "NOT_VERIFIED", "Compare decoded transitions in the two exported files. Pacing, timing, ramps, and grading use the same native decisions.")
+        val text = stage("B text-only Gemma decision") {
+            val choice = creativeStage { check -> director.choose(doc, candidates, check) }
+            val variant = doc.copy(id = doc.id + "-text", gemmaSelection = choice)
+            variant to json("returnedValidSelection" to (choice != null),
+                "acceptedJoins" to choice?.joins?.size, "acceptedAccents" to choice?.accents?.size,
+                "nativeFallback" to (choice == null))
+        }
+        if (text != null) testExport("B text Gemma", text)
+        val compared = stage("C multimodal Gemma decision") {
+            val result = creativeStage { check -> container.montageService.multimodal(doc, scan, candidates, check) }
+            val variant = result?.copy(id = doc.id + "-multimodal")
+            val old = requireNotNull(doc.montagePlan)
+            val new = variant?.montagePlan
+            val sameCoverage = new == null || old.candidates == new.candidates &&
+                old.spans.map { it.eventIds } == new.spans.map { it.eventIds }
+            check(sameCoverage) { "Creative variant changed protected events." }
+            val joins = variant?.let { Direction.plan(it, candidates.beats).joins }
+            Pair(variant, Unit) to json("planApplied" to (variant != null), "sameProtectedEvents" to sameCoverage,
+                "changesSourceBounds" to (new != null && old.spans != new.spans),
+                "changesNativeGrade" to (new != null && old.grades != new.grades),
+                "A ramps" to SniperMotion.ramps(doc).values.toString(),
+                "C ramps" to variant?.let { SniperMotion.ramps(it).values.toString() },
+                "A alignments" to doc.sniperSync?.alignments?.toString(),
+                "C alignments" to variant?.sniperSync?.alignments?.toString(),
+                "A joins" to Direction.plan(doc, candidates.beats).joins.toString(), "C joins" to joins?.toString())
+        } ?: return
+        val directed = compared.first
+        if (directed != null) testExport("C multimodal Gemma", directed)
+        else record("C multimodal render", "NOT_TESTED", "Vision runtime was unavailable, output failed validation, or Gemma abstained. See trace.")
+        record("A/B/C editing quality", "NOT_VERIFIED", "Use the decoded videos and audio at the reported anchors. Check beat error, rate smoothness, contextual cuts, transitions and HUD readability. A valid edit is not a quality result.")
     }
 
     private suspend fun fixture(label: String, uri: Uri, snd: Boolean, music: MediaAssetRef?, modes: List<AutoMontageMode>,
@@ -394,7 +437,7 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                     try { stage(tag + " playback and seek") { Unit to testPreview(doc, mixHolder.first) } }
                     finally { mixHolder.first?.delete() }
                 } else record(tag + " playback", "BLOCKED", "Preview mix failed.")
-                if (targeted && mode == AutoMontageMode.SNIPER) pairedExports(doc)
+                if (targeted && mode == AutoMontageMode.SNIPER) comparativeExports(doc, scan)
                 else testExport(tag + " landscape", doc)
                 if (!targeted && !snd && mode == AutoMontageMode.NORMAL) {
                     for (ratio in listOf(AspectRatio.RATIO_9_16, AspectRatio.RATIO_1_1)) {
@@ -446,16 +489,6 @@ internal class DeviceBenchmarkRunner(private val context: Context, private val c
                     } }
                     if (music == null) record("Music and beat alignment input", "NOT_TESTED", "No imported soundtrack.")
                     if (inputs.targeted) {
-                        val director = GemmaDirector(context)
-                        if (!director.installed()) record("B isolated Gemma", "BLOCKED", "The offline E4B model is absent.")
-                        else for (scenario in GemmaEvaluation.isolated) {
-                            val job = currentCoroutineContext()
-                            stage("B isolated Gemma: ${scenario.name}") {
-                                val result = director.evaluate(scenario, job::ensureActive)
-                                Unit to json("acceptedIds" to result.ids?.let { JSONArray(it) }, "rejection" to result.rejection,
-                                    "qualityExpectation" to scenario.evaluation)
-                            }
-                        }
                         fixture("HP", requireNotNull(inputs.hp), false, music, listOf(AutoMontageMode.SNIPER), targeted = true)
                         phase = "completed"
                         return@coroutineScope

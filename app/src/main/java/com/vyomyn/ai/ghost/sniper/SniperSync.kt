@@ -35,7 +35,8 @@ internal data class SniperRequest(
     val sourceSha256: String,
     val evidenceSha256: String,
     val impacts: List<SniperImpact> = emptyList(),
-    val handles: Map<Int, SniperHandles> = emptyMap()
+    val handles: Map<Int, SniperHandles> = emptyMap(),
+    val preferredBeatMs: Map<Int, Int> = emptyMap()
 )
 
 @Serializable
@@ -76,6 +77,7 @@ internal object SniperSync {
     fun validateRequest(plan: MontagePlan, pts: LongArray?, request: SniperRequest) {
         require(request.sourceSha256 == plan.sourceSha256 && request.evidenceSha256 == plan.evidenceSha256)
         require(request.handles.keys.all { it in plan.spans.indices })
+        require(request.preferredBeatMs.all { (i, ms) -> i in plan.spans.indices && ms in 0..720_000 })
         require(request.handles.values.all { it.headTicks in 0..MAX_SHIFT && it.tailTicks in 0..MAX_SHIFT })
         require(request.impacts.distinctBy { it.eventId }.size == request.impacts.size)
         val events = plan.candidates.associateBy { it.id }
@@ -208,8 +210,11 @@ internal object SniperSync {
                     val tick = cursor + impact.beatTick - span.start - shift
                     match(localMusic, tick, impact.beatUncertainty)?.let { it.tick to it.score(tick, impact.beatUncertainty) }
                 }
-                return matches.groupBy { it.first }.values.sumOf { it.singleOrNull()?.second ?: 0.0 } -
-                    .12 * abs(shift) / MAX_SHIFT
+                val desired = request.preferredBeatMs[index]?.times(6_000L)
+                return matches.groupBy { it.first }.values.sumOf { offers ->
+                    val accepted = offers.singleOrNull() ?: return@sumOf 0.0
+                    accepted.second + if (desired != null && abs(accepted.first - desired) <= 3_000L) .16 else 0.0
+                } - .12 * abs(shift) / MAX_SHIFT
             }
             val handles = request.handles[index]
             var shift = 0L

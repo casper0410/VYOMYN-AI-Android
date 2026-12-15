@@ -7,6 +7,11 @@ import android.os.StatFs
 import android.os.SystemClock
 import com.vyomyn.ai.feature.diagnostics.BenchmarkTrace
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Contents
+import com.google.ai.edge.litertlm.ThinkingConfig
+import com.vyomyn.ai.ghost.api.ReplayEvidence
+import com.vyomyn.ai.ghost.readGemmaFrames
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.vyomyn.ai.domain.model.AutoMontageMode
@@ -129,6 +134,80 @@ internal class GemmaDirector(private val context: Context) {
             }
         }
         return Inference(null, null, lastFailure)
+    }
+
+    suspend fun storyboard(doc: ProjectDocument, scan: ReplayEvidence, direction: Direction.Plan,
+                           check: () -> Unit): GemmaCreativePlan? {
+        if (!installed() || !enoughMemory()) {
+            BenchmarkTrace.hit("Gemma.multimodal.unavailable", if (installed()) "memory-gate" else "model-absent")
+            return null
+        }
+        val timeline = requireNotNull(doc.montagePlan)
+        require(timeline.sourceSha256 == scan.sourceSha256)
+        val source = doc.assets.single { it.id == timeline.assetId }
+        val requests = GemmaStoryboard.frames(doc, scan.framePtsUs)
+        if (requests.size < 2) {
+            BenchmarkTrace.hit("Gemma.multimodal.unavailable", "insufficient-presentation-frames")
+            return null
+        }
+        val images = readGemmaFrames(context, source, requests, check)
+        val offered = images.map { it.frame.clip }.toSet()
+        val prompt = GemmaStoryboard.prompt(doc, scan, direction, images)
+        val contents = Contents.of(buildList {
+            add(Content.Text(prompt))
+            for ((frame, bytes) in images) {
+                add(Content.Text("Clip ${frame.clip}, source ${frame.ptsUs} us, ${frame.role}."))
+                add(Content.ImageBytes(bytes))
+            }
+        })
+        val wall = SystemClock.elapsedRealtime()
+        val result = withTimeoutOrNull(135_000L) {
+            var last: Inference = Inference(null, null, "unavailable")
+            for ((backend, vision) in listOf(Backend.GPU() to Backend.GPU(), Backend.CPU() to Backend.CPU())) {
+                check()
+                if (!enoughMemory()) return@withTimeoutOrNull Inference(null, null, "memory-gate")
+                val name = "${backend.javaClass.simpleName}/${vision.javaClass.simpleName}"
+                try {
+                    Engine(EngineConfig(modelPath = model.absolutePath, backend = backend, visionBackend = vision,
+                        maxNumTokens = 4096, maxNumImages = images.size, cacheDir = context.cacheDir.absolutePath)).use { engine ->
+                        engine.initialize()
+                        BenchmarkTrace.hit("Gemma.multimodal.initialized", name)
+                        engine.createConversation().use { conversation ->
+                            val text = StringBuilder()
+                            val start = SystemClock.elapsedRealtime()
+                            conversation.sendMessageAsync(contents, maxOutputToken = 448,
+                                thinkingConfig = ThinkingConfig(enableThinking = false)).collect { message ->
+                                check()
+                                text.append(message.toString())
+                                require(text.length <= 4096) { "Creative response exceeded limit." }
+                            }
+                            return@withTimeoutOrNull Inference(text.toString(), name, generationMs = SystemClock.elapsedRealtime() - start)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    last = Inference(null, name, e.javaClass.simpleName)
+                    BenchmarkTrace.hit("Gemma.multimodal.failed", e.javaClass.simpleName)
+                } catch (e: LinkageError) {
+                    return@withTimeoutOrNull Inference(null, name, e.javaClass.simpleName)
+                }
+            }
+            last
+        } ?: Inference(null, null, "timeout")
+        val proposed = result.raw?.let { GemmaCreativeContract.parse(it, offered) }
+        BenchmarkTrace.detail("Gemma.multimodal", JSONObject()
+            .put("inputModality", "timestamped images and text")
+            .put("frameCount", images.size)
+            .put("framePtsUs", JSONArray(images.map { it.frame.ptsUs }))
+            .put("bytes", images.sumOf { it.jpeg.size })
+            .put("backend", result.backend ?: JSONObject.NULL)
+            .put("generationMs", result.generationMs ?: JSONObject.NULL)
+            .put("elapsedMs", SystemClock.elapsedRealtime() - wall)
+            .put("prompt", prompt)
+            .put("response", result.raw ?: JSONObject.NULL)
+            .put("result", result.reason ?: if (proposed == null) "invalid-contract" else if (proposed.isEmpty()) "abstained" else "proposed"))
+        return proposed?.takeIf { it.isNotEmpty() }?.let { GemmaCreativeContract.bound(timeline, it) }
     }
 
     suspend fun evaluate(scenario: GemmaScenario, check: () -> Unit): GemmaContract.Decision {

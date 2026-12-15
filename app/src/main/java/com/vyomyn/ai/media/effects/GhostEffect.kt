@@ -157,8 +157,8 @@ private class Program(val frames: CreativeFrames) : BaseGlShaderProgram(false,1)
             val j = if (dt < 0) ceil(-dt).toInt()-1 else floor(dt).toInt()
             if (j in Direction.mix.indices) {
                 image = frames.edges[if (dt < 0) -join.us else join.us]
-                radius = Direction.width(j)/2
-                if (image != null) weight = Direction.mix[j]
+                radius = Direction.width(j) * join.percent / 200
+                if (image != null) weight = Direction.mix[j] * (join.percent / 100f)
             }
         }
         if (q != null) {
@@ -188,7 +188,7 @@ private class Program(val frames: CreativeFrames) : BaseGlShaderProgram(false,1)
             sin(PI * (t - it.zoomStartUs) / (it.endUs - it.zoomStartUs)).pow(2).toFloat() * .045f
         } ?: 0f
         val scope = if (join != null && join.us in frames.plan.scopeJoins)
-            (1f - abs(t - join.us) / 51_000f).coerceIn(0f, 1f) else 0f
+            (1f - abs(t - join.us) / 51_000f).coerceIn(0f, 1f) * (join.percent / 100f) else 0f
         shader.setFloatUniform("impact",impact)
         shader.setFloatUniform("zoom",zoom)
         shader.setFloatUniform("scope",scope)

@@ -13,7 +13,10 @@ internal object Direction {
     const val HALF = 36000L
     val mix = floatArrayOf(.20f,.045f,0f)
     fun width(j: Int) = round(27*cos(j*PI/6).pow(2)).toInt() or 1
-    data class Join(val us: Long,val before: Long,val after: Long)
+    data class Join(val us: Long, val before: Long, val after: Long, val percent: Int = 100) {
+        override fun toString() = "Join(us=$us, before=$before, after=$after" +
+            (if (percent == 100) ")" else ", percent=$percent)")
+    }
     data class Accent(val us: Long,val start: Long,val end: Long,val kind: String,val strength: Float)
     data class Pulse(val impactUs: Long, val endUs: Long, val zoomStartUs: Long, val strength: Float)
     data class Plan(val joins: List<Join>,val accents: List<Accent>, val pulses: List<Pulse> = emptyList(),
@@ -101,7 +104,7 @@ internal object Direction {
             it.revision == edl.revision && it.evidenceSha256 == edl.evidenceSha256 &&
             (it.version == 1 || it.joins.isNotEmpty() || it.accents.isNotEmpty()) }
         val contextualSniper = sniper && edl.grades.isNotEmpty()
-        val selectedJoins = when {
+        val nativeJoins = when {
             selection != null -> joins.filter { it.us in selection.joins }
             !contextualSniper || allSafeJoins -> joins
             else -> joins.fold(mutableListOf<Join>()) { kept, join ->
@@ -111,8 +114,21 @@ internal object Direction {
                 kept
             }
         }
+        val edits = GemmaCreativeContract.edits(edl, doc.gemmaCreativePlan)
+        val entering = doc.videoClips.withIndex().associate { it.value.timelineStartUs to it.index }
+        fun scopeSupported(join: Join) = sniper && pulses.any { abs(join.us - it.impactUs) in 650_000..1_800_000 }
+        val selectedJoins = if (edits.isEmpty()) nativeJoins else joins.mapNotNull { join ->
+            val e = entering[join.us]?.let { edits[it] }
+            when (e?.transition) {
+                "hard" -> null
+                "pan" -> join.copy(percent = e.transitionPercent ?: 100)
+                "scope" -> if (scopeSupported(join)) join.copy(percent = e.transitionPercent ?: 100)
+                    else join.takeIf { it in nativeJoins }
+                else -> join.takeIf { it in nativeJoins }
+            }
+        }
         val scopeJoins = if (!sniper) emptySet() else selectedJoins.take(64).filter { join ->
-            pulses.any { abs(join.us - it.impactUs) in 650_000..1_800_000 }
+            scopeSupported(join) && entering[join.us]?.let { edits[it]?.transition } != "pan"
         }.fold(mutableSetOf<Long>()) { result, join ->
             if (result.lastOrNull()?.let { join.us - it >= 3_000_000 } != false) result.add(join.us)
             result

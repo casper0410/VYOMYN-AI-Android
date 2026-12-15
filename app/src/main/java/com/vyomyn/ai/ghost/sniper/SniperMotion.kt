@@ -2,6 +2,8 @@ package com.vyomyn.ai.ghost.sniper
 
 import com.vyomyn.ai.domain.model.AutoMontageMode
 import com.vyomyn.ai.domain.model.ProjectDocument
+import com.vyomyn.ai.ghost.creative.GemmaCreativeContract
+import com.vyomyn.ai.ghost.creative.GemmaRamp
 import kotlin.math.abs
 import kotlin.math.PI
 import kotlin.math.sin
@@ -19,9 +21,15 @@ internal object SniperMotion {
     private fun compensated(slow: FloatArray) =
         slow + slow.map { (1.0 / (2.0 - 1.0 / it)).toFloat() }.toFloatArray()
 
-    data class Ramp(val clipStartUs: Long, val startOffsetUs: Long, val fine: Boolean = false) {
-        private val stepUs get() = if (fine) 24_000L else 48_000L
-        private val rates get() = if (fine) smoothRates else legacyRates
+    data class Ramp(val clipStartUs: Long, val startOffsetUs: Long, val fine: Boolean = false,
+                    val proposal: GemmaRamp? = null) {
+        private val stepUs = proposal?.let { it.durationMs * 1000L / 24 } ?: if (fine) 24_000L else 48_000L
+        private val rates = proposal?.let { r ->
+            compensated(FloatArray(12) { i ->
+                val envelope = sin(PI * (i + 1) / 13)
+                1f - (1f - r.ratePercent / 100f) * (envelope * envelope).toFloat()
+            })
+        } ?: if (fine) smoothRates else legacyRates
         val durationUs: Long get() = stepUs * rates.size
         val endOffsetUs: Long get() = startOffsetUs + durationUs
         val outputStartUs: Long get() = clipStartUs + startOffsetUs
@@ -49,13 +57,18 @@ internal object SniperMotion {
         internal fun neutralDuration() = abs(rates.sumOf { stepUs / it.toDouble() } - durationUs) <= 1.0
 
         override fun toString(): String = "Ramp(clipStartUs=$clipStartUs, startOffsetUs=$startOffsetUs" +
-            (if (fine) ", fine=true)" else ")")
+            (when {
+                proposal != null -> ", proposal=${proposal.durationMs}/${proposal.ratePercent})"
+                fine -> ", fine=true)"
+                else -> ")"
+            })
     }
 
     fun ramps(doc: ProjectDocument): Map<String, Ramp> {
         if (doc.autoConfig.mode != AutoMontageMode.SNIPER || !doc.hasPinnedMontage ||
             doc.sniperVisualImpacts.isEmpty()) return emptyMap()
         val plan = requireNotNull(doc.montagePlan)
+        val edits = GemmaCreativeContract.edits(plan, doc.gemmaCreativePlan)
         val events = plan.candidates.associateBy { it.id }
         val impacts = doc.sniperVisualImpacts.associateBy { it.eventId }
         var lastRamp = -4_000_000L
@@ -67,13 +80,16 @@ internal object SniperMotion {
                     val impact = impacts[event.id] ?: continue
                     if (event.reviewRequired) continue
                     val fine = impact.acousticTick != null
-                    val length = Ramp(0, 0, fine).durationUs
+                    val proposal = edits[index]?.ramp?.takeIf { fine }
+                    val nativeLength = Ramp(0, 0, fine).durationUs
                     val margin = if (fine) 64_000L else 100_000L
                     val after = maxOf((event.protectEndExclusiveTick + 5) / 6,
                         (impact.sourceTick + impact.uncertaintyTicks + 5) / 6) + if (fine) 80_000L else 120_000L
-                    val starts = if (fine) listOf(impact.beatTick / 6 - margin - 8_000 - length, after) else listOf(after)
-                    val start = starts.firstOrNull { a ->
-                        val end = a + length
+                    val nativeStarts = if (fine) listOf(impact.beatTick / 6 - margin - 8_000 - nativeLength, after) else listOf(after)
+                    val starts = listOfNotNull(proposal?.let { (impact.beatTick / 6 + it.offsetMs * 1000L) to it }) +
+                        nativeStarts.map { it to null }
+                    val (start, chosen) = starts.firstOrNull { (a, proposed) ->
+                        val end = a + Ramp(0, 0, fine, proposed).durationUs
                         val globalStart = clip.timelineStartUs + a - clip.sourceStartUs
                         globalStart - lastRamp >= 2_500_000L && end + 180_000L <= clip.sourceEndUs &&
                             a - clip.sourceStartUs >= (if (fine) 100_000L else 180_000L) &&
@@ -87,7 +103,7 @@ internal object SniperMotion {
                                 (a - margin) * 6 < upper && lower < (end + margin) * 6
                             }
                     } ?: continue
-                    val ramp = Ramp(clip.timelineStartUs, start - clip.sourceStartUs, fine)
+                    val ramp = Ramp(clip.timelineStartUs, start - clip.sourceStartUs, fine, chosen)
                     if (!ramp.neutralDuration()) continue
                     put(clip.id, ramp)
                     lastRamp = ramp.outputStartUs

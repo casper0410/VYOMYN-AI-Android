@@ -295,6 +295,7 @@ internal object MontageAudio {
             }
             val fingerprint = sha.digest().joinToString("") { "%02x".format(it) }
             val key = legacyKey + when {
+                doc.gemmaCreativePlan != null -> "/gemma-visual-v1"
                 newImpacts.isNotEmpty() -> "/sniper-acoustic-v2"
                 visualRevision -> "/sniper-visual-v1"
                 sniper != null -> "/sniper-v1"

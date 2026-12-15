@@ -17,3 +17,9 @@ internal fun detectSniperImpacts(context: Context, video: com.vyomyn.ai.domain.m
                                  plan: com.vyomyn.ai.ghost.edit.MontagePlan, presentation: LongArray,
                                  excludedCounters: List<com.vyomyn.ai.ghost.api.CounterChange>,
                                  check: () -> Unit): List<com.vyomyn.ai.ghost.sniper.SniperImpact> = emptyList()
+
+@Suppress("UNUSED_PARAMETER")
+internal fun readGemmaFrames(context: Context, video: com.vyomyn.ai.domain.model.MediaAssetRef,
+                             frames: List<com.vyomyn.ai.ghost.creative.StoryFrame>,
+                             check: () -> Unit): List<com.vyomyn.ai.ghost.creative.StoryImage> =
+    error("Replay storyboard extraction is disabled in this build.")

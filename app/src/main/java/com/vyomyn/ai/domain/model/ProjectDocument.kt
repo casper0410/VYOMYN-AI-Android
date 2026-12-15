@@ -439,7 +439,8 @@ data class ProjectDocument(
     val sniperMusicPeaks: List<com.vyomyn.ai.ghost.beat.Small0Peak>? = null,
     val sniperVisualImpacts: List<com.vyomyn.ai.ghost.sniper.SniperImpact> = emptyList(),
     // Only encoding-setting edits may explicitly carry forward an approved editorial revision.
-    val montageEncodingRevision: Long? = null
+    val montageEncodingRevision: Long? = null,
+    val gemmaCreativePlan: com.vyomyn.ai.ghost.creative.GemmaCreativePlan? = null
 ) {
     val pinnedMontageRevision: Long?
         get() = montagePlan?.revision?.takeIf { it == revision ||
