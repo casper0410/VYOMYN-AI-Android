@@ -16,7 +16,8 @@ data class MontagePlan(
     val modelSha256: String, val sourceEnd: Long, val revision: Long,
     val candidates: List<CounterChange>, val spans: List<MontageSpan>,
     val policy: String = "editnet/52.4.2", val clockHz: Int = 6_000_000,
-    val ownedPovRanges: List<PovRange>? = null
+    val ownedPovRanges: List<PovRange>? = null,
+    val scanReview: ScanReviewDecision? = null
 )
 
 /** Port of ghost.py short_policy, generate, decide and the independent frame sweep.
@@ -141,7 +142,8 @@ internal object EditNet {
     }
 
     fun fromScan(assetId: String, expectedSource: String, evidenceHash: String,
-                 scan: ReplayEvidence, revision: Long, checkpoint: () -> Unit = {}): MontagePlan {
+                 scan: ReplayEvidence, revision: Long, review: ScanReviewDecision? = null,
+                 checkpoint: () -> Unit = {}): MontagePlan {
         require(assetId.isNotBlank() && expectedSource.matches(sha) && expectedSource == scan.sourceSha256)
         require(evidenceHash.matches(sha) && revision > 0 && scan.modelSha256 == MODEL)
         require(scan.schema == "ghost.replay/1" && scan.clockHz == H.toInt() && scan.ptsTimeBase == "1/1000000")
@@ -149,7 +151,8 @@ internal object EditNet {
         require((scan.povRegion == null) == (scan.ownedPovRanges == null)) {
             "Reanalyze the locked recording for complete player POV coverage."
         }
-        require(scan.issues.isEmpty()) { "Unresolved scanner conflicts require review before assembly." }
+        if (review == null) require(scan.issues.isEmpty()) { "Scanner review is required for this legacy plan." }
+        val reviewed = review?.let { ScanReview.inspect(scan).retained(it).associateBy { event -> event.id } }
         val pts = LongArray(scan.framePtsUs.size + 1) { i ->
             Math.multiplyExact(scan.framePtsUs.getOrElse(i) { scan.durationUs }, 6L)
         }
@@ -169,14 +172,16 @@ internal object EditNet {
                 if (minOf(end, c.protectEndExclusiveTick) > owned.endExclusive ||
                     owned.endExclusive - owned.start < 600_000L) return@mapIndexedNotNull null
             }
+            val retained = if (reviewed == null) c else reviewed[c.id] ?: return@mapIndexedNotNull null
             Event(c.id, c.previousReadTick, c.firstChangedTick, c.lastSupportTick,
-                c.reviewRequired, c.protectStartTick, minOf(end, c.protectEndExclusiveTick))
+                retained.reviewRequired, c.protectStartTick, minOf(end, c.protectEndExclusiveTick))
         }
         // No live qualified life hulls. Never infer them from HUD presence.
         val spans = plan(pts, events, Context(ownedPovRanges = scan.ownedPovRanges), checkpoint)
         val retained = events.map { it.id }.toHashSet()
         return MontagePlan(assetId, expectedSource, evidenceHash, MODEL, end, revision,
-            scan.candidates.filter { it.id in retained }, spans, ownedPovRanges = scan.ownedPovRanges)
+            scan.candidates.filter { it.id in retained }.map { reviewed?.getValue(it.id) ?: it }, spans,
+            ownedPovRanges = scan.ownedPovRanges, scanReview = review)
     }
 
     private fun validate(plan: MontagePlan) {
@@ -216,6 +221,7 @@ internal object EditNet {
         }.orEmpty()
         return draft.copy(videoClips = clips, audioClips = audio, revision = plan.revision,
             autoConfig = draft.autoConfig.copy(targetDurationUs = cursor), montagePlan = plan, sniperSync = null, gemmaSelection = null, sniperMusicPeaks = null,
+            sniperVisualImpacts = emptyList(),
             updatedAtMs = System.currentTimeMillis())
     }
 

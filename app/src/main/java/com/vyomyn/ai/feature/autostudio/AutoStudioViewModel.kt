@@ -10,7 +10,13 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.vyomyn.ai.app.di.AppContainer
+import com.vyomyn.ai.domain.model.AutoMontageMode
 import com.vyomyn.ai.domain.model.AutoStudioConfig
+import com.vyomyn.ai.ghost.api.CounterChange
+import com.vyomyn.ai.ghost.api.ReplayEvidence
+import com.vyomyn.ai.ghost.edit.ReviewSegment
+import com.vyomyn.ai.ghost.edit.ScanReview
+import com.vyomyn.ai.ghost.edit.ScanReviewDecision
 import com.vyomyn.ai.domain.model.ExportResolution
 import com.vyomyn.ai.domain.model.ExportSettings
 import com.vyomyn.ai.domain.model.MediaAssetKind
@@ -36,7 +42,18 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 import java.util.UUID
+
+data class AutoScanReview(
+    val readyCount: Int,
+    val reviewable: List<CounterChange>,
+    val conflicts: List<CounterChange>,
+    val dismissedReadChanges: Int,
+    val confirmed: Set<String> = emptySet()
+) {
+    val canBuild: Boolean get() = readyCount > 0 || confirmed.isNotEmpty()
+}
 
 data class AutoStudioUiState(
     val step: Int = 1, // Import, optional music, planning/preview, export
@@ -59,7 +76,10 @@ data class AutoStudioUiState(
     val calibrationOpen: Boolean = false,
     val calibrating: Boolean = false,
     val calibrationMessage: String? = null,
-    val gemmaInstalled: Boolean = false
+    val gemmaInstalled: Boolean = false,
+    val mode: AutoMontageMode = AutoMontageMode.NORMAL,
+    val scanReview: AutoScanReview? = null,
+    val hasSavedMontage: Boolean = false
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -71,6 +91,8 @@ class AutoStudioViewModel(
     companion object {
         private const val KEY_DRAFT_PROJECT_ID = "auto_draft_project_id"
         private const val KEY_STEP = "auto_step"
+        private const val KEY_CALIBRATED_ASSET = "auto_calibrated_asset"
+        private const val KEY_CALIBRATION = "auto_replay_calibration"
 
         fun factory(container: AppContainer): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
@@ -122,6 +144,7 @@ class AutoStudioViewModel(
     private var playhead = 0L
     private var mix: com.vyomyn.ai.ghost.edit.MontageService.Preview? = null
     private var review: ProjectDocument? = null
+    private var pendingScan: ReplayEvidence? = null
 
     private suspend fun buildMix(doc: ProjectDocument) {
         _uiState.update { it.copy(scanMessage = "Preparing stereo mix and music timing", measured = null) }
@@ -147,10 +170,11 @@ class AutoStudioViewModel(
                 existing != null -> initialStep.coerceAtMost(2)
                 else -> 1
             }
-            _uiState.update { it.copy(step = step, restoring = false, savedProjectId = existing?.id,
+            _uiState.update { it.copy(step = step, restoring = false, savedProjectId = existing?.id, hasSavedMontage = saved,
                 selectedVideos = existing?.assets?.filter { a -> a.kind == MediaAssetKind.VIDEO }.orEmpty(),
                 selectedMusic = existing?.assets?.firstOrNull { a -> a.id == existing.autoConfig.musicAssetId },
-                exportSettings = existing?.exportSettings ?: defaults) }
+                exportSettings = existing?.exportSettings ?: defaults,
+                mode = existing?.autoConfig?.mode ?: AutoMontageMode.NORMAL) }
             if (saved && step == 3) usePlan {}
             else if (!saved) _uiState.value.selectedVideos.singleOrNull()?.let(::verifyPlacement)
         }
@@ -163,7 +187,9 @@ class AutoStudioViewModel(
     }
 
     fun preparePreview(doc: ProjectDocument): Boolean {
-        if (uiState.value.scanning || uiState.value.preview !== doc || uiState.value.step != 3) return false
+        val state = uiState.value
+        if (state.scanning || state.step != 3 ||
+            (state.preview !== doc && (state.scanReview == null || review !== doc))) return false
         if (previewHeld) return true
         if (policy.exportPending || globalActiveExport.value != null ||
             policy.policy.value.shouldInterruptHeavyBackgroundWork || policy.policy.value.lowMemoryPressure ||
@@ -217,6 +243,7 @@ class AutoStudioViewModel(
             activeExport.value.isRunning -> onExit()
             state.step == 4 -> usePlan {}
             state.step == 3 && state.preview != null -> onExit()
+            state.step == 3 -> changeInputs()
             state.step > 1 -> step(state.step - 1)
             else -> onExit()
         }
@@ -231,6 +258,21 @@ class AutoStudioViewModel(
                 _uiState.update { it.copy(preview = null, statusNotice = "Project changed. Continue in Pro Studio.") }
             }
         }
+    }
+
+    fun changeInputs() {
+        val state = uiState.value
+        if (state.scanning || state.hasSavedMontage) return
+        releasePreview()
+        review = null
+        _uiState.update { it.copy(statusNotice = null) }
+        step(2)
+    }
+
+    fun selectMode(mode: AutoMontageMode) {
+        if (uiState.value.mode == mode || uiState.value.isImporting || uiState.value.scanning) return
+        _uiState.update { it.copy(mode = mode) }
+        persist()
     }
 
     fun next() {
@@ -259,7 +301,14 @@ class AutoStudioViewModel(
         calibrationTask {
             val saved = service.profiles()
             _uiState.update { it.copy(replayProfiles = saved) }
-            val profile = service.verify(asset)
+            val restore = savedStateHandle.get<String>(KEY_CALIBRATION)
+                ?.takeIf { savedStateHandle.get<String>(KEY_CALIBRATED_ASSET) == asset.id }
+                ?.let { runCatching { Json.decodeFromString<ReplayHudProfile>(it) }.getOrNull() }
+            // An explicitly locked SnD replay must never fall back to unlocked HP.
+            val profile = if (restore == null) service.verify(asset) else restore.takeIf { prior ->
+                saved.any { it.slot == prior.slot && it.counter == prior.counter } &&
+                    (prior.povTimeUs == null || prior.povTimeUs < asset.durationUs)
+            }
             if (uiState.value.selectedVideos.singleOrNull()?.id != asset.id) return@calibrationTask
             _uiState.update {
                 it.copy(replayProfile = profile, calibrationOpen = profile == null)
@@ -286,7 +335,12 @@ class AutoStudioViewModel(
             val profile = service.confirm(asset, timeUs, region, slot)
             if (profile != null) {
                 val saved = service.profiles()
-                _uiState.update { it.copy(replayProfile = profile.copy(povRegion = povRegion, povTimeUs = timeUs.takeIf { povRegion != null }), replayProfiles = saved, calibrationOpen = false) }
+                pendingScan = null
+                val confirmed = profile.copy(povRegion = povRegion, povTimeUs = timeUs.takeIf { povRegion != null })
+                savedStateHandle[KEY_CALIBRATED_ASSET] = asset.id
+                savedStateHandle[KEY_CALIBRATION] = Json.encodeToString(ReplayHudProfile.serializer(), confirmed)
+                _uiState.update { it.copy(scanReview = null, replayProfile = confirmed,
+                    replayProfiles = saved, calibrationOpen = false) }
                 if (uiState.value.step == 1) step(2)
             } else {
                 _uiState.update {
@@ -300,8 +354,11 @@ class AutoStudioViewModel(
         val service = calibration ?: return
         calibrationTask {
             service.reset()
+            pendingScan = null
+            savedStateHandle.remove<String>(KEY_CALIBRATION)
+            savedStateHandle.remove<String>(KEY_CALIBRATED_ASSET)
             _uiState.update {
-                it.copy(replayProfiles = emptyList(), replayProfile = null, calibrationOpen = true)
+                it.copy(replayProfiles = emptyList(), replayProfile = null, calibrationOpen = true, scanReview = null)
             }
         }
     }
@@ -320,7 +377,7 @@ class AutoStudioViewModel(
                 _uiState.update { it.copy(statusNotice = "Operation cancelled.") }
                 throw cancel
             } catch (e: Exception) {
-                _uiState.update { it.copy(statusNotice = e.message ?: "Unable to validate montage.", preview = null) }
+                _uiState.update { it.copy(statusNotice = e.message ?: "Unable to validate montage.") }
             } finally {
                 _uiState.update { it.copy(scanning = false, measured = null, scanMessage = null) }
             }
@@ -337,6 +394,10 @@ class AutoStudioViewModel(
             openCalibration()
             return
         }
+        if (pendingScan != null && state.scanReview != null) {
+            step(3)
+            return
+        }
         launchOperation("Preparing gameplay") {
             val draft = writes.withLock { saveInputs() }
             val progress: (String, Float) -> Unit = { name, n ->
@@ -344,17 +405,70 @@ class AutoStudioViewModel(
             }
             val scan = if (profile != null) analyzer.analyzeCalibrated(draft.id, video, profile, true, progress)
             else analyzer.analyze(draft.id, video, singlePlayerImmersive = true, adaptive = true, progress = progress)
-            _uiState.update { it.copy(scanMessage = "Planning and validating clips", measured = null) }
-            val doc = container.montageService.resolve(draft, scan)
-            buildMix(doc)
-            _uiState.update { it.copy(scanMessage = "Saving montage",
-                statusNotice = if (it.gemmaInstalled && doc.gemmaSelection == null)
-                    "GHOST used native creative editing (no valid E4B selection)." else null) }
-            check(repository.loadProjectDocument(doc.id) == draft) { "Draft changed during analysis." }
-            val saved = repository.commitProjectNow(doc).getOrThrow()
-            playhead = 0L
-            _uiState.update { it.copy(preview = saved, savedProjectId = saved.id) }
+            val queue = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { ScanReview.inspect(scan) }
+            if (queue.reviewable.isNotEmpty() || queue.conflicts.isNotEmpty() || queue.ready.isEmpty()) {
+                pendingScan = scan
+                _uiState.update { it.copy(scanReview = AutoScanReview(
+                    queue.ready.size, queue.reviewable, queue.conflicts, queue.transientConflicts)) }
+            } else {
+                // Also keep the completed scan for retry if mix preparation or saving fails.
+                pendingScan = scan
+                _uiState.update { it.copy(scanReview = AutoScanReview(queue.ready.size, emptyList(),
+                    emptyList(), queue.transientConflicts)) }
+                finishMontage(draft, scan, ScanReviewDecision())
+            }
         }
+    }
+
+    fun toggleCandidate(id: String) {
+        _uiState.update { state ->
+            val queue = state.scanReview ?: return@update state
+            if (state.scanning || queue.reviewable.none { it.id == id }) return@update state
+            state.copy(scanReview = queue.copy(confirmed =
+                if (id in queue.confirmed) queue.confirmed - id else queue.confirmed + id))
+        }
+    }
+
+    fun candidateSource(event: CounterChange): ProjectDocument? {
+        val state = uiState.value
+        val scan = pendingScan ?: return null
+        val asset = state.selectedVideos.singleOrNull() ?: return null
+        val queue = state.scanReview ?: return null
+        if (event !in queue.reviewable && event !in queue.conflicts) return null
+        return ReviewSegment.source(
+            ProjectDocument(id = state.draftProjectId, name = asset.displayName, assets = listOf(asset),
+                exportSettings = state.exportSettings),
+            asset.id, scan.durationUs, event, scan.ownedPovRanges)
+    }
+
+    fun buildReviewedMontage() {
+        val queue = uiState.value.scanReview?.takeIf { it.canBuild } ?: return
+        val scan = pendingScan ?: return
+        launchOperation("Planning and validating clips") {
+            finishMontage(writes.withLock { saveInputs() }, scan, ScanReviewDecision(queue.confirmed.sorted()))
+        }
+    }
+
+    fun recalibrateAndRescan() {
+        pendingScan = null
+        _uiState.update { it.copy(scanReview = null, statusNotice = null) }
+        releasePreview()
+        step(1)
+        openCalibration()
+    }
+
+    private suspend fun finishMontage(draft: ProjectDocument, scan: ReplayEvidence, decision: ScanReviewDecision) {
+        _uiState.update { it.copy(scanMessage = "Planning and validating clips", measured = null) }
+        val doc = container.montageService.resolve(draft, scan, review = decision)
+        buildMix(doc)
+        _uiState.update { it.copy(scanMessage = "Saving montage") }
+        check(repository.loadProjectDocument(doc.id) == draft) { "Draft changed during analysis." }
+        val saved = repository.commitProjectNow(doc).getOrThrow()
+        playhead = 0L
+        pendingScan = null
+        _uiState.update { it.copy(preview = saved, savedProjectId = saved.id, scanReview = null, hasSavedMontage = true,
+            statusNotice = if (it.gemmaInstalled && doc.gemmaSelection == null)
+                "GHOST used native creative editing." else null) }
     }
 
     // Reload and check the immutable preview before Pro handoff or export. Never rebuild clips here.
@@ -386,9 +500,10 @@ class AutoStudioViewModel(
             _uiState.update { it.copy(isImporting = true, importError = null) }
             try {
                 val asset = container.mediaImportManager.importMediaUri(state.draftProjectId, uri, kind).getOrThrow()
+                if (kind == MediaAssetKind.VIDEO) pendingScan = null
                 _uiState.update {
                     if (kind == MediaAssetKind.VIDEO) it.copy(selectedVideos = listOf(asset), replayProfile = null,
-                        calibrationMessage = null, calibrationOpen = false)
+                        calibrationMessage = null, calibrationOpen = false, scanReview = null)
                     else it.copy(selectedMusic = asset)
                 }
                 writes.withLock { saveInputs() }
@@ -429,7 +544,8 @@ class AutoStudioViewModel(
 
     fun clearAllVideos() {
         if (uiState.value.isImporting || uiState.value.calibrating) return
-        _uiState.update { it.copy(selectedVideos = emptyList(), importError = null,
+        pendingScan = null
+        _uiState.update { it.copy(selectedVideos = emptyList(), importError = null, scanReview = null,
             replayProfile = null, calibrationOpen = false, calibrationMessage = null) }
         persist()
     }
@@ -459,7 +575,7 @@ class AutoStudioViewModel(
             createdAtMs = old?.createdAtMs ?: System.currentTimeMillis(), revision = (old?.revision ?: 0L) + 1L,
             aspectRatio = s.exportSettings.aspectRatio, assets = s.selectedVideos + listOfNotNull(s.selectedMusic),
             autoConfig = AutoStudioConfig(targetDurationUs = 0, musicAssetId = s.selectedMusic?.id,
-                musicLabel = s.selectedMusic?.displayName ?: "No Music"), exportSettings = s.exportSettings,
+                musicLabel = s.selectedMusic?.displayName ?: "No Music", mode = s.mode), exportSettings = s.exportSettings,
             thumbnailPath = old?.thumbnailPath ?: s.selectedVideos.firstOrNull()?.let {
                 container.mediaImportManager.saveProjectCoverThumbnail(s.draftProjectId, it)
             }

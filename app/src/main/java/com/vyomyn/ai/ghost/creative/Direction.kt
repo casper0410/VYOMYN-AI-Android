@@ -1,5 +1,6 @@
 package com.vyomyn.ai.ghost.creative
 
+import com.vyomyn.ai.domain.model.AutoMontageMode
 import com.vyomyn.ai.domain.model.ProjectDocument
 import com.vyomyn.ai.ghost.api.ownedAt
 import com.vyomyn.ai.ghost.edit.EditNet
@@ -14,7 +15,11 @@ internal object Direction {
     fun width(j: Int) = round(27*cos(j*PI/6).pow(2)).toInt() or 1
     data class Join(val us: Long,val before: Long,val after: Long)
     data class Accent(val us: Long,val start: Long,val end: Long,val kind: String,val strength: Float)
-    data class Plan(val joins: List<Join>,val accents: List<Accent>)
+    data class Pulse(val impactUs: Long, val endUs: Long, val zoomStartUs: Long, val strength: Float)
+    data class Plan(val joins: List<Join>,val accents: List<Accent>, val pulses: List<Pulse> = emptyList(),
+                    val scopeJoins: Set<Long> = emptySet()) {
+        fun bakesVisuals() = joins.isNotEmpty() || accents.isNotEmpty() || pulses.isNotEmpty()
+    }
 
     fun plan(doc: ProjectDocument, beats: List<BeatSync.Cue> = emptyList()): Plan {
         val edl = requireNotNull(doc.montagePlan)
@@ -22,7 +27,10 @@ internal object Direction {
         val byId = edl.candidates.associateBy { it.id }
         val guards = mutableListOf<LongRange>()
         val actions = mutableListOf<Long>()
-        val impacts = doc.sniperSync?.takeIf { it.version == 2 }?.impacts.orEmpty().associateBy { it.eventId }
+        val pulses = mutableListOf<Pulse>()
+        val sniper = doc.autoConfig.mode == AutoMontageMode.SNIPER
+        val impacts = (doc.sniperSync?.takeIf { it.version == 2 }?.impacts ?: doc.sniperVisualImpacts)
+            .associateBy { it.eventId }
         for ((i,span) in edl.spans.withIndex()) {
             val offset = doc.videoClips[i].timelineStartUs*6-span.start
             for (id in span.eventIds) {
@@ -35,6 +43,31 @@ internal object Direction {
             }
         }
         fun clear(a: Long,b: Long) = guards.none { it.first <= b && it.last >= a }
+        if (sniper) {
+            val beatAligned = doc.sniperSync?.alignments.orEmpty()
+                .filter { it.cueKind in setOf("drop", "strong") }.map { it.eventId }.toSet()
+            for ((i, span) in edl.spans.withIndex()) {
+                val clip = doc.videoClips[i]
+                val offset = clip.timelineStartUs * 6 - span.start
+                for (id in span.eventIds) {
+                    val impact = impacts[id] ?: continue
+                    val event = byId.getValue(id)
+                    if (event.reviewRequired) continue
+                    val t = (offset + impact.sourceTick) / 6
+                    // Leave room between accents and before the next clip. Keep the
+                    // protected action legible with a peripheral cue and no zoom.
+                    if (t - (pulses.lastOrNull()?.impactUs ?: -2_000_000) < 1_400_000 ||
+                        clip.timelineEndUs - t < 220_000) continue
+                    val zoomStart = maxOf(t + 90_000, (offset + event.protectEndExclusiveTick + 5) / 6)
+                    val zoomEnd = zoomStart + 170_000
+                    val useZoom = zoomStart - t <= 420_000 && zoomEnd < clip.timelineEndUs &&
+                        clear(zoomStart * 6, zoomEnd * 6)
+                    pulses += Pulse(t, if (useZoom) zoomEnd else t + 125_000,
+                        if (useZoom) zoomStart else Long.MAX_VALUE, if (id in beatAligned) 1f else .72f)
+                }
+            }
+        }
+
         val joins = doc.videoClips.zipWithNext().mapNotNull { (a,b) ->
             val t = b.timelineStartUs*6
             val owned = edl.ownedPovRanges
@@ -66,9 +99,16 @@ internal object Direction {
         }
         val selection = doc.gemmaSelection?.takeIf { doc.sniperSync?.version != 1 &&
             it.revision == doc.revision && it.evidenceSha256 == edl.evidenceSha256 }
-        return Plan(
-            if (selection == null) joins else joins.filter { it.us in selection.joins },
-            effects.sortedBy { it.us }.filter { selection == null || GemmaAccentKey(it.us, it.kind) in selection.accents }
-        )
+        val selectedJoins = if (selection == null) joins else joins.filter { it.us in selection.joins }
+        val scopeJoins = if (!sniper) emptySet() else selectedJoins.take(64).filter { join ->
+            pulses.any { abs(join.us - it.impactUs) in 650_000..1_800_000 }
+        }.fold(mutableSetOf<Long>()) { result, join ->
+            if (result.lastOrNull()?.let { join.us - it >= 3_000_000 } != false) result.add(join.us)
+            result
+        }
+        return Plan(selectedJoins,
+            effects.sortedBy { it.us }.filter { selection == null || GemmaAccentKey(it.us, it.kind) in selection.accents },
+            pulses, scopeJoins)
+
     }
 }

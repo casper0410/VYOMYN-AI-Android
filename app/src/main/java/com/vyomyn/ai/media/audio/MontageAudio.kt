@@ -7,6 +7,7 @@ import com.vyomyn.ai.ghost.edit.EditNet
 import com.vyomyn.ai.ghost.edit.MontagePlan
 import java.io.File
 import java.security.MessageDigest
+import com.vyomyn.ai.ghost.sniper.SniperMotion
 import com.vyomyn.ai.ghost.sniper.SniperRequest
 import com.vyomyn.ai.ghost.sniper.SniperSync
 import com.vyomyn.ai.ghost.sniper.SniperSyncPlan
@@ -219,11 +220,18 @@ internal object MontageAudio {
                 music
             }
             val creative = Direction.plan(doc,beats)
-            val visuals = if (creative.joins.isNotEmpty() || creative.accents.isNotEmpty())
+            val visuals = if (creative.bakesVisuals())
                 CreativeFrames.prepare(context,doc,creative,::guard) else null
             if (visuals != null) effect(GhostEffect(visuals))
+            val ramps = SniperMotion.ramps(doc).values.toList()
+            val sourceFrame: ((Int) -> Double)? = if (ramps.isEmpty()) null else { i ->
+                val t = i * (1_000_000.0 / StreamingPcm.RATE)
+                val index = ramps.binarySearchBy(t.toLong()) { it.outputStartUs }.let { if (it < 0) -it - 2 else it }
+                val source = ramps.getOrNull(index)?.sourceTime(t) ?: t
+                if (source == t) i.toDouble() else source * (StreamingPcm.RATE / 1_000_000.0)
+            }
             StreamingPcm.render(output,doc.totalDurationUs,::guard) { bus ->
-                (if (video.hasAudio) StereoBus(game,frames) else null).use { gameplay ->
+                (if (video.hasAudio) StereoBus(game,frames,sourceFrame) else null).use { gameplay ->
                     arranged?.let { StereoBus(it,frames) }.use { music ->
                         GhostMix.render(gameplay,music,frames,safeCuts,::guard,bus::append,joins.keys)
                     }
@@ -231,7 +239,11 @@ internal object MontageAudio {
             }
             // Fail closed on a different mix or creative decision for the same revision.
             val sha = java.security.MessageDigest.getInstance("SHA-256")
-            sha.update(creative.toString().toByteArray())
+            val visualRevision = doc.sniperVisualImpacts.isNotEmpty()
+            val visualFingerprint = if (visualRevision) creative.toString()
+                else "Plan(joins=${creative.joins}, accents=${creative.accents})"
+            sha.update(visualFingerprint.toByteArray())
+            if (visualRevision) sha.update(ramps.toString().toByteArray())
             if (sniper != null) sha.update(sniper.toString().toByteArray())
             doc.sniperMusicPeaks?.let { sha.update(it.toString().toByteArray()) }
             sha.update(visuals?.sides.toString().toByteArray())
@@ -246,6 +258,7 @@ internal object MontageAudio {
             }
             val fingerprint = sha.digest().joinToString("") { "%02x".format(it) }
             val key = legacyKey + when {
+                visualRevision -> "/sniper-visual-v1"
                 sniper != null -> "/sniper-v1"
                 experimentalNormal -> "/small0-v1"
                 else -> ""

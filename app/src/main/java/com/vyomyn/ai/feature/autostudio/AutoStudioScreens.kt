@@ -59,6 +59,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -91,7 +93,10 @@ import com.vyomyn.ai.core.designsystem.ObsidianPrimaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianScreenBackground
 import com.vyomyn.ai.core.designsystem.ObsidianSecondaryButton
 import com.vyomyn.ai.core.designsystem.ObsidianTopBar
+import com.vyomyn.ai.domain.model.AutoMontageMode
+import com.vyomyn.ai.domain.model.ProjectDocument
 import com.vyomyn.ai.domain.model.ExportResolution
+import com.vyomyn.ai.ghost.api.CounterChange
 import com.vyomyn.ai.ghost.api.GhostAvailabilityState
 import com.vyomyn.ai.media.export.ExportOutputValidator
 import com.vyomyn.ai.processing.jobs.ActiveExportUiState
@@ -317,6 +322,7 @@ fun AutoStudioWorkflowScreen(
                     onClearMusic = viewModel::clearMusic,
                     onPickGemma = { gemmaPicker.launch(arrayOf("*/*")) },
                     onSelectOutput = viewModel::setExportOutput,
+                    onSelectMode = viewModel::selectMode,
                     onNext = if (viewModel.canAnalyzeReplay) viewModel::analyze else onOpenGhostManagement,
                     enabled = viewModel.canAnalyzeReplay,
                     modifier = Modifier.weight(1f)
@@ -327,6 +333,7 @@ fun AutoStudioWorkflowScreen(
                     exportState = activeExport,
                     onCancel = viewModel::cancelExport,
                     onRetry = launchExportWithGuards,
+                    onReturnPreview = { viewModel.usePlan {} },
                     onOpenProjects = onOpenProjects,
                     onOpenInPro = { state.savedProjectId?.let(onOpenInProStudio) },
                     modifier = Modifier.weight(1f)
@@ -447,6 +454,7 @@ private fun AutoStepConfigure(
     onClearMusic: () -> Unit,
     onPickGemma: () -> Unit,
     onSelectOutput: (ExportResolution, Int) -> Unit,
+    onSelectMode: (AutoMontageMode) -> Unit,
     onNext: () -> Unit,
     enabled: Boolean,
     modifier: Modifier = Modifier
@@ -463,6 +471,7 @@ private fun AutoStepConfigure(
         if (state.isImporting) CircularProgressIndicator(color = ObsidianColors.OrangeCore)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(vertical = 12.dp)) {
+            item { AutoMontageModePicker(state.mode, onSelectMode) }
             item {
                 ObsidianCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -531,7 +540,11 @@ private fun AutoStepConfigure(
         }
 
         ObsidianPrimaryButton(
-            text = if (enabled) "Analyze single-player replay" else "Check GHOST Engine",
+            text = when {
+                !enabled -> "Check GHOST Engine"
+                state.scanReview != null -> "Return to montage review"
+                else -> "Create montage"
+            },
             enabled = !state.isImporting,
             onClick = onNext,
             testTag = "auto_step2_next",
@@ -542,6 +555,23 @@ private fun AutoStepConfigure(
                 Icon(Icons.AutoMirrored.Outlined.ArrowForward, contentDescription = null, tint = ObsidianColors.TextPrimary)
             }
         )
+    }
+}
+
+@Composable
+internal fun AutoMontageModePicker(mode: AutoMontageMode, onSelect: (AutoMontageMode) -> Unit) {
+    ObsidianCard(Modifier.fillMaxWidth()) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Montage mode", style = MaterialTheme.typography.titleMedium)
+            AutoMontageMode.entries.forEach { option ->
+                ObsidianFilterPill(option.label, mode == option, { onSelect(option) }, Modifier.fillMaxWidth())
+            }
+            Text(
+                if (mode == AutoMontageMode.SNIPER) "Uses verified shot impacts for sniper edits. Add music to sync those shots to beats."
+                else "Builds a general highlight montage with GHOST creative editing.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
     }
 }
 
@@ -583,81 +613,37 @@ private fun MontageReview(
         }
         state.statusNotice?.let { Text(it, color = ObsidianColors.StatusWarning) }
         if (doc == null) {
-            Text("No validated preview", style = MaterialTheme.typography.titleMedium)
-            ObsidianSecondaryButton("Back to inputs", vm::next, Modifier.fillMaxWidth())
-            ObsidianSecondaryButton("Projects", projects, Modifier.fillMaxWidth())
+            val queue = state.scanReview
+            if (queue != null) PendingScanReview(queue, vm)
+            else {
+                Text("Montage preview is unavailable", style = MaterialTheme.typography.titleMedium)
+                if (state.selectedVideos.isNotEmpty() && !state.hasSavedMontage)
+                    ObsidianPrimaryButton("Retry analysis", vm::analyze, Modifier.fillMaxWidth())
+            }
+            if (!state.hasSavedMontage) {
+                if (vm.canCalibrateReplay && (queue == null || !queue.canBuild))
+                    ObsidianSecondaryButton("Recalibrate gameplay", vm::recalibrateAndRescan, Modifier.fillMaxWidth())
+                ObsidianSecondaryButton("Back to music and output", vm::changeInputs, Modifier.fillMaxWidth())
+            }
+            if (queue == null) {
+                state.savedProjectId?.takeIf { state.hasSavedMontage }?.let { id ->
+                    ObsidianSecondaryButton("Retry saved preview", { vm.usePlan {} }, Modifier.fillMaxWidth())
+                    ObsidianSecondaryButton("Open project in Pro Studio", { pro(id) }, Modifier.fillMaxWidth())
+                }
+                ObsidianSecondaryButton("Projects", projects, Modifier.fillMaxWidth())
+            }
             return@Column
         }
         val plan = requireNotNull(doc.montagePlan)
-        val flagged = remember(plan) { plan.candidates.filter { it.reviewRequired } }
+        val flagged = remember(plan) { plan.candidates.filter { it.reviewRequired && plan.scanReview == null } }
         var reviewIndex by remember(doc) { mutableStateOf(-1) }
         val candidate = flagged.getOrNull(reviewIndex)
         val playback = remember(doc, candidate) {
             candidate?.let { com.vyomyn.ai.ghost.edit.ReviewSegment.source(doc,it) } ?: doc
         }
-        val controller = vm.previewController
-        val events by controller.events.collectAsStateWithLifecycle()
-        val global by vm.globalActiveExport.collectAsStateWithLifecycle()
-        var visible by remember { mutableStateOf(false) }
-        var full by remember { mutableStateOf(false) }
-        var attached by remember { mutableStateOf(false) }
-        var position by remember(doc) { mutableStateOf(0L) }
-        var scrub by remember { mutableStateOf<Float?>(null) }
-        fun selectReview(index: Int) {
-            attached = false
-            scrub = null
-            position = 0L
-            reviewIndex = index
-        }
-        BackHandler(enabled = candidate != null && !full) { selectReview(-1) }
-        LifecycleStartEffect(playback) {
-            vm.reviewSegment(playback.takeIf { candidate != null })
-            visible = true
-            onStopOrDispose { visible = false; attached = false; vm.releasePreview() }
-        }
-        LaunchedEffect(visible, global?.jobId, playback) {
-            if (!visible || global != null) {
-                attached = false
-                return@LaunchedEffect
-            }
-            while (true) {
-                attached = vm.preparePreview(doc)
-                if (attached) {
-                    position = controller.currentTimelinePositionUs(playback)
-                }
-                delay(if (attached) 120 else 600)
-            }
-        }
-        val player: @Composable () -> Unit = {
-            Column(Modifier.fillMaxWidth().background(Color.Black)) {
-                if (attached && visible && global == null && controller.player != null) {
-                    AndroidView(factory = { PlayerView(it).apply { useController = false } },
-                        update = { it.player = controller.player },
-                        onRelease = { it.player = null },
-                        modifier = if (full) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
-                } else Text("Waiting for playback resources", Modifier.padding(12.dp))
-                Slider(value = scrub ?: (position.toFloat() / playback.totalDurationUs).coerceIn(0f, 1f),
-                    onValueChange = { scrub = it }, onValueChangeFinished = {
-                        scrub?.let { controller.seekToTimelineUs((it * playback.totalDurationUs).toLong(), playback) }
-                        scrub = null
-                    }, colors = SliderDefaults.colors(thumbColor = ObsidianColors.OrangeCore,
-                        activeTrackColor = ObsidianColors.OrangeCore))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { controller.togglePlayPause() }, enabled = attached) {
-                        Text(if (events.isPlaying) "Pause" else "Play")
-                    }
-                    Text("${FormatUtils.formatDurationUs(position)} / ${FormatUtils.formatDurationUs(playback.totalDurationUs)}",
-                        style = MaterialTheme.typography.labelMedium)
-                    TextButton(onClick = { full = !full }) { Text(if (full) "Exit" else "Full screen") }
-                }
-            }
-        }
-        if (full) Dialog(onDismissRequest = { full = false },
-            properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Box(Modifier.fillMaxSize().background(Color.Black)) { player() }
-        } else player()
-        events.errorMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
+        fun selectReview(index: Int) { reviewIndex = index }
+        BackHandler(enabled = candidate != null) { selectReview(-1) }
+        key(playback) { AutoPlayback(doc, playback, candidate != null, vm) }
         if (candidate != null) {
             val prefs = androidx.compose.ui.platform.LocalContext.current.getSharedPreferences(
                 "ghost_candidate_reviews",android.content.Context.MODE_PRIVATE)
@@ -683,15 +669,144 @@ private fun MontageReview(
             TextButton(onClick = { selectReview(-1) }) { Text("Back to montage") }
             return@Column
         }
+        Text(doc.autoConfig.mode.label, style = MaterialTheme.typography.titleMedium)
+        if (doc.autoConfig.mode == AutoMontageMode.SNIPER) {
+            val syncCount = doc.sniperSync?.alignments?.count { it.cueTick != null } ?: 0
+            Text(if (syncCount > 0) "$syncCount shot-to-beat alignments" else
+                "No qualified shot-to-beat alignment for this montage.", style = MaterialTheme.typography.bodySmall)
+        }
         Text("${doc.videoClips.size} clips · ${plan.candidates.size} candidates",style = MaterialTheme.typography.titleMedium)
         TextButton(enabled = flagged.isNotEmpty(),onClick = { selectReview(0) }) {
             Text("${flagged.size} flagged · Review source")
         }
-        Text("Review only · All candidate brackets retained", color = ObsidianColors.TextSecondary)
+        Text(if (plan.scanReview == null) "All candidate brackets retained" else
+            "Supported and user-confirmed anchors retained", color = ObsidianColors.TextSecondary)
         ObsidianPrimaryButton("Export Montage", export, Modifier.fillMaxWidth())
         ObsidianSecondaryButton("Edit in Pro Studio", { vm.usePlan { pro(it.id) } }, Modifier.fillMaxWidth())
         Spacer(Modifier.height(10.dp))
     }
+}
+
+@Composable
+private fun AutoPlayback(doc: ProjectDocument, playback: ProjectDocument, audition: Boolean, vm: AutoStudioViewModel) {
+        val controller = vm.previewController
+        val events by controller.events.collectAsStateWithLifecycle()
+        val global by vm.globalActiveExport.collectAsStateWithLifecycle()
+        var visible by remember { mutableStateOf(false) }
+        var full by remember { mutableStateOf(false) }
+        var attached by remember { mutableStateOf(false) }
+        var position by remember(doc) { mutableStateOf(0L) }
+        var scrub by remember { mutableStateOf<Float?>(null) }
+        LifecycleStartEffect(playback) {
+            vm.reviewSegment(playback.takeIf { audition })
+            visible = true
+            onStopOrDispose { visible = false; attached = false; vm.releasePreview() }
+        }
+        LaunchedEffect(visible, global?.jobId, playback) {
+            if (!visible || global != null) {
+                attached = false
+                return@LaunchedEffect
+            }
+            while (true) {
+                attached = vm.preparePreview(doc)
+                if (attached) {
+                    position = controller.currentTimelinePositionUs(playback)
+                }
+                delay(if (attached) 120 else 600)
+            }
+        }
+        val player: @Composable () -> Unit = {
+            Column(Modifier.fillMaxWidth().background(Color.Black)) {
+                if (attached && visible && global == null && controller.player != null) {
+                    AndroidView(factory = { PlayerView(it).apply { useController = false } },
+                        update = { it.player = controller.player },
+                        onRelease = { it.player = null },
+                        modifier = if (full) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
+                } else Text("Waiting for playback resources", Modifier.padding(12.dp))
+                Slider(enabled = attached, value = scrub ?: (position.toFloat() / playback.totalDurationUs).coerceIn(0f, 1f),
+                    onValueChange = { scrub = it }, onValueChangeFinished = {
+                        scrub?.let { controller.seekToTimelineUs((it * playback.totalDurationUs).toLong(), playback) }
+                        scrub = null
+                    }, colors = SliderDefaults.colors(thumbColor = ObsidianColors.OrangeCore,
+                        activeTrackColor = ObsidianColors.OrangeCore))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { controller.togglePlayPause() }, enabled = attached) {
+                        Text(if (events.isPlaying) "Pause" else "Play")
+                    }
+                    Text("${FormatUtils.formatDurationUs(position)} / ${FormatUtils.formatDurationUs(playback.totalDurationUs)}",
+                        style = MaterialTheme.typography.labelMedium)
+                    TextButton(onClick = { full = !full }) { Text(if (full) "Exit" else "Full screen") }
+                }
+            }
+        }
+        BackHandler(enabled = full) { full = false }
+        if (full) Dialog(onDismissRequest = { full = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Box(Modifier.fillMaxSize().background(Color.Black)) { player() }
+        } else player()
+        events.errorMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
+}
+
+@Composable
+internal fun ScanReviewActions(queue: AutoScanReview, onCreate: () -> Unit) {
+    Text("${queue.readyCount} supported highlights · ${queue.confirmed.size} confirmed by you")
+    if (queue.reviewable.isNotEmpty() || queue.conflicts.isNotEmpty()) {
+        Text("Only supported highlights and the events you confirm will be used as montage anchors.",
+            style = MaterialTheme.typography.bodySmall)
+    }
+    if (!queue.canBuild) {
+        Text(if (queue.reviewable.isEmpty())
+            "No supported highlights. Check the counter and, for SnD, the player name in calibration."
+        else "Review and confirm at least one event to create a montage.", color = ObsidianColors.StatusWarning)
+    } else {
+        ObsidianPrimaryButton("Build montage", onCreate, Modifier.fillMaxWidth(), testTag = "auto_build_reviewed")
+    }
+}
+
+@Composable
+private fun PendingScanReview(queue: AutoScanReview, vm: AutoStudioViewModel) {
+    val events = remember(queue.reviewable, queue.conflicts) {
+        (queue.reviewable + queue.conflicts).sortedBy { it.firstChangedTick }
+    }
+    var index by remember(events) { mutableIntStateOf(-1) }
+    val event = events.getOrNull(index)
+    BackHandler(enabled = event != null) { index = -1 }
+    Text(if (events.isEmpty()) "Gameplay scan complete" else "Review scanner events",
+        style = MaterialTheme.typography.titleMedium)
+    if (queue.dismissedReadChanges > 0)
+        Text("${queue.dismissedReadChanges} brief counter changes returned to their original value and were excluded.")
+    if (event == null && events.isNotEmpty()) {
+        ObsidianSecondaryButton("Review ${events.size} events", { index = 0 }, Modifier.fillMaxWidth())
+    } else if (event != null) {
+        val segment = remember(event) { vm.candidateSource(event) }
+        Text("Event ${index + 1} of ${events.size} · Source ${FormatUtils.formatDurationUs(event.firstChangedTick / 6)}")
+        Text("Counter ${event.before} → ${event.after} · ${event.supportFrames} supporting reads")
+        Text(reviewReason(event))
+        if (segment != null) key(segment) { AutoPlayback(segment, segment, true, vm) }
+        if (event in queue.reviewable) {
+            val confirmed = event.id in queue.confirmed
+            Text(if (confirmed) "Confirmed by you" else "Uncertain · excluded as an anchor",
+                style = MaterialTheme.typography.bodySmall)
+            ObsidianSecondaryButton(if (confirmed) "Undo confirmation" else "Confirm visible highlight",
+                { vm.toggleCandidate(event.id) }, Modifier.fillMaxWidth())
+        } else Text("Scanner conflict · excluded as an anchor", color = ObsidianColors.StatusWarning)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            TextButton(onClick = { index-- }, enabled = index > 0) { Text("Previous") }
+            TextButton(onClick = { index = -1 }) { Text("Done") }
+            TextButton(onClick = { index++ }, enabled = index < events.lastIndex) { Text("Next") }
+        }
+    }
+    ScanReviewActions(queue, vm::buildReviewedMontage)
+}
+
+private fun reviewReason(candidate: CounterChange): String = when (candidate.status) {
+    "adaptive_recovery_review" -> "Recovered by dense sampling. Check the footage around the change."
+    "gap_review" -> "A gap separates the counter observations."
+    "multi_kill_review" -> "The counter increased by multiple steps."
+    "counter_reversal" -> "The counter decreased."
+    "counter_conflict_review" -> "The supporting interval overlaps a conflicting read."
+    else -> "Dense reads disagree with the expected one-step counter change."
 }
 
 @Composable
@@ -700,6 +815,7 @@ private fun AutoStepExport(
     exportState: ActiveExportUiState,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
+    onReturnPreview: () -> Unit,
     onOpenProjects: () -> Unit,
     onOpenInPro: () -> Unit,
     modifier: Modifier = Modifier
@@ -853,6 +969,7 @@ private fun AutoStepExport(
                 textAlign = TextAlign.Center
             )
             Spacer(modifier = Modifier.weight(1f))
+            ObsidianSecondaryButton("Back to preview", onReturnPreview, Modifier.fillMaxWidth())
             ObsidianPrimaryButton(
                 text = "Retry Export",
                 onClick = onRetry,

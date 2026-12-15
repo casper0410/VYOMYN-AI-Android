@@ -7,11 +7,21 @@ import java.nio.ByteOrder
 import kotlin.math.*
 
 /** Two pages prevent a sliding window straddling a page boundary from thrashing. */
-internal class StereoBus(file: File, val frames: Int) : AutoCloseable {
+internal class StereoBus(file: File, val frames: Int,
+                         private val sourceFrame: ((Int) -> Double)? = null) : AutoCloseable {
     private val input = RandomAccessFile(file, "r")
     private val pages = Array(2) { ByteBuffer.allocate(8192*8).order(ByteOrder.LITTLE_ENDIAN) }
     private val ids = intArrayOf(-1,-1)
     fun at(i: Int, channel: Int): Double {
+        if (i !in 0 until frames) return 0.0
+        val source = sourceFrame?.invoke(i) ?: return sample(i, channel)
+        val lo = source.toInt()
+        val fraction = source - lo
+        val left = sample(lo, channel)
+        return if (fraction == 0.0) left else left + (sample(lo + 1, channel) - left) * fraction
+    }
+
+    private fun sample(i: Int, channel: Int): Double {
         if (i !in 0 until frames) return 0.0
         val page = i ushr 13
         val k = page and 1

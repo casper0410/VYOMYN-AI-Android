@@ -33,15 +33,20 @@ private class Program(val frames: CreativeFrames) : BaseGlShaderProgram(false,1)
         uniform float radius;
         uniform float weight;
         uniform float art;
+        uniform float zoom;
+        uniform float impact;
+        uniform float scope;
+        uniform float aspect;
         varying vec2 uv;
         vec2 reflectEdge(vec2 p){return 1.-abs(1.-abs(p));}
         void main(){
-            vec4 v=texture2D(video,uv);
+            vec2 picture=.5+(uv-.5)/(1.+zoom);
+            vec4 v=texture2D(video,picture);
             if(radius>0.){
                 for(int i=1;i<=13;i++){
                     if(float(i)>radius)break;
                     vec2 d=vec2(float(i)/1600.,0.);
-                    v+=texture2D(video,reflectEdge(uv+d))+texture2D(video,reflectEdge(uv-d));
+                    v+=texture2D(video,reflectEdge(picture+d))+texture2D(video,reflectEdge(picture-d));
                 }
                 v/=1.+2.*radius;
             }
@@ -55,6 +60,16 @@ private class Program(val frames: CreativeFrames) : BaseGlShaderProgram(false,1)
             if(art>0.){
                 vec4 a=texture2D(graphics,p);
                 v=a+v*(1.-a.a);
+            }
+            vec2 c=(uv-.5)*vec2(aspect,1.);
+            float dist=length(c);
+            if(impact>0.){
+                float edge=smoothstep(.27,.62,dist);
+                v.rgb=mix(v.rgb,vec3(.96,.68,.32),impact*edge*.10);
+            }
+            if(scope>0.){
+                float aperture=1.-scope*.40;
+                v.rgb *= 1.-.48*scope*smoothstep(aperture-.11,aperture+.02,dist);
             }
             gl_FragColor=v;
         }
@@ -75,7 +90,11 @@ private class Program(val frames: CreativeFrames) : BaseGlShaderProgram(false,1)
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D,0,art,0)
         }
     }
-    override fun configure(inputWidth: Int,inputHeight: Int) = Size(inputWidth,inputHeight)
+    private var aspect = 1f
+    override fun configure(inputWidth: Int,inputHeight: Int): Size {
+        aspect = inputWidth.toFloat() / inputHeight
+        return Size(inputWidth, inputHeight)
+    }
     private fun drawArt(q: Direction.Accent,t: Long) {
         art.eraseColor(Color.TRANSPARENT)
         val j = (t-q.us)*.00006
@@ -163,6 +182,17 @@ private class Program(val frames: CreativeFrames) : BaseGlShaderProgram(false,1)
         shader.setFloatUniform("radius",radius.toFloat())
         shader.setFloatUniform("weight",weight)
         shader.setFloatUniform("art",if(overlay) 1f else 0f)
+        val pulse = frames.plan.pulses.lastOrNull { t >= it.impactUs }?.takeIf { t < it.endUs }
+        val impact = pulse?.let { (1f - (t - it.impactUs) / 110_000f).coerceIn(0f, 1f) * it.strength } ?: 0f
+        val zoom = pulse?.takeIf { t >= it.zoomStartUs }?.let {
+            sin(PI * (t - it.zoomStartUs) / (it.endUs - it.zoomStartUs)).pow(2).toFloat() * .045f
+        } ?: 0f
+        val scope = if (join != null && join.us in frames.plan.scopeJoins)
+            (1f - abs(t - join.us) / 51_000f).coerceIn(0f, 1f) else 0f
+        shader.setFloatUniform("impact",impact)
+        shader.setFloatUniform("zoom",zoom)
+        shader.setFloatUniform("scope",scope)
+        shader.setFloatUniform("aspect",aspect)
         shader.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP,0,4)
         GlUtil.checkGlError()

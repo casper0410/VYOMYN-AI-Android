@@ -84,7 +84,7 @@ internal class MontageService(
 
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun resolve(doc: ProjectDocument, fresh: ReplayEvidence? = null,
-                        sniper: SniperRequest? = null): ProjectDocument =
+                        sniper: SniperRequest? = null, review: ScanReviewDecision? = null): ProjectDocument =
         withContext(Dispatchers.IO) {
             check(!policy.exportPending && policy.mediaStage.tryLock()) { "Wait for media processing to finish." }
             try {
@@ -119,7 +119,8 @@ internal class MontageService(
                 val evidence = fresh ?: file.inputStream().buffered().use { Json.decodeFromStream<ReplayEvidence>(it) }
                 verifyReplay(evidence)
                 val plan = EditNet.fromScan(video.id, source, evidenceHash, evidence,
-                    if (fresh == null) doc.revision else doc.revision + 1, ::checkpoint)
+                    if (fresh == null) doc.revision else doc.revision + 1,
+                    if (fresh == null) saved?.scanReview else review ?: ScanReviewDecision(), ::checkpoint)
                 checkpoint()
                 fun presentationTicks() = LongArray(evidence.framePtsUs.size + 1) { index ->
                     evidence.framePtsUs.getOrElse(index) { evidence.durationUs } * 6L
@@ -148,9 +149,9 @@ internal class MontageService(
                         return montage.copy(gemmaSelection = selection)
                     }
                     val original = EditNet.assemble(doc, baseline)
-                    val automaticEligible = video.hasAudio && original.audioClips.isNotEmpty() &&
-                        !policy.policy.value.lowMemoryPressure
-                    if (sniper == null && !automaticEligible) return@withContext direct(original)
+                    val automaticEligible = video.hasAudio && !policy.policy.value.lowMemoryPressure
+                    if (sniper == null && (doc.autoConfig.mode != AutoMontageMode.SNIPER || !automaticEligible))
+                        return@withContext direct(original)
                     val pts = presentationTicks()
                     val requested = sniper ?: SniperRequest(source, evidenceHash)
                     SniperSync.validateRequest(baseline, pts, requested)
@@ -162,6 +163,8 @@ internal class MontageService(
                         requested.copy(impacts = automatic)
                     } else requested
                     if (sniper == null && request.impacts.isEmpty()) return@withContext direct(original)
+                    val visual = original.copy(sniperVisualImpacts = request.impacts)
+                    if (sniper == null && original.audioClips.isEmpty()) return@withContext direct(visual)
                     val decision = try {
                         MontageAudio.prepareSniper(context, original, pts, request, ::checkpoint)
                     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -169,17 +172,24 @@ internal class MontageService(
                     } catch (e: Exception) {
                         checkpoint()
                         if (sniper != null) throw e
-                        return@withContext direct(original)
+                        return@withContext direct(visual)
                     }
                     if (sniper == null && decision.plan.alignments.none { it.cueTick != null }) {
-                        return@withContext direct(original)
+                        return@withContext direct(visual)
                     }
                     val adjusted = SniperSync.apply(baseline, pts, decision.plan)
-                    val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision.plan, sniperMusicPeaks = decision.musicPeaks)
+                    val result = EditNet.assemble(doc, adjusted).copy(sniperSync = decision.plan,
+                        sniperMusicPeaks = decision.musicPeaks, sniperVisualImpacts = request.impacts)
                     EditNet.verifyTimeline(result, adjusted)
                     direct(result, decision.cues)
                 } else {
                     val expected = doc.sniperSync?.let { SniperSync.apply(plan, presentationTicks(), it) } ?: plan
+                    if (doc.sniperVisualImpacts.isNotEmpty()) {
+                        require(doc.autoConfig.mode == AutoMontageMode.SNIPER)
+                        require(doc.sniperSync == null || doc.sniperSync.impacts == doc.sniperVisualImpacts)
+                        SniperSync.validateRequest(expected, presentationTicks(),
+                            SniperRequest(source, evidenceHash, doc.sniperVisualImpacts))
+                    }
                     EditNet.verifyTimeline(doc, expected)
                     doc
                 }

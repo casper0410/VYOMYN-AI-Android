@@ -339,11 +339,18 @@ enum class MontageStyle(val label: String) {
 }
 
 @Serializable
+enum class AutoMontageMode(val label: String) {
+    NORMAL("Normal Montage"),
+    SNIPER("Sniper Montage")
+}
+
+@Serializable
 data class AutoStudioConfig(
     val style: MontageStyle = MontageStyle.HIGHLIGHT,
     val targetDurationUs: Long = 60_000_000L,
     val musicAssetId: String? = null,
-    val musicLabel: String = "No Music"
+    val musicLabel: String = "No Music",
+    val mode: AutoMontageMode = AutoMontageMode.NORMAL
 )
 
 @Serializable
@@ -426,7 +433,8 @@ data class ProjectDocument(
     val montagePlan: com.vyomyn.ai.ghost.edit.MontagePlan? = null,
     val sniperSync: com.vyomyn.ai.ghost.sniper.SniperSyncPlan? = null,
     val gemmaSelection: com.vyomyn.ai.ghost.creative.GemmaSelection? = null,
-    val sniperMusicPeaks: List<com.vyomyn.ai.ghost.beat.Small0Peak>? = null
+    val sniperMusicPeaks: List<com.vyomyn.ai.ghost.beat.Small0Peak>? = null,
+    val sniperVisualImpacts: List<com.vyomyn.ai.ghost.sniper.SniperImpact> = emptyList()
 ) {
     val totalDurationUs: Long
         get() {
