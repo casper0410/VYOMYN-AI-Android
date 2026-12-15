@@ -8,6 +8,11 @@ import com.vyomyn.ai.domain.model.MediaAssetKind
 import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.ghost.api.CounterObservation
 import com.vyomyn.ai.ghost.api.ReplayEvidence
+import com.vyomyn.ai.ghost.api.HudRegion
+import com.vyomyn.ai.ghost.api.REPLAY_COUNTER_FIELD
+import com.vyomyn.ai.ghost.api.ReplayHudProfile
+import com.vyomyn.ai.ghost.api.ownedAt
+import com.vyomyn.ai.ghost.edit.ScanReview
 import java.io.DataInputStream
 import java.io.File
 import java.util.UUID
@@ -70,6 +75,52 @@ class ReplayDeviceTest {
         assertEquals(754, visible)
         assertEquals(3276, heads)
         Log.i("GhostParity", "819 crops, $visible visible, $heads heads, maximum absolute error $maxError")
+    }
+
+    /** Run explicitly with the private original Hardpoint replay staged in app-specific storage. */
+    @Test fun calibratedHardpointAutomaticAcceptance() = runBlocking {
+        val scan = calibratedScan("sniper_hp_1.mp4", ReplayHudProfile(1, REPLAY_COUNTER_FIELD))
+        assertNull(scan.ownedPovRanges)
+        val ready = ScanReview.inspect(scan).ready
+        assertTrue("Expected automatic HP highlights", ready.isNotEmpty())
+        assertTrue(ready.all { it.after == it.before + 1 && it.lastSupportTick != null })
+        assertEquals(ready.size, ready.map { it.after }.distinct().size)
+        Log.i("GhostParity", "Calibrated HP supported=${ready.size}, issues=${scan.issues.size}")
+    }
+
+    /** Run explicitly with the private original SnD replay staged in app-specific storage. */
+    @Test fun calibratedSearchAndDestroyAutomaticAcceptance() = runBlocking {
+        val nameField = HudRegion(1936.0 / 2400, 989.0 / 1080, 2166.0 / 2400, 1020.0 / 1080)
+        val scan = calibratedScan("snd_snipinng.mp4",
+            ReplayHudProfile(1, REPLAY_COUNTER_FIELD, nameField, 40_000_000L))
+        val owned = checkNotNull(scan.ownedPovRanges)
+        val ready = ScanReview.inspect(scan).ready
+        assertTrue("Expected automatic SnD highlights", ready.isNotEmpty())
+        assertNull("Teammate kill at 171.160 s must be outside owned ranges", owned.ownedAt(ticks(171_160_000L)))
+        assertTrue(ready.all { candidate ->
+            owned.ownedAt(candidate.protectStartTick)?.let { candidate.protectEndExclusiveTick <= it.endExclusive } == true
+        })
+        assertEquals(ready.size, ready.map { it.after }.distinct().size)
+        Log.i("GhostParity", "Calibrated SnD supported=${ready.size}, owned ranges=${owned.size}, issues=${scan.issues.size}")
+    }
+
+    private suspend fun calibratedScan(name: String, profile: ReplayHudProfile): ReplayEvidence {
+        val source = File(requireNotNull(app.getExternalFilesDir(null)), name)
+        assertTrue("Stage the original $name to execute calibrated replay acceptance", source.isFile)
+        val input = MediaAssetRef(uriString = source.toURI().toString(), managedCopyPath = source.absolutePath,
+            displayName = source.name, kind = MediaAssetKind.VIDEO)
+        val project = "qualification-" + UUID.randomUUID()
+        val storage = app.container.storageManager
+        try {
+            val result = checkNotNull(app.container.ghostGateway.replayAnalyzer)
+                .analyzeCalibrated(project, input, profile, adaptive = true) { _, _ -> }
+            verifyReplay(result)
+            assertEquals(1, result.qualificationVersion)
+            assertFalse(storage.hasActiveProjectLease(project))
+            return result
+        } finally {
+            storage.projectDir(project).deleteRecursively()
+        }
     }
 
     /** Run explicitly after staging the original file via adb. */

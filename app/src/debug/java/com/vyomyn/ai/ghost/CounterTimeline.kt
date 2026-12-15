@@ -210,6 +210,16 @@ internal class CounterTimeline(
                 verifiedCount = event.after
             } else result += event.copy(status = "unverified_transition", reviewRequired = true)
         }
+        // A dense-only rise remains review evidence when the coarse pass could not see it.
+        // Coarse conflicts already represent their bracket, so avoid duplicating that review.
+        for (step in dense) {
+            if (coarse.none { step.firstChangedTick > it.previousReadTick &&
+                    step.firstChangedTick <= it.firstChangedTick } &&
+                conflicts.none { it.previousReadTick < requireNotNull(step.lastSupportTick) &&
+                    step.previousReadTick < (it.lastSupportTick ?: it.firstChangedTick) }) {
+                result += step.copy(status = "adaptive_recovery_review", reviewRequired = true)
+            }
+        }
         return result.sortedBy { it.firstChangedTick }
     }
 

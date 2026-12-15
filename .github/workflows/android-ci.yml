@@ -197,7 +197,7 @@ jobs:
               with apk.open("assets/counternet_v03_fp32.tflite") as model:
                   assert hashlib.file_digest(model, "sha256").hexdigest() == "bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
               arm64 = [entry.lower() for entry in apk.namelist() if entry.startswith("lib/arm64-v8a/")]
-              assert any("tensorflowlite_jni" in entry for entry in arm64), arm64
+              assert "lib/arm64-v8a/liblitert.so" in arm64, arm64
               assert any("litertlm" in entry for entry in arm64), arm64
           print("Frozen CounterNet checksum and arm64 CounterNet and LiteRT-LM runtime entries verified.")
           PY

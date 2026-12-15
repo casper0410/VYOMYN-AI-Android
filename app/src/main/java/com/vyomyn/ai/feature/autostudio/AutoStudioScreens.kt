@@ -731,22 +731,23 @@ private fun AutoPlayback(doc: ProjectDocument, playback: ProjectDocument, auditi
         val state by vm.uiState.collectAsStateWithLifecycle()
         var visible by remember { mutableStateOf(false) }
         var full by remember { mutableStateOf(false) }
-        var attached by remember { mutableStateOf(false) }
+        var attachedPlayer by remember { mutableStateOf<androidx.media3.common.Player?>(null) }
         var position by remember(doc) { mutableStateOf(0L) }
         var scrub by remember { mutableStateOf<Float?>(null) }
         LifecycleStartEffect(playback) {
             vm.reviewSegment(playback.takeIf { audition })
             visible = true
-            onStopOrDispose { visible = false; attached = false; vm.releasePreview() }
+            onStopOrDispose { visible = false; attachedPlayer = null; vm.releasePreview() }
         }
         LaunchedEffect(visible, global?.jobId, playback, state.previewAttempt, events.errorMessage) {
             if (!visible || global != null) {
-                attached = false
+                attachedPlayer = null
                 return@LaunchedEffect
             }
             if (events.errorMessage != null) return@LaunchedEffect
             while (true) {
-                attached = vm.preparePreview(doc)
+                val attached = vm.preparePreview(doc)
+                attachedPlayer = if (attached) controller.player else null
                 if (state.statusNotice?.startsWith("Preview could not start") == true) break
                 if (attached) {
                     position = controller.currentTimelinePositionUs(playback)
@@ -756,13 +757,13 @@ private fun AutoPlayback(doc: ProjectDocument, playback: ProjectDocument, auditi
         }
         val player: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth().background(Color.Black)) {
-                if (attached && visible && global == null && controller.player != null) {
+                if (visible && global == null && attachedPlayer != null) {
                     AndroidView(factory = { PlayerView(it).apply { useController = false } },
-                        update = { it.player = controller.player },
+                        update = { it.player = attachedPlayer },
                         onRelease = { it.player = null },
                         modifier = if (full) Modifier.weight(1f).fillMaxWidth() else Modifier.fillMaxWidth().aspectRatio(16f / 9f))
                 } else Text("Waiting for playback resources", Modifier.padding(12.dp))
-                Slider(enabled = attached, value = scrub ?: (position.toFloat() / playback.totalDurationUs).coerceIn(0f, 1f),
+                Slider(enabled = attachedPlayer != null && events.errorMessage == null, value = scrub ?: (position.toFloat() / playback.totalDurationUs).coerceIn(0f, 1f),
                     onValueChange = { scrub = it }, onValueChangeFinished = {
                         scrub?.let { controller.seekToTimelineUs((it * playback.totalDurationUs).toLong(), playback) }
                         scrub = null
@@ -770,7 +771,7 @@ private fun AutoPlayback(doc: ProjectDocument, playback: ProjectDocument, auditi
                         activeTrackColor = ObsidianColors.OrangeCore))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { controller.togglePlayPause() }, enabled = attached) {
+                    TextButton(onClick = { controller.togglePlayPause() }, enabled = attachedPlayer != null && events.errorMessage == null) {
                         Text(if (events.isPlaying) "Pause" else "Play")
                     }
                     Text("${FormatUtils.formatDurationUs(position)} / ${FormatUtils.formatDurationUs(playback.totalDurationUs)}",

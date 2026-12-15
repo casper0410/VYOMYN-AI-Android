@@ -2,6 +2,7 @@ package com.vyomyn.ai.ghost
 
 import com.vyomyn.ai.ghost.api.CounterObservation
 import com.vyomyn.ai.ghost.api.ReviewWindow
+import com.vyomyn.ai.ghost.api.counterField
 import java.nio.ByteBuffer
 import org.junit.Assert.*
 import org.junit.Test
@@ -78,6 +79,16 @@ class CounterTimelineTest {
         assertTrue(supported.none { it.reviewRequired })
     }
 
+    @Test fun nativeRiseWithoutCoarseCorroborationRemainsReviewEvidence() {
+        val dense = rows(13,13,13,14,14,14, stepUs = 20_000).map { it.copy(window = 1) }
+        val (events, _) = timeline(dense).recover(emptyList(),
+            listOf(ReviewWindow(0, dense.last().tick, emptyList())), dense, qualifyTransitions = true)
+        val event = events.single()
+        assertTrue(event.reviewRequired)
+        assertEquals("adaptive_recovery_review", event.status)
+        assertEquals(dense[3].tick, event.firstChangedTick)
+    }
+
     @Test fun stableDigitJumpAndMissingBracketsDoNotBecomeHighlights() {
         val dense = rows(11,11,11,19,19,19,13,13,13, stepUs = 20_000).map { it.copy(window = 1) }
         val t = timeline(dense)
@@ -122,6 +133,13 @@ class CounterTimelineTest {
         assertEquals((1f - 1f/4300) / 255 / .03f, output.float, .000001f)
         assertTrue(output.float > 7f)
         assertEquals(0f, output.float, 0f)
+    }
+
+    @Test fun glyphOnlyCalibrationUsesTheWholeTrainingField() {
+        val selected = com.vyomyn.ai.ghost.api.HudRegion(2335.0/2400, 991.0/1080, 2358.0/2400, 1022.0/1080)
+        val field = selected.counterField()
+        assertEquals(com.vyomyn.ai.ghost.api.PixelRegion(2270, 985, 2370, 1028), field.pixels(2400,1080))
+        assertEquals(com.vyomyn.ai.ghost.api.PixelRegion(1135, 492, 1185, 514), field.pixels(1200,540))
     }
 
     @Test fun rotationAndPaddedInterleavedChroma() {
