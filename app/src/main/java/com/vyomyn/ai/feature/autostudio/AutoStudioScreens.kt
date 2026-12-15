@@ -60,7 +60,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -312,6 +311,7 @@ fun AutoStudioWorkflowScreen(
                     },
                     onPickFiles = { safVideoPicker.launch(arrayOf("video/*")) },
                     onCalibrate = if (viewModel.canCalibrateReplay) viewModel::openCalibration else null,
+                    onLockPlayer = viewModel::lockReplayPlayer,
                     onRemoveVideo = { viewModel.clearAllVideos() },
                     onNext = viewModel::next,
                     modifier = Modifier.weight(1f)
@@ -413,13 +413,14 @@ private fun AutoStepImport(
     onPickGallery: () -> Unit,
     onPickFiles: () -> Unit,
     onCalibrate: (() -> Unit)?,
+    onLockPlayer: () -> Unit,
     onRemoveVideo: (String) -> Unit,
     onNext: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("Import Match Replay", style = MaterialTheme.typography.headlineSmall)
-        Text("Choose a continuous CODM Match Replay. For SnD recordings with spectator switches, open calibration and enable the player POV lock.")
+        Text("Choose a continuous CODM Match Replay. For Search & Destroy, lock your player before continuing.")
         val video = state.selectedVideos.singleOrNull()
         if (state.isImporting) CircularProgressIndicator(color = ObsidianColors.OrangeCore)
         else if (video == null) {
@@ -440,8 +441,14 @@ private fun AutoStepImport(
                 }
                 if (!state.calibrationOpen) state.calibrationMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
             }
-            ObsidianPrimaryButton("Continue", onNext, Modifier.fillMaxWidth(), enabled = !state.calibrating,
-                testTag = "auto_step1_next")
+            val playerLocked = state.replayProfile?.povRegion != null
+            ObsidianPrimaryButton(
+                if (onCalibrate == null || playerLocked) "Continue" else "Continue with HP / Respawn",
+                onNext, Modifier.fillMaxWidth(), enabled = !state.calibrating, testTag = "auto_step1_next"
+            )
+            if (onCalibrate != null && !playerLocked) ObsidianSecondaryButton(
+                "Search & Destroy · lock player", onLockPlayer, Modifier.fillMaxWidth(), enabled = !state.calibrating
+            )
         }
         state.importError?.let { Text(it, color = ObsidianColors.StatusWarning) }
     }
@@ -612,10 +619,17 @@ private fun MontageReview(
             return@Column
         }
         state.statusNotice?.let { Text(it, color = ObsidianColors.StatusWarning) }
+        val queue = state.scanReview
+        if (queue != null && state.reviewingScan) {
+            PendingScanReview(queue, state.reviewEventId, vm)
+            if (doc != null) ObsidianSecondaryButton("Back to montage", { vm.showScanReview(false) }, Modifier.fillMaxWidth())
+            return@Column
+        }
         if (doc == null) {
-            val queue = state.scanReview
-            if (queue != null) PendingScanReview(queue, vm)
-            else {
+            if (queue != null && !state.hasSavedMontage) {
+                ScanReviewActions(queue, vm::buildReviewedMontage)
+                ObsidianSecondaryButton("Review uncertain events", { vm.showScanReview(true) }, Modifier.fillMaxWidth())
+            } else {
                 Text("Montage preview is unavailable", style = MaterialTheme.typography.titleMedium)
                 if (state.selectedVideos.isNotEmpty() && !state.hasSavedMontage)
                     ObsidianPrimaryButton("Retry analysis", vm::analyze, Modifier.fillMaxWidth())
@@ -625,7 +639,7 @@ private fun MontageReview(
                     ObsidianSecondaryButton("Recalibrate gameplay", vm::recalibrateAndRescan, Modifier.fillMaxWidth())
                 ObsidianSecondaryButton("Back to music and output", vm::changeInputs, Modifier.fillMaxWidth())
             }
-            if (queue == null) {
+            if (queue == null || state.hasSavedMontage) {
                 state.savedProjectId?.takeIf { state.hasSavedMontage }?.let { id ->
                     ObsidianSecondaryButton("Retry saved preview", { vm.usePlan {} }, Modifier.fillMaxWidth())
                     ObsidianSecondaryButton("Open project in Pro Studio", { pro(id) }, Modifier.fillMaxWidth())
@@ -676,8 +690,11 @@ private fun MontageReview(
                 "No qualified shot-to-beat alignment for this montage.", style = MaterialTheme.typography.bodySmall)
         }
         Text("${doc.videoClips.size} clips · ${plan.candidates.size} candidates",style = MaterialTheme.typography.titleMedium)
-        TextButton(enabled = flagged.isNotEmpty(),onClick = { selectReview(0) }) {
-            Text("${flagged.size} flagged · Review source")
+        val uncertainCount = (queue?.reviewable?.size ?: 0) + (queue?.conflicts?.size ?: 0)
+        if (uncertainCount > 0) TextButton(onClick = { vm.showScanReview(true) }) {
+            Text("Review $uncertainCount uncertain events")
+        } else if (flagged.isNotEmpty()) TextButton(onClick = { selectReview(0) }) {
+            Text("Review ${flagged.size} flagged events")
         }
         Text(if (plan.scanReview == null) "All candidate brackets retained" else
             "Supported and user-confirmed anchors retained", color = ObsidianColors.TextSecondary)
@@ -692,6 +709,7 @@ private fun AutoPlayback(doc: ProjectDocument, playback: ProjectDocument, auditi
         val controller = vm.previewController
         val events by controller.events.collectAsStateWithLifecycle()
         val global by vm.globalActiveExport.collectAsStateWithLifecycle()
+        val state by vm.uiState.collectAsStateWithLifecycle()
         var visible by remember { mutableStateOf(false) }
         var full by remember { mutableStateOf(false) }
         var attached by remember { mutableStateOf(false) }
@@ -702,13 +720,15 @@ private fun AutoPlayback(doc: ProjectDocument, playback: ProjectDocument, auditi
             visible = true
             onStopOrDispose { visible = false; attached = false; vm.releasePreview() }
         }
-        LaunchedEffect(visible, global?.jobId, playback) {
+        LaunchedEffect(visible, global?.jobId, playback, state.previewAttempt, events.errorMessage) {
             if (!visible || global != null) {
                 attached = false
                 return@LaunchedEffect
             }
+            if (events.errorMessage != null) return@LaunchedEffect
             while (true) {
                 attached = vm.preparePreview(doc)
+                if (state.statusNotice?.startsWith("Preview could not start") == true) break
                 if (attached) {
                     position = controller.currentTimelinePositionUs(playback)
                 }
@@ -746,6 +766,8 @@ private fun AutoPlayback(doc: ProjectDocument, playback: ProjectDocument, auditi
             Box(Modifier.fillMaxSize().background(Color.Black)) { player() }
         } else player()
         events.errorMessage?.let { Text(it, color = ObsidianColors.StatusWarning) }
+        if (events.errorMessage != null || state.statusNotice?.startsWith("Preview could not start") == true)
+            TextButton(onClick = vm::retryPlayback) { Text("Retry playback") }
 }
 
 @Composable
@@ -765,20 +787,18 @@ internal fun ScanReviewActions(queue: AutoScanReview, onCreate: () -> Unit) {
 }
 
 @Composable
-private fun PendingScanReview(queue: AutoScanReview, vm: AutoStudioViewModel) {
+private fun PendingScanReview(queue: AutoScanReview, eventId: String?, vm: AutoStudioViewModel) {
     val events = remember(queue.reviewable, queue.conflicts) {
         (queue.reviewable + queue.conflicts).sortedBy { it.firstChangedTick }
     }
-    var index by remember(events) { mutableIntStateOf(-1) }
+    val index = events.indexOfFirst { it.id == eventId }.coerceAtLeast(0)
     val event = events.getOrNull(index)
-    BackHandler(enabled = event != null) { index = -1 }
+    BackHandler { vm.showScanReview(false) }
     Text(if (events.isEmpty()) "Gameplay scan complete" else "Review scanner events",
         style = MaterialTheme.typography.titleMedium)
     if (queue.dismissedReadChanges > 0)
         Text("${queue.dismissedReadChanges} brief counter changes returned to their original value and were excluded.")
-    if (event == null && events.isNotEmpty()) {
-        ObsidianSecondaryButton("Review ${events.size} events", { index = 0 }, Modifier.fillMaxWidth())
-    } else if (event != null) {
+    if (event != null) {
         val segment = remember(event) { vm.candidateSource(event) }
         Text("Event ${index + 1} of ${events.size} · Source ${FormatUtils.formatDurationUs(event.firstChangedTick / 6)}")
         Text("Counter ${event.before} → ${event.after} · ${event.supportFrames} supporting reads")
@@ -792,15 +812,16 @@ private fun PendingScanReview(queue: AutoScanReview, vm: AutoStudioViewModel) {
                 { vm.toggleCandidate(event.id) }, Modifier.fillMaxWidth())
         } else Text("Scanner conflict · excluded as an anchor", color = ObsidianColors.StatusWarning)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = { index-- }, enabled = index > 0) { Text("Previous") }
-            TextButton(onClick = { index = -1 }) { Text("Done") }
-            TextButton(onClick = { index++ }, enabled = index < events.lastIndex) { Text("Next") }
+            TextButton(onClick = { vm.selectScanEvent(events[index - 1].id) }, enabled = index > 0) { Text("Previous") }
+            TextButton(onClick = { vm.showScanReview(false) }) { Text("Done") }
+            TextButton(onClick = { vm.selectScanEvent(events[index + 1].id) }, enabled = index < events.lastIndex) { Text("Next") }
         }
     }
     ScanReviewActions(queue, vm::buildReviewedMontage)
 }
 
 private fun reviewReason(candidate: CounterChange): String = when (candidate.status) {
+    "unverified_transition" -> "Nearby frames did not independently confirm this counter change."
     "adaptive_recovery_review" -> "Recovered by dense sampling. Check the footage around the change."
     "gap_review" -> "A gap separates the counter observations."
     "multi_kill_review" -> "The counter increased by multiple steps."

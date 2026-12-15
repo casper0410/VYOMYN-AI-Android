@@ -11,6 +11,7 @@ import android.media.MediaFormat
 import android.net.Uri
 import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.ghost.api.HudRegion
+import com.vyomyn.ai.ghost.api.REPLAY_COUNTER_FIELD
 import java.nio.ByteBuffer
 
 internal data class Plane(val bytes: ByteBuffer, val row: Int, val pixel: Int) {
@@ -18,7 +19,7 @@ internal data class Plane(val bytes: ByteBuffer, val row: Int, val pixel: Int) {
     fun read(x: Int, y: Int) = bytes.get(start + row * y + pixel * x).toInt() and 255
 }
 
-internal val DEFAULT_COUNTER_REGION = HudRegion(0.9458, 0.9120, 0.9875, 0.9519)
+internal val DEFAULT_COUNTER_REGION = REPLAY_COUNTER_FIELD
 
 internal class ReplayCrop(
     val width: Int, val height: Int, val rotation: Int, region: HudRegion? = null,

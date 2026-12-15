@@ -10,6 +10,7 @@ import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.ghost.api.HudRegion
 import com.vyomyn.ai.ghost.api.ReplayCalibration
 import com.vyomyn.ai.ghost.api.ReplayHudProfile
+import com.vyomyn.ai.ghost.api.counterField
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -100,6 +101,7 @@ internal class AdaptiveReplayCalibration(
     override suspend fun verify(asset: MediaAssetRef): ReplayHudProfile? = edits.withLock {
         val saved = withContext(Dispatchers.IO) { store.read() }
         if (saved.isEmpty()) return@withLock null
+        val fields = saved.map { it.copy(counter = it.counter.counterField()) }
         useMedia(asset) { checkpoint ->
             val end = (asset.durationUs - WINDOW_US).coerceAtLeast(0)
             // Spread short probes over gameplay so an intro or a temporary HUD gap cannot decide the profile.
@@ -108,13 +110,13 @@ internal class AdaptiveReplayCalibration(
                     if (picked.isEmpty() || start - picked.last() >= WINDOW_US) picked += start
                     picked
                 }
-            chooseProfile(probe(asset, saved, starts, checkpoint))
+            chooseProfile(probe(asset, fields, starts, checkpoint))
         }
     }
 
     override suspend fun confirm(asset: MediaAssetRef, timeUs: Long, counter: HudRegion, slot: Int): ReplayHudProfile? =
         edits.withLock {
-            val profile = ReplayHudProfile(slot, counter)
+            val profile = ReplayHudProfile(slot, counter.counterField())
             useMedia(asset) { checkpoint ->
                 val start = (timeUs - WINDOW_US / 2).coerceIn(0, (asset.durationUs - WINDOW_US).coerceAtLeast(0))
                 val valid = probe(asset, listOf(profile), listOf(start), checkpoint).getValue(profile).single() > 0
@@ -146,8 +148,7 @@ internal class AdaptiveReplayCalibration(
                         val rgb = crops[profile]?.extract(image)
                         val counter = rgb?.takeIf { pixels.ratio(it) > HUD_THRESHOLD }?.let {
                             val (value, layout) = model.infer(it)
-                            val heads = if (layout == 0) listOf("length", "centre") else listOf("length", "left", "right")
-                            value.takeIf { heads.all { name -> margin(model.logits.getValue(name).single()) >= 1f } }
+                            value.takeIf { model.hasReliableRead(layout) }
                         }
                         observations.getValue(profile).add(counter)
                     }
@@ -158,8 +159,4 @@ internal class AdaptiveReplayCalibration(
         return scores
     }
 
-    private fun margin(values: FloatArray): Float {
-        val ranked = values.sortedDescending()
-        return ranked[0] - ranked[1]
-    }
 }

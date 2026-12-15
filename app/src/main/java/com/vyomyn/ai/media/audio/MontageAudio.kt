@@ -139,7 +139,12 @@ internal object MontageAudio {
         } finally { raw.delete() }
     }
 
-    fun render(context: Context, doc: ProjectDocument, output: File, effect: (androidx.media3.common.Effect) -> Unit, check: () -> Unit): File {
+    fun render(
+        context: Context, doc: ProjectDocument, output: File,
+        effect: (androidx.media3.common.Effect) -> Unit,
+        progress: (String, Float?) -> Unit = { _, _ -> },
+        check: () -> Unit
+    ): File {
         val plan = requireNotNull(doc.montagePlan)
         EditNet.verifyTimeline(doc,plan)
         val video = doc.assets.single { it.id == plan.assetId }
@@ -187,8 +192,10 @@ internal object MontageAudio {
             val safeCuts = points.filter { it.candidate || it.tick !in blocked }
             if (video.hasAudio) StreamingPcm.raw(game,doc.totalDurationUs,::guard) { bus ->
                 bus.equalPower = true
-                for (clip in doc.videoClips) {
+                for ((index, clip) in doc.videoClips.withIndex()) {
                     guard()
+                    progress("Reading gameplay audio · clip ${index + 1} of ${doc.videoClips.size}",
+                        index.toFloat() / doc.videoClips.size)
                     val l = if (clip.timelineStartUs in joins) Direction.HALF else 0L
                     val r = if (clip.timelineEndUs in joins) Direction.HALF else 0L
                     val audio = AudioClip(assetId = video.id,label = video.displayName,
@@ -200,8 +207,10 @@ internal object MontageAudio {
             val arranged = song?.let {
                 val raw = temp()
                 val music = temp()
+                progress("Reading music", null)
                 decodeSong(context, doc, it, raw, ::guard)
                 if (sniper != null) require(pcmHash(raw, ::guard) == sniper.pcmSha256) { "Sniper soundtrack changed." }
+                progress("Analyzing rhythm and arranging music", null)
                 StereoBus(raw,StreamingPcm.framesFor(it.durationUs).toInt()).use { source ->
                     val peaks = if (sniper != null) doc.sniperMusicPeaks else if (experimentalNormal)
                         Small0Music.analyze(context, source, pcmHash(raw, ::guard), ::guard) else null
@@ -220,6 +229,7 @@ internal object MontageAudio {
                 music
             }
             val creative = Direction.plan(doc,beats)
+            if (creative.bakesVisuals()) progress("Preparing visual transitions", null)
             val visuals = if (creative.bakesVisuals())
                 CreativeFrames.prepare(context,doc,creative,::guard) else null
             if (visuals != null) effect(GhostEffect(visuals))
@@ -233,11 +243,20 @@ internal object MontageAudio {
             StreamingPcm.render(output,doc.totalDurationUs,::guard) { bus ->
                 (if (video.hasAudio) StereoBus(game,frames,sourceFrame) else null).use { gameplay ->
                     arranged?.let { StereoBus(it,frames) }.use { music ->
-                        GhostMix.render(gameplay,music,frames,safeCuts,::guard,bus::append,joins.keys)
+                        progress("Balancing stereo audio", null)
+                        var written = 0
+                        GhostMix.render(gameplay, music, frames, safeCuts, ::guard, { left, right ->
+                            bus.append(left, right)
+                            written++
+                            if (written % StreamingPcm.RATE == 0 || written == frames) {
+                                progress("Writing stereo mix", written.toFloat() / frames)
+                            }
+                        }, joins.keys)
                     }
                 }
             }
             // Fail closed on a different mix or creative decision for the same revision.
+            progress("Verifying stereo mix", null)
             val sha = java.security.MessageDigest.getInstance("SHA-256")
             val visualRevision = doc.sniperVisualImpacts.isNotEmpty()
             val visualFingerprint = if (visualRevision) creative.toString()

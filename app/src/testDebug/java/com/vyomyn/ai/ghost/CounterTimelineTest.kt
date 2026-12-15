@@ -66,6 +66,40 @@ class CounterTimelineTest {
         assertEquals("unexpected_transition", timeline(jump).recover(emptyList(), w, jump).second.single().status)
     }
 
+    @Test fun verifiedDenseSequenceRecoversTwoRapidIncrementsWithoutInventingTimestamps() {
+        val dense = rows(10,10,10,11,11,11,12,12,12, stepUs = 20_000).map { it.copy(window = 1) }
+        val t = timeline(dense)
+        val window = listOf(ReviewWindow(0, dense.last().tick, emptyList()))
+        val coarse = t.baseline(listOf(dense.first(), dense.last()))
+        val (supported, conflicts) = t.recover(coarse, window, dense, qualifyTransitions = true)
+        assertTrue(conflicts.isEmpty())
+        assertEquals(listOf(11,12), supported.map { it.after })
+        assertEquals(listOf(dense[3].tick, dense[6].tick), supported.map { it.firstChangedTick })
+        assertTrue(supported.none { it.reviewRequired })
+    }
+
+    @Test fun stableDigitJumpAndMissingBracketsDoNotBecomeHighlights() {
+        val dense = rows(11,11,11,19,19,19,13,13,13, stepUs = 20_000).map { it.copy(window = 1) }
+        val t = timeline(dense)
+        val coarse = t.baseline(listOf(dense.first(), dense.last()))
+        val (events, conflicts) = t.recover(coarse,
+            listOf(ReviewWindow(0, dense.last().tick, emptyList())), dense, qualifyTransitions = true)
+        assertEquals("unverified_transition", events.single().status)
+        assertTrue(events.single().reviewRequired)
+        assertEquals(listOf(11 to 19, 19 to 13), conflicts.map { it.before to it.after })
+    }
+
+    @Test fun denseSupportCannotCrossPlayerOwnershipBoundary() {
+        val dense = rows(4,4,4,5,5,5, stepUs = 20_000).map { it.copy(window = 1) }
+        val owned = listOf(com.vyomyn.ai.ghost.api.PovRange(0, dense[3].tick),
+            com.vyomyn.ai.ghost.api.PovRange(dense[4].tick, dense.last().tick + 6))
+        val t = CounterTimeline("player", dense.map { it.ptsUs }.toLongArray(), 140_000L, owned)
+        val coarse = t.baseline(listOf(dense.first(), dense.last()))
+        val (events, _) = t.recover(coarse,
+            listOf(ReviewWindow(0, dense.last().tick, emptyList())), dense, qualifyTransitions = true)
+        assertTrue(events.none { !it.reviewRequired })
+    }
+
     @Test fun vfrAndInvalidPresentationTimes() {
         val sampler = BaselineSampler()
         val times = longArrayOf(0,8_331,499_999,500_002,999_997,1_831_007,1_922_001,2_000_884)

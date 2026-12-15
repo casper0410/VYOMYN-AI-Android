@@ -20,6 +20,23 @@ data class HudRegion(val left: Double, val top: Double, val right: Double, val b
     }
 }
 
+/** CounterNet expects centered digits with surrounding HUD background in a 100 × 43 field. */
+internal val REPLAY_COUNTER_FIELD = HudRegion(.9458, .9120, .9875, .9519)
+
+internal fun HudRegion.counterField(): HudRegion {
+    val width = REPLAY_COUNTER_FIELD.right - REPLAY_COUNTER_FIELD.left
+    val height = REPLAY_COUNTER_FIELD.bottom - REPLAY_COUNTER_FIELD.top
+    val centerX = (left + right) / 2
+    val centerY = (top + bottom) / 2
+    // A tight selection of either one or two digits in the immersive counter
+    // maps to the same training field. Other placements retain their selected center.
+    if (centerX in REPLAY_COUNTER_FIELD.left..REPLAY_COUNTER_FIELD.right &&
+        centerY in REPLAY_COUNTER_FIELD.top..REPLAY_COUNTER_FIELD.bottom) return REPLAY_COUNTER_FIELD
+    val x = (centerX - width / 2).coerceIn(0.0, 1.0 - width)
+    val y = (centerY - height / 2).coerceIn(0.0, 1.0 - height)
+    return HudRegion(x, y, (x + width).coerceAtMost(1.0), (y + height).coerceAtMost(1.0))
+}
+
 data class PixelRegion(val left: Int, val top: Int, val right: Int, val bottom: Int) {
     val width get() = right - left
     val height get() = bottom - top

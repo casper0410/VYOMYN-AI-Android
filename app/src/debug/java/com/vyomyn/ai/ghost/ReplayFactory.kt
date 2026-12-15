@@ -55,7 +55,7 @@ private class AndroidReplayAnalyzer(
     override suspend fun analyzeCalibrated(
         projectId: String, asset: MediaAssetRef, profile: ReplayHudProfile, adaptive: Boolean,
         progress: (String, Float) -> Unit
-    ): ReplayEvidence = analyzeReplay(projectId, asset, true, profile.counter, adaptive, progress, profile.povRegion, profile.povTimeUs)
+    ): ReplayEvidence = analyzeReplay(projectId, asset, true, profile.counter.counterField(), adaptive, progress, profile.povRegion, profile.povTimeUs)
 
     private suspend fun analyzeReplay(
         projectId: String, asset: MediaAssetRef, singlePlayerImmersive: Boolean, counter: HudRegion?,
@@ -83,7 +83,7 @@ private class AndroidReplayAnalyzer(
             require((povRegion == null) == (povTimeUs == null))
             if (povRegion != null) decoder.lockPov(povRegion, requireNotNull(povTimeUs))
             val result = CounterNet(context.assets).use { model ->
-                scan(decoder, model, source, adaptive, povRegion != null, start, progress)
+                scan(decoder, model, source, adaptive, povRegion != null, counter != null && adaptive, start, progress)
             }
             progress("Verifying source", Float.NaN)
             check(hash(asset, ::checkpoint) == source) { "Recording changed during analysis" }
@@ -101,7 +101,8 @@ private class AndroidReplayAnalyzer(
     }
 
     private fun scan(
-        decoder: ReplayDecoder, model: CounterNet, source: String, adaptive: Boolean, povLocked: Boolean, start: Long,
+        decoder: ReplayDecoder, model: CounterNet, source: String, adaptive: Boolean, povLocked: Boolean,
+        qualifyTransitions: Boolean, start: Long,
         progress: (String, Float) -> Unit
     ): ReplayEvidence {
         val sampler = BaselineSampler()
@@ -118,7 +119,7 @@ private class AndroidReplayAnalyzer(
                 val pair = model.infer(rgb)
                 inferenceNs += System.nanoTime() - begin
                 calls++
-                pair
+                pair.takeIf { !qualifyTransitions || model.hasReliableRead(it.second) }
             } else null
             return CounterObservation(frame, us, ticks(us), ratio, hit?.first, hit?.second, window = window, povOwned = sample.owned)
         }
@@ -145,7 +146,7 @@ private class AndroidReplayAnalyzer(
             }
             if (sampler.due(ticks(us))) {
                 val sample = read()
-                if (sample.owned != null || sampler.fresh(sample.rgb)) rows += observe(index, us, sample, null)
+                if (qualifyTransitions || sample.owned != null || sampler.fresh(sample.rgb)) rows += observe(index, us, sample, null)
             }
         }
         ownedStart?.let { checkNotNull(ownedRanges).add(PovRange(it, ticks(decoder.durationUs))) }
@@ -153,7 +154,7 @@ private class AndroidReplayAnalyzer(
         val timeline = CounterTimeline(source, pts, decoder.durationUs, ownedRanges)
         val baseline = correct(rows, ownedRanges)
         val candidates = timeline.baseline(baseline)
-        val windows = windows(baseline, ticks(decoder.durationUs))
+        val windows = windows(baseline, ticks(decoder.durationUs), qualifyTransitions)
         val dense = mutableListOf<CounterObservation>()
         val adaptiveStart = SystemClock.elapsedRealtime()
         if (adaptive) windows.forEachIndexed { index, window ->
@@ -170,7 +171,7 @@ private class AndroidReplayAnalyzer(
                 }
             }
         }
-        val (events, issues) = if (adaptive) timeline.recover(candidates, windows, dense)
+        val (events, issues) = if (adaptive) timeline.recover(candidates, windows, dense, qualifyTransitions)
             else candidates to emptyList()
         val end = SystemClock.elapsedRealtime()
         return ReplayEvidence(
@@ -180,7 +181,7 @@ private class AndroidReplayAnalyzer(
             }, issues, ReplayDiagnostics(
                 decoder.name, decoder.hardware, "BT.601 limited SDR", sampler.duplicates, calls,
                 inferenceNs / 1_000_000, adaptiveStart - baselineStart, end - adaptiveStart, end - start
-            ), ownedPovRanges = ownedRanges
+            ), ownedPovRanges = ownedRanges, qualificationVersion = if (qualifyTransitions) 1 else 0
         )
     }
 
@@ -231,9 +232,11 @@ internal fun verifyReplay(scan: ReplayEvidence) {
         }
     }
     require(correct(scan.baseline.map { it.copy(corrected = it.raw) }, scan.ownedPovRanges) == scan.baseline)
-    require(windows(scan.baseline, ticks(scan.durationUs)) == scan.windows)
+    require(scan.qualificationVersion in 0..1)
+    val qualifyTransitions = scan.qualificationVersion == 1
+    require(windows(scan.baseline, ticks(scan.durationUs), qualifyTransitions) == scan.windows)
     val timeline = CounterTimeline(scan.sourceSha256, scan.framePtsUs, scan.durationUs, scan.ownedPovRanges)
-    val (events, issues) = timeline.recover(timeline.baseline(scan.baseline), scan.windows, scan.dense)
+    val (events, issues) = timeline.recover(timeline.baseline(scan.baseline), scan.windows, scan.dense, qualifyTransitions)
     require(issues == scan.issues && events.mapIndexed { i, event ->
         event.copy(id = "${scan.sourceSha256}:${i + 1}")
     } == scan.candidates) { "Evidence registry does not match the scanner observations." }

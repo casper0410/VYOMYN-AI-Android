@@ -42,7 +42,7 @@ internal fun correct(rows: List<CounterObservation>, owned: List<PovRange>? = nu
         ) row.copy(corrected = p.raw) else row
     }
 
-internal fun windows(rows: List<CounterObservation>, end: Long): List<ReviewWindow> {
+internal fun windows(rows: List<CounterObservation>, end: Long, qualifyTransitions: Boolean = false): List<ReviewWindow> {
     val result = mutableListOf<ReviewWindow>()
     rows.zipWithNext { p, q ->
         val a = p.corrected
@@ -54,6 +54,7 @@ internal fun windows(rows: List<CounterObservation>, end: Long): List<ReviewWind
             b - a > 1 -> "multi_kill_transition"
             b < a -> "counter_reversal"
             q.tick - p.tick > 4_500_000 -> "observation_gap"
+            qualifyTransitions && b == a + 1 -> "verify_increment"
             else -> return@zipWithNext
         }
         val left = maxOf(0L, p.tick - 1_500_000)
@@ -122,13 +123,18 @@ internal class CounterTimeline(
         return result
     }
 
-    private data class Run(val first: CounterObservation, var last: CounterObservation, var count: Int)
+    private data class Run(
+        val first: CounterObservation, var last: CounterObservation, var count: Int,
+        var firstSupport: CounterObservation? = null
+    )
 
     fun recover(
-        base: List<CounterChange>, windows: List<ReviewWindow>, dense: List<CounterObservation>
+        base: List<CounterChange>, windows: List<ReviewWindow>, dense: List<CounterObservation>,
+        qualifyTransitions: Boolean = false
     ): Pair<List<CounterChange>, List<CounterChange>> {
         val candidates = base.toMutableList()
         val issues = mutableListOf<CounterChange>()
+        val supported = mutableListOf<CounterChange>()
         val known = base.map { it.before to it.after }.toMutableSet()
         var frame = 0
         var offset = 0
@@ -147,6 +153,7 @@ internal class CounterTimeline(
                 } else {
                     run.last = r
                     run.count++
+                    if (run.count == 3) run.firstSupport = r
                 }
             }
             check(runs.isNotEmpty()) { "Empty dense window" }
@@ -154,14 +161,56 @@ internal class CounterTimeline(
                 val from = a.last.raw ?: return@zipWithNext
                 val to = b.first.raw ?: return@zipWithNext
                 if (minOf(a.count, b.count) < 3 || b.first.tick - a.last.tick !in 1..600_000L) return@zipWithNext
+                if (qualifyTransitions && owned != null &&
+                    owned.ownedAt(a.last.tick)?.let { b.firstSupport!!.tick < it.endExclusive } != true
+                ) return@zipWithNext
                 if (to - from != 1) {
                     issues += change(a.last, b.first, "unexpected_transition", b.last, b.count)
+                } else if (qualifyTransitions) {
+                    supported += change(a.last, b.first, "kill_candidate", checkNotNull(b.firstSupport), 3)
                 } else if (known.add(from to to)) {
                     candidates += change(a.last, b.first, "adaptive_recovery_review", b.last, b.count)
                 }
             }
         }
         check(offset == dense.size) { "Unexpected dense observations" }
+        if (qualifyTransitions) return reconcile(candidates, supported, issues) to issues
         return candidates.sortedBy { it.firstChangedTick } to issues
     }
+    /**
+     * Dense windows locate the transition. A matching coarse bracket supplies independent
+     * context and prevents short, plausible-looking glyph changes from becoming anchors.
+     */
+    private fun reconcile(
+        coarse: List<CounterChange>, dense: List<CounterChange>, conflicts: List<CounterChange>
+    ): List<CounterChange> {
+        val result = mutableListOf<CounterChange>()
+        var verifiedCount = -1
+        for (event in coarse.sortedBy { it.firstChangedTick }) {
+            if (event.after <= event.before || event.status == "gap_review") {
+                result += event
+                continue
+            }
+            val within = dense.filter {
+                it.firstChangedTick > event.previousReadTick &&
+                    it.firstChangedTick <= event.firstChangedTick &&
+                    it.before >= event.before && it.after <= event.after
+            }
+            var value = event.before
+            val monotone = within.isNotEmpty() && within.all { step ->
+                (step.before == value).also { value = step.after }
+            } && value == event.after
+            // A nearby competing run between the same coarse observations leaves this
+            // attribution unresolved, even when a monotonic subset could be selected.
+            val competing = conflicts.any {
+                it.firstChangedTick > event.previousReadTick && it.firstChangedTick <= event.firstChangedTick
+            }
+            if (monotone && !competing && event.before >= verifiedCount) {
+                result += within
+                verifiedCount = event.after
+            } else result += event.copy(status = "unverified_transition", reviewRequired = true)
+        }
+        return result.sortedBy { it.firstChangedTick }
+    }
+
 }

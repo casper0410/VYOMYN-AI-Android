@@ -160,7 +160,7 @@ internal object EditNet {
         val events = scan.candidates.mapIndexedNotNull { i, c ->
             require(c.id == "$expectedSource:${i + 1}" && c.supportFrames > 0)
             require(c.status in setOf("kill_candidate", "gap_review", "multi_kill_review",
-                "counter_reversal", "adaptive_recovery_review") && c.reviewRequired == (c.status != "kill_candidate"))
+                "counter_reversal", "adaptive_recovery_review", "unverified_transition") && c.reviewRequired == (c.status != "kill_candidate"))
             val last = c.lastSupportTick ?: c.firstChangedTick
             val at = pts.binarySearch(last)
             require(at in 0 until pts.lastIndex && pts.binarySearch(c.previousReadTick) >= 0 &&

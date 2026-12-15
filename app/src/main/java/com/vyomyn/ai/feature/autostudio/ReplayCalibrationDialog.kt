@@ -24,6 +24,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.ghost.api.HudRegion
+import com.vyomyn.ai.ghost.api.REPLAY_COUNTER_FIELD
+import com.vyomyn.ai.ghost.api.counterField
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 
@@ -61,10 +63,10 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
     var loading by remember(asset.id) { mutableStateOf(true) }
     var retry by remember(asset.id) { mutableIntStateOf(0) }
     var scrubbing by remember(asset.id) { mutableStateOf(false) }
-    var selection by remember(asset.id) { mutableStateOf(state.replayProfile?.counter) }
+    var selection by remember(asset.id) { mutableStateOf<HudRegion?>(state.replayProfile?.counter ?: REPLAY_COUNTER_FIELD) }
     var nameSelection by remember(asset.id) { mutableStateOf(state.replayProfile?.povRegion) }
-    var lockPlayer by remember(asset.id) { mutableStateOf(nameSelection != null) }
-    var selectingName by remember(asset.id) { mutableStateOf(false) }
+    var lockPlayer by remember(asset.id) { mutableStateOf(nameSelection != null || state.calibrationRequiresPov) }
+    var selectingName by remember(asset.id) { mutableStateOf(state.calibrationRequiresPov) }
     var navigating by remember(asset.id) { mutableStateOf(true) }
     var viewport by remember(asset.id) { mutableStateOf(calibrationViewport(.5, .5, 1.0)) }
     var selectedSlot by remember(asset.id) {
@@ -115,7 +117,7 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
                     TextButton(enabled = enabled, onClick = viewModel::closeCalibration) { Text("Cancel") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = !lockPlayer, enabled = enabled, onClick = {
+                    FilterChip(selected = !lockPlayer, enabled = enabled && !state.calibrationRequiresPov, onClick = {
                         lockPlayer = false; selectingName = false; navigating = true
                     }, label = { Text("HP / Respawn") })
                     FilterChip(selected = lockPlayer, enabled = enabled, onClick = {
@@ -134,7 +136,7 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
                 }
                 Text(if (selectingName && lockPlayer)
                     "Select your own POV. Box the whole player-name field, excluding the kill icon and counter."
-                else "Box the kill counter and its immediate background.",
+                else "Use the suggested box if it surrounds the counter. Draw over the counter to move the box.",
                     style = MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     FilterChip(selected = navigating, enabled = enabled, onClick = { navigating = true }, label = { Text("Zoom / pan") })
@@ -154,7 +156,7 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
                             onViewport = { viewport = it },
                             onMagnify = { viewport = it; navigating = false },
                             onSelect = {
-                                if (selectingName && lockPlayer) nameSelection = it else selection = it
+                                if (selectingName && lockPlayer) nameSelection = it else selection = it.counterField()
                             })
                     } else if (loading || scrubbing || loadedAt != frameTime && previewError == null) {
                         CircularProgressIndicator()

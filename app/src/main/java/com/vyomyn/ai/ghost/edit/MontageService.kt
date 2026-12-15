@@ -43,7 +43,7 @@ internal class MontageService(
         fun exists() = file.exists()
     }
 
-    suspend fun previewMix(doc: ProjectDocument): Preview? {
+    suspend fun previewMix(doc: ProjectDocument, progress: (String, Float?) -> Unit = { _, _ -> }): Preview? {
         if (!com.vyomyn.ai.media.audio.MontageAudio.active(doc)) return null
         var effect: androidx.media3.common.Effect? = null
         val output = File.createTempFile("ghost-preview-", ".wav", context.cacheDir)
@@ -53,7 +53,7 @@ internal class MontageService(
                 val job = coroutineContext
                 try {
                     check(!policy.lowExportMemory()) { "Low memory. Try again later." }
-                    com.vyomyn.ai.media.audio.MontageAudio.render(context,doc,output,{ effect = it }) {
+                    com.vyomyn.ai.media.audio.MontageAudio.render(context, doc, output, { effect = it }, progress) {
                         job.ensureActive()
                         val state = policy.policy.value
                         check(!policy.exportPending && !state.shouldInterruptHeavyBackgroundWork &&
@@ -67,6 +67,17 @@ internal class MontageService(
         } catch (t: Throwable) {
             output.delete()
             throw t
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    suspend fun readScan(projectId: String, sourceSha: String): ReplayEvidence = withContext(Dispatchers.IO) {
+        require(projectId.matches(Regex("[A-Za-z0-9_-]+")) && sourceSha.matches(Regex("[a-f0-9]{64}")))
+        File(storage.projectDir(projectId), "ghost-adaptive-$sourceSha.json").inputStream().buffered().use { input ->
+            Json.decodeFromStream<ReplayEvidence>(input).also {
+                check(it.sourceSha256 == sourceSha)
+                verifyReplay(it)
+            }
         }
     }
 

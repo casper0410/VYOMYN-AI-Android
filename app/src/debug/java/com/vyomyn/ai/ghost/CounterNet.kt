@@ -64,5 +64,15 @@ internal class CounterNet(assets: AssetManager) : AutoCloseable {
         return decode(logits)
     }
 
+    fun hasReliableRead(layout: Int): Boolean {
+        fun confident(name: String): Boolean {
+            val values = logits.getValue(name).single()
+            val best = values.indices.maxBy { values[it] }
+            return values.indices.all { it == best || values[best] - values[it] >= 1f }
+        }
+        return confident("length") && if (layout == 0) confident("centre")
+            else confident("left") && confident("right")
+    }
+
     override fun close() = interpreter.close()
 }

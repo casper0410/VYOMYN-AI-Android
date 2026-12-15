@@ -96,5 +96,6 @@ data class ReplayEvidence(
     val counterRegion: HudRegion? = null,
     val povRegion: HudRegion? = null,
     val povTimeUs: Long? = null,
-    val ownedPovRanges: List<PovRange>? = null
+    val ownedPovRanges: List<PovRange>? = null,
+    val qualificationVersion: Int = 0
 )
