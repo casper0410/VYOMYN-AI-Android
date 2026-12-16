@@ -69,3 +69,8 @@ PY
 # Independently exercise native decoder, frozen CounterNet and invalid calibration.
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeScannerTest "$runner" | tr -d '\r' | tee "$out/scanner-instrumentation.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/scanner-instrumentation.txt"
+
+# Candidate music frontend exercises native PCM, beat features, phrase fit and AAC.
+adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMusicTest "$runner" | tr -d '\r' | tee "$out/music-instrumentation.txt"
+grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/music-instrumentation.txt"
+adb logcat -d -s GhostV1Music:I '*:S' > "$out/music-native.txt"
