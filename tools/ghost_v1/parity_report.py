@@ -32,6 +32,7 @@ CHECKS = [
     ("audio_clip_end", "Exclusive clip boundary and decodable preroll", "contract", "com.vyomyn.ai.media.audio.AudioInputEndReasonTest", "clipEndIsExclusiveAndPrerollRemainsDecodable"),
     ("audio_fallback", "Synthetic natural ending, fade, exact sample count and duck bound", "contract", H, "shortMusicPreservesIntroFadesItsOwnEndingAndPadsToExactLength"),
     ("audio_peak", "Synthetic intersample overshoot detection", "contract", H, "truePeakDetectsSignalOverLimitBetweenSamples"),
+    ("creative_safety_boundaries", "Exact inclusive kill/cut exclusion margins and safe ending selection; selector only", "contract", H, "creativeSelectionProtectsExactKillAndCutMarginsAndSafeEnding"),
     ("motion_kernel", "Synthetic motion coherence and kernel energy", "contract", H, "directionalMotionRequiresCoherentTracksAndConservesKernelWeight"),
     ("creative_requests", "70:30 requests and unavailable-variation fallback", "contract", H, "creativeSchedulingDoesNotClaimUnavailableVariation"),
     ("creative_history", "Retry idempotency and persistence", "contract", P, "historySurvivesReopenAndRetriesDoNotDoubleCount"),

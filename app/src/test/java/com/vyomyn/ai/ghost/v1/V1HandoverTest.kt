@@ -172,6 +172,28 @@ class V1HandoverTest {
         assertTrue(fallback.blur.isEmpty())
     }
 
+    @Test fun creativeSelectionProtectsExactKillAndCutMarginsAndSafeEnding() {
+        val plan = V1EditPlanner.reference(listOf(
+            V1KillAnchor("a", 18_000_000), V1KillAnchor("b", 24_000_000),
+            V1KillAnchor("c", 72_000_000)
+        ), 90_000_000, V1MatchMode.SND)
+        val first = plan.groups.first()
+        val kill = first.killFrames.first()
+        val cut = first.endFrame
+        val allowed = listOf(10L, 11L, 12L, 13L, kill-28, cut-25)
+        val blocked = listOf(kill-27, kill, kill+27, cut-24, cut-1)
+        val rows = (allowed+blocked).distinct().sorted().map {
+            V1MotionEvidence(it, first.id, 5.0, 0.0, .7)
+        }
+        val chosen = V1Creative.choose(plan, rows, emptyList(), blurQualified = true, fadeQualified = true)
+        assertEquals(allowed.sorted(), chosen.blur.map { it.frame })
+        assertEquals(V1Ending.FINAL_FADE, chosen.ending)
+        val last = V1EditPlanner.reference(listOf(V1KillAnchor("tail", 29_000_000)), 30_000_000, V1MatchMode.SND)
+        assertEquals(V1Ending.CLEAN_CUT, V1Creative.choose(last, emptyList(), emptyList(), true, true).ending)
+        assertEquals(V1Ending.CLEAN_CUT, V1Creative.choose(plan, rows, emptyList(), true, false).ending)
+        assertTrue(V1Creative.choose(plan, rows, emptyList(), false, true).blur.isEmpty())
+    }
+
     @Test fun directionalMotionRequiresCoherentTracksAndConservesKernelWeight() {
         assertNull(V1Motion.evidence(30, 1, DoubleArray(14) { 4.0 }, DoubleArray(14)))
         assertNull(V1Motion.evidence(30, 1, DoubleArray(16) { if (it < 8) 4.0 else -4.0 }, DoubleArray(16)))
