@@ -104,11 +104,14 @@ def check(path):
     decoded_samples = len(pcm) // 2
     if not logical_samples <= decoded_samples < logical_samples + 1024:
         raise ValueError(f"Unexpected decoded length: {decoded_samples}/{logical_samples}")
+    # ffprobe prints timestamps to six decimal places. The 60 Hz cadence has
+    # already been independently verified above, so use the exact frame grid
+    # for marker boundary comparisons, without expanding the one-frame limit.
     for index, ((v0, v1), (a0, a1), expected) in enumerate(zip(visual, sonic, MARKERS)):
-        flash, pulse = times[v0], Fraction(a0, 48000)
+        flash, pulse = Fraction(v0, 60), Fraction(a0, 48000)
         if abs(pulse - flash) > Fraction(1, 60) or abs(flash - expected) > Fraction(1, 60):
             raise ValueError(f"Marker {index+1} mismatch: flash={float(flash):.6f}s tone={float(pulse):.6f}s")
-        if abs(Fraction(a1, 48000) - times[v1]) > Fraction(1, 30):
+        if abs(Fraction(a1, 48000) - Fraction(v1, 60)) > Fraction(1, 30):
             raise ValueError(f"Marker {index+1} tail mismatch")
         print(f"marker={index+1} flash={float(flash):.6f}s tone={float(pulse):.6f}s delta={float(pulse-flash)*1000:+.2f}ms")
     print(f"{len(frames)} video frames, {decoded_samples}/{logical_samples} decoded/logical stereo frames")
