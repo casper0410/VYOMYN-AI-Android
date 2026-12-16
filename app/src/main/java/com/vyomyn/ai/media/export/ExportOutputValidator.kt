@@ -106,7 +106,7 @@ object ExportOutputValidator {
                 ).distinct()
                 for (pt in samplePoints) {
                     val bmp = runCatching {
-                        retriever.getFrameAtTime(pt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        retriever.getScaledFrameAtTime(pt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
                     }.getOrNull()
                     if (bmp != null) {
                         decodedCount++
@@ -211,7 +211,7 @@ object ExportOutputValidator {
     }
 
     /**
-     * Publishes a validated local export into MediaStore (Movies/VYOMYN AI) using IS_PENDING
+     * Publishes a validated local export into MediaStore (Movies/VYOMYN Studio) using IS_PENDING
      * and verifies the final `update` call commits cleanly (Audit X5).
      */
     suspend fun saveToGalleryMediaStore(
@@ -230,7 +230,7 @@ object ExportOutputValidator {
                 put(MediaStore.Video.Media.DISPLAY_NAME, safeFileName)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/VYOMYN AI")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/VYOMYN Studio")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
             }

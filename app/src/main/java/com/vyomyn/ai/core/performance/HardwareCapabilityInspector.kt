@@ -158,6 +158,26 @@ object HardwareCapabilityInspector {
         return if (swSupported) CodecSupportVerdict.SOFTWARE_ONLY else CodecSupportVerdict.UNSUPPORTED
     }
 
+    /** Queries coded dimensions and advertised throughput. Opening the selected decoder
+     * in the required color format and decoding a source remain separate checks. */
+    fun probeExactDecode(mime: String, codedWidth: Int, codedHeight: Int, fps: Int): CodecSupportVerdict {
+        require(mime.startsWith("video/") && codedWidth > 0 && codedHeight > 0 && fps > 0)
+        val codecs = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull()
+        if (codecs.isNullOrEmpty()) return CodecSupportVerdict.UNKNOWN_RUNTIME
+        var software = false
+        for (decoder in codecs) {
+            if (decoder.isEncoder || decoder.isAlias || mime !in decoder.supportedTypes) continue
+            val supported = runCatching {
+                decoder.getCapabilitiesForType(mime).videoCapabilities
+                    ?.areSizeAndRateSupported(codedWidth, codedHeight, fps.toDouble()) == true
+            }.getOrDefault(false)
+            if (!supported) continue
+            if (isHardwareAccelerated(decoder)) return CodecSupportVerdict.HARDWARE_SUPPORTED
+            software = true
+        }
+        return if (software) CodecSupportVerdict.SOFTWARE_ONLY else CodecSupportVerdict.UNSUPPORTED
+    }
+
     private fun inspectMime(
         codecs: List<MediaCodecInfo>,
         mime: String,

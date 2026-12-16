@@ -97,6 +97,18 @@ class ResourcePolicyManager(
         val playbackFps: Float
     )
 
+    // A UI refresh lease is not a codec lease. Hold this through native cleanup.
+    internal val mediaStage = kotlinx.coroutines.sync.Mutex()
+    @Volatile internal var exportPending = false
+
+    internal fun lowExportMemory(): Boolean {
+        val runtime = Runtime.getRuntime()
+        val available = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
+        val info = ActivityManager.MemoryInfo()
+        activityManager?.getMemoryInfo(info)
+        return info.lowMemory || policy.value.lowMemoryPressure || available < 32L * 1024 * 1024
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + schedulerDispatcher)
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -239,7 +251,8 @@ class ResourcePolicyManager(
     }
 
     fun onTrimMemory(level: Int) {
-        val underPressure = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+        val underPressure = level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
         _policy.update { current ->
             recomputeDerivedPolicies(current.copy(lowMemoryPressure = underPressure))
         }

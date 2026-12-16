@@ -3,7 +3,10 @@ package com.vyomyn.ai.media.timeline
 import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.Effect
+import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
@@ -17,6 +20,7 @@ import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import com.vyomyn.ai.domain.model.ProjectDocument
 import com.vyomyn.ai.domain.model.TransitionType
+import com.vyomyn.ai.ghost.sniper.SniperMotion
 import com.vyomyn.ai.media.effects.VyomynColorMatrixEffect
 import com.vyomyn.ai.media.effects.VyomynGainFadeAudioProcessor
 import com.vyomyn.ai.media.effects.VyomynKeyframeAndMotionMatrixEffect
@@ -54,7 +58,9 @@ object Media3CompositionCompiler {
         doc: ProjectDocument,
         context: Context? = null,
         reversedClipFiles: Map<String, File> = emptyMap(),
-        mixedAudioTrackFile: File? = null
+        mixedAudioTrackFile: File? = null,
+        creative: Effect? = null,
+        montagePreview: Boolean = false
     ): Result<CompilationResult> {
         return runCatching {
             require(doc.videoClips.isNotEmpty()) { "Project contains no video clips to export." }
@@ -69,6 +75,7 @@ object Media3CompositionCompiler {
                 .filter { it.trackIndex == 0 }
                 .sortedBy { it.timelineStartUs }
 
+            val sniperRamps = SniperMotion.ramps(doc)
             val editedVideoItems = primaryClips.map { clip ->
                 val asset = assetsById[clip.assetId]
                     ?: throw IllegalStateException("Missing media reference for clip ${clip.id}")
@@ -92,12 +99,7 @@ object Media3CompositionCompiler {
                 val mediaItemBuilder = MediaItem.Builder().setUri(mediaUri)
                 // Reversed temp MP4 is already trimmed to [sourceStartUs, sourceEndUs]
                 if (!clip.isFreezeFrame && reversedFile == null) {
-                    mediaItemBuilder.setClippingConfiguration(
-                        MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionUs(clip.sourceStartUs)
-                            .setEndPositionUs(clip.sourceEndUs)
-                            .build()
-                    )
+                    mediaItemBuilder.setClippingConfiguration(clip.mediaRange())
                 }
 
                 val videoEffects = ArrayList<Effect>()
@@ -160,7 +162,20 @@ object Media3CompositionCompiler {
 
                 // 7. Constant Speed or Piecewise Speed Ramp via canonical TimelineTimeMap
                 val hasSpeedRamp = clip.speedRampPoints.size >= 2
-                if (!clip.isFreezeFrame && (hasSpeedRamp || kotlin.math.abs(clip.speed - 1f) > 0.01f)) {
+                val sniperRamp = sniperRamps[clip.id]
+                if (sniperRamp != null) {
+                    val provider = object : SpeedProvider {
+                        override fun getSpeed(timeUs: Long) = sniperRamp.rateAt(timeUs).also { rate ->
+                            if (rate != 1f) com.vyomyn.ai.feature.diagnostics.BenchmarkTrace.hit("Render.sniperSpeedProvider", rate.toString())
+                        }
+                        override fun getNextSpeedChangeTimeUs(timeUs: Long) =
+                            sniperRamp.nextChangeAfter(timeUs) ?: C.TIME_UNSET
+                    }
+                    // Preview maps samples before scheduling; export maps decoded frame
+                    // timestamps independently of the removed source audio track.
+                    videoEffects.add(if (montagePreview) Effects.createExperimentalSpeedChangingEffect(provider).second
+                        else SpeedChangeEffect(provider))
+                } else if (!clip.isFreezeFrame && (hasSpeedRamp || kotlin.math.abs(clip.speed - 1f) > 0.01f)) {
                     val speedProvider = VyomynSpeedProvider(
                         clipSourceDurationUs = clip.sourceDurationUs,
                         constantSpeed = clip.speed,
@@ -187,9 +202,11 @@ object Media3CompositionCompiler {
                 }
 
                 val itemBuilder = EditedMediaItem.Builder(mediaItemBuilder.build())
-                    .setRemoveAudio(clip.muted || clip.isFreezeFrame || reversedFile != null)
+                    .setRemoveAudio((mixedAudioTrackFile != null &&
+                        com.vyomyn.ai.media.audio.MontageAudio.active(doc)) || clip.muted || clip.isFreezeFrame || reversedFile != null)
                     .setEffects(Effects(audioProcessors, videoEffects))
 
+                if (montagePreview) itemBuilder.setDurationUs(maxOf(asset.durationUs, clip.sourceEndUs))
                 if (clip.isFreezeFrame) {
                     itemBuilder.setDurationUs(clip.timelineDurationUs)
                     itemBuilder.setFrameRate(targetFps)
@@ -207,6 +224,7 @@ object Media3CompositionCompiler {
                     .build()
                 val editedAudio = EditedMediaItem.Builder(mixedItem)
                     .setRemoveVideo(true)
+                    .apply { if (montagePreview) setDurationUs(doc.totalDurationUs) }
                     .build()
                 sequences.add(
                     EditedMediaItemSequence.Builder(listOf(editedAudio))
@@ -257,16 +275,23 @@ object Media3CompositionCompiler {
 
             // Global Composition-level Presentation (exact aspect ratio & resolution), Frame-rate cadence, & Timed Overlays
             val globalVideoEffects = ArrayList<Effect>()
-            globalVideoEffects.add(
-                Presentation.createForWidthAndHeight(
-                    outW,
-                    outH,
-                    Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+            creative?.let { globalVideoEffects.add(it) }
+            if (!montagePreview) {
+                globalVideoEffects.add(
+                    Presentation.createForWidthAndHeight(
+                        outW,
+                        outH,
+                        when (doc.exportSettings.aspectRatio) {
+                            com.vyomyn.ai.domain.model.AspectRatio.RATIO_9_16,
+                            com.vyomyn.ai.domain.model.AspectRatio.RATIO_1_1 -> Presentation.LAYOUT_SCALE_TO_FIT
+                            else -> Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                        }
+                    )
                 )
-            )
-            globalVideoEffects.add(
-                FrameDropEffect.createDefaultFrameDropEffect(targetFps.toFloat())
-            )
+                globalVideoEffects.add(
+                    FrameDropEffect.createDefaultFrameDropEffect(targetFps.toFloat())
+                )
+            }
             VyomynOverlayFactory.buildOverlayEffect(
                 context = context,
                 textOverlays = doc.textOverlays,

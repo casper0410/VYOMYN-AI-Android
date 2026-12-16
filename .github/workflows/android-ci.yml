@@ -2,12 +2,17 @@ name: VYOMYN AI Android CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, integration/ghost-v2, diagnostics/device-benchmarks ]
   pull_request:
     branches: [ main ]
 
 permissions:
   contents: read
+
+# Combined integration APK enables Small0; standalone Gradle default remains DSP-only.
+env:
+  ORG_GRADLE_PROJECT_ghostBeatThis: ${{ (github.head_ref == 'integration/ghost-v2' || github.ref == 'refs/heads/integration/ghost-v2' || github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks') && 'true' || 'false' }}
+  ORG_GRADLE_PROJECT_vyomynDiagnostics: ${{ (github.head_ref == 'integration/ghost-v2' || github.ref == 'refs/heads/integration/ghost-v2' || github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks') && 'true' || 'false' }}
 
 concurrency:
   group: vyomyn-android-ci-${{ github.ref }}
@@ -30,12 +35,19 @@ jobs:
           test -f gradle/wrapper/gradle-wrapper.jar
           test -f gradle/wrapper/gradle-wrapper.properties
 
+      - name: Verify the frozen CounterNet source asset
+        shell: bash
+        run: |
+          printf '%s  %s\n' 'bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a' \
+            'app/src/debug/assets/counternet_v03_fp32.tflite' | sha256sum --check
+
       - name: Run syntax-aware policy guard and fixture self-tests
         shell: bash
         run: python3 .github/scripts/policy_check.py
 
   build-and-verify:
     name: Build, Unit Tests, Lint & Verified Debug APK
+    needs: [ policy ]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -52,7 +64,17 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run JVM & Robolectric Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: |
+          ./gradlew :app:testDebugUnitTest --stacktrace
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in pathlib.Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml")]
+          assert suites
+          print("JVM totals", {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")})
+          for s in suites:
+              if any(k in s.get("name", "") for k in ("BeatSync", "Counter", "EditNet", "StreamingPcm", "Step56", "GhostV1")):
+                  print("Suite", s.get("name"), s.get("tests"), "skipped", s.get("skipped"))
+          PY
 
       - name: Run Android Lint (Debug & Release)
         run: ./gradlew :app:lintDebug :app:lintRelease --stacktrace
@@ -85,8 +107,57 @@ jobs:
             exit 1
           fi
 
+          signer="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)"
+          "$signer" verify --print-certs "$APK"
           (cd app/build/outputs/apk/debug && sha256sum app-debug.apk > app-debug.apk.sha256)
           cat app/build/outputs/apk/debug/app-debug.apk.sha256
+
+      - name: Inspect DSP release package on GHOST integration
+        if: github.head_ref == 'integration/ghost-v2'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease -PghostBeatThis=false --stacktrace
+          mapfile -t packages < <(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk')
+          test "${#packages[@]}" -eq 1
+          apk="${packages[0]}"
+          aapt="$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt | sort -V | tail -1)"
+          zipalign="$(find "$ANDROID_SDK_ROOT/build-tools" -name zipalign | sort -V | tail -1)"
+          mkdir -p app/build/reports
+          {
+            sha256sum "$apk"
+            "$aapt" dump badging "$apk" | sed -n '1p'
+            permissions="$("$aapt" dump permissions "$apk")"
+            printf '%s\n' "$permissions"
+            if grep -Fq 'android.permission.INTERNET' <<< "$permissions"; then exit 1; fi
+            entries="$(unzip -Z1 "$apk")"
+            if grep -Eq '(small0-.*\.onnx|libonnxruntime|counternet_v03_fp32\.tflite)' <<< "$entries"; then exit 1; fi
+            unzip -tq "$apk"
+            "$zipalign" -c -P 16 4 "$apk"
+            echo 'DSP release packaging verified. Release signing is outside this CI check.'
+          } | tee app/build/reports/ghost-dsp-release.txt
+
+      - name: Check GHOST integration binary packaging
+        if: github.head_ref == 'integration/ghost-v2' || github.ref == 'refs/heads/integration/ghost-v2' || github.head_ref == 'diagnostics/device-benchmarks' || github.ref == 'refs/heads/diagnostics/device-benchmarks'
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          aapt2="$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt2 | sort -V | tail -1)"
+          python3 tools/beat_this/verify_apk.py "$apk" --build-tools "$(dirname "$aapt2")" --mode small0
+          if [ "$ORG_GRADLE_PROJECT_vyomynDiagnostics" = true ]; then
+            "$aapt2" dump badging "$apk" | grep -F "package: name='com.aistudio.vyomynai.vymnkr.diagnostics'"
+          fi
+          python3 - "$apk" <<'PY'
+          import hashlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              with apk.open("assets/counternet_v03_fp32.tflite") as model:
+                  assert hashlib.file_digest(model, "sha256").hexdigest() == "bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
+              arm64 = [entry.lower() for entry in apk.namelist() if entry.startswith("lib/arm64-v8a/")]
+              assert "lib/arm64-v8a/liblitert.so" in arm64, arm64
+              assert any("litertlm" in entry for entry in arm64), arm64
+          print("Frozen CounterNet checksum and arm64 CounterNet and LiteRT-LM runtime entries verified.")
+          PY
 
       - name: Upload Sanitized Diagnostics (Always on Failure)
         if: failure()
@@ -108,37 +179,10 @@ jobs:
           path: |
             app/build/reports/lint-results-debug.xml
             app/build/reports/lint-results-release.xml
+            app/build/reports/ghost-dsp-release.txt
             app/build/outputs/apk/debug/app-debug.apk.sha256
           if-no-files-found: warn
           retention-days: 14
-
-  publish-debug-apk:
-    name: Publish Verified Debug APK
-    needs: [ policy, build-and-verify ]
-    if: success()
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build and Checksum Verified Debug APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./gradlew :app:assembleDebug --stacktrace
-          cd app/build/outputs/apk/debug
-          test -s app-debug.apk
-          sha256sum app-debug.apk > app-debug.apk.sha256
 
       - name: Upload Verified Debug APK Artifact
         uses: actions/upload-artifact@v4

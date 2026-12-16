@@ -1,6 +1,10 @@
 package com.vyomyn.ai.media.playback
 
+import android.annotation.SuppressLint
 import android.content.Context
+import com.vyomyn.ai.media.timeline.mediaRange
+import com.vyomyn.ai.media.timeline.Media3CompositionCompiler
+import androidx.media3.transformer.CompositionPlayer
 import android.net.Uri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -28,6 +32,7 @@ data class PreviewPlaybackEvents(
  * Isolated media preview interface supporting proxy-backed smooth preview, canonical TimelineTimeMap
  * seeking, frame stepping, playhead preservation across edits, and real ExoPlayer events (Audit E10, D2, P1).
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 interface MediaPreviewController {
     val player: Player?
     val events: StateFlow<PreviewPlaybackEvents>
@@ -38,14 +43,45 @@ interface MediaPreviewController {
     fun togglePlayPause(): Boolean
     fun applyClipPlaybackParams(clip: VideoClip)
     fun currentTimelinePositionUs(doc: ProjectDocument): Long
+    fun setMontageAudio(file: File?, effect: androidx.media3.common.Effect? = null) = Unit
     fun release()
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@SuppressLint("RestrictedApi")
 class ExoPlayerPreviewController(
-    private val context: Context
+    private val context: Context, private val montage: Boolean = false
 ) : MediaPreviewController {
 
+    private val transport by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private var fadingOut = false
+
+    // Only transport edges use a player gain ramp. All creative gain is in PCM.
+    private fun ramp(p: Player, to: Float, done: () -> Unit = {}) {
+        transport.removeCallbacksAndMessages(null)
+        val from = p.volume
+        fadingOut = to == 0f
+        fun step(n: Int) {
+            if (player !== p) return
+            p.volume = from + (to-from)*n/6f
+            if (n == 6) {
+                fadingOut = false
+                done()
+            } else transport.postDelayed({ step(n+1) },5)
+        }
+        step(1)
+    }
+
+    private val automaticTransport get() = montage || mix != null
+    private var mix: File? = null
+    private var creative: androidx.media3.common.Effect? = null
+    override fun setMontageAudio(file: File?, effect: androidx.media3.common.Effect?) {
+        if (mix != file) lastPreparedSignature = null
+        creative = effect
+        mix = file
+    }
     private var exoPlayer: ExoPlayer? = null
+    private var compositionPlayer: CompositionPlayer? = null
     private var lastPreparedSignature: String? = null
     private var orderedClips: List<VideoClip> = emptyList()
 
@@ -53,10 +89,13 @@ class ExoPlayerPreviewController(
     override val events: StateFlow<PreviewPlaybackEvents> = _events.asStateFlow()
 
     override val player: Player?
-        get() = exoPlayer
+        get() = compositionPlayer ?: exoPlayer
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (automaticTransport && isPlaying && !fadingOut) player?.let { p ->
+                if (p.volume < 1f) ramp(p,1f)
+            }
             _events.value = _events.value.copy(isPlaying = isPlaying, ended = false)
         }
 
@@ -67,21 +106,28 @@ class ExoPlayerPreviewController(
                 isPlaying = if (playbackState == Player.STATE_ENDED) false else _events.value.isPlaying
             )
             if (playbackState == Player.STATE_ENDED) {
-                exoPlayer?.playWhenReady = false
+                player?.playWhenReady = false
             }
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            android.util.Log.e("VyomynPreview", "Playback failed (${error.errorCodeName})", error)
+            val cause = generateSequence<Throwable>(error) { it.cause }.take(8).last()
             _events.value = _events.value.copy(
                 isPlaying = false,
                 isBuffering = false,
-                errorMessage = error.message ?: "Preview playback error"
+                errorMessage = "Preview stopped (${error.errorCodeName}, ${cause.javaClass.simpleName}). " +
+                    "Retry playback. If it persists, reopen the saved project."
             )
         }
     }
 
     private fun ensurePlayer(): ExoPlayer {
         return exoPlayer ?: ExoPlayer.Builder(context)
+            .apply {
+                if (montage || mix != null) setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                    .setTargetBufferBytes(16 * 1024 * 1024).build())
+            }
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -110,19 +156,43 @@ class ExoPlayerPreviewController(
         val assetsById = doc.assets.associateBy { it.id }
         // Signature includes asset URI, availability, managed copy, and proxy path so relinking or
         // proxy generation immediately refreshes playback (Audit D2, P1).
-        val signature = primary.joinToString("|") { c ->
+        val signature = primary.joinToString("|",prefix = "${doc.hasPinnedMontage}|") { c ->
             val a = assetsById[c.assetId]
             val proxy = proxyPathsByAssetId[c.assetId].orEmpty()
             "${c.id}:${c.assetId}:${a?.isMissing}:${a?.uriString}:${a?.managedCopyPath}:$proxy:${c.sourceStartUs}:${c.sourceEndUs}:${c.speed}:${c.speedRampPoints.size}:${c.muted}:${c.volume}"
         }
-        if (signature == lastPreparedSignature && exoPlayer != null) return
-        lastPreparedSignature = signature
-
+        if (signature == lastPreparedSignature && player != null) return
+        if (doc.hasPinnedMontage) {
+            val audio = mix
+            require(!com.vyomyn.ai.media.audio.MontageAudio.active(doc) || (audio != null && audio.length() > 44)) {
+                "Reopen the montage to prepare its soundtrack."
+            }
+            val compiled = Media3CompositionCompiler.compileForExport(doc, context,
+                mixedAudioTrackFile = audio, creative = creative, montagePreview = true).getOrThrow()
+            val wasPlaying = player?.isPlaying == true
+            releasePlayers()
+            _events.value = PreviewPlaybackEvents()
+            val arranged = CompositionPlayer.Builder(context).build()
+            compositionPlayer = arranged
+            try {
+                arranged.setComposition(compiled.composition)
+                arranged.addListener(playerListener)
+                arranged.prepare()
+                if ((preservePlayheadUs ?: 0L) > 0) arranged.seekTo(requireNotNull(preservePlayheadUs) / 1_000)
+                arranged.playWhenReady = wasPlaying
+                lastPreparedSignature = signature
+            } catch (failure: Throwable) {
+                releasePlayers()
+                throw failure
+            }
+            return
+        }
+        if (compositionPlayer != null) releasePlayers()
         val p = ensurePlayer()
         val mediaItems = primary.mapNotNull { clip ->
             val asset = assetsById[clip.assetId] ?: return@mapNotNull null
             if (asset.isMissing) return@mapNotNull null
-            val proxyPath = proxyPathsByAssetId[clip.assetId]?.takeIf { File(it).exists() && File(it).length() > 0L }
+            val proxyPath = proxyPathsByAssetId[clip.assetId]?.takeIf { !doc.hasPinnedMontage && File(it).exists() && File(it).length() > 0L }
             val uri = when {
                 proxyPath != null -> Uri.fromFile(File(proxyPath))
                 !asset.managedCopyPath.isNullOrBlank() -> Uri.fromFile(File(asset.managedCopyPath))
@@ -131,12 +201,7 @@ class ExoPlayerPreviewController(
             MediaItem.Builder()
                 .setMediaId(clip.id)
                 .setUri(uri)
-                .setClippingConfiguration(
-                    MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionMs(clip.sourceStartUs / 1000L)
-                        .setEndPositionMs(clip.sourceEndUs / 1000L)
-                        .build()
-                )
+                .setClippingConfiguration(clip.mediaRange())
                 .build()
         }
 
@@ -148,7 +213,7 @@ class ExoPlayerPreviewController(
 
         val wasPlaying = p.isPlaying
         _events.value = _events.value.copy(errorMessage = null, ended = false)
-        p.setMediaItems(mediaItems, /* resetPosition = */ true)
+        p.setMediaItems(mediaItems, true)
         p.prepare()
         if (preservePlayheadUs != null && preservePlayheadUs > 0L) {
             seekToTimelineUs(preservePlayheadUs, doc)
@@ -156,9 +221,20 @@ class ExoPlayerPreviewController(
             primary.firstOrNull()?.let { applyClipPlaybackParams(it) }
         }
         p.playWhenReady = wasPlaying
+        lastPreparedSignature = signature
     }
 
     override fun seekToTimelineUs(timelineUs: Long, doc: ProjectDocument) {
+        compositionPlayer?.let {
+            fun seek() {
+                transport.removeCallbacksAndMessages(null)
+                fadingOut = false
+                it.seekTo(timelineUs.coerceIn(0L, doc.totalDurationUs) / 1_000L)
+                if (it.isPlaying) ramp(it, 1f)
+            }
+            if (it.isPlaying) ramp(it, 0f, ::seek) else seek()
+            return
+        }
         val p = exoPlayer ?: return
         if (orderedClips.isEmpty()) return
         val targetIndex = orderedClips.indexOfFirst { clip ->
@@ -171,8 +247,19 @@ class ExoPlayerPreviewController(
         val sourceOffsetMs = (sourceOffsetUs / 1000L).coerceIn(0L, (clip.sourceDurationUs / 1000L).coerceAtLeast(0L))
 
         if (targetIndex < p.mediaItemCount) {
-            p.seekTo(targetIndex, sourceOffsetMs)
-            applyClipPlaybackParams(clip)
+            if (automaticTransport) {
+                fun seek() {
+                    transport.removeCallbacksAndMessages(null)
+                    fadingOut = false
+                    p.volume = 0f
+                    p.seekTo(targetIndex,sourceOffsetMs)
+                    if (p.isPlaying) ramp(p,1f)
+                }
+                if (p.isPlaying) ramp(p,0f,::seek) else seek()
+            } else {
+                p.seekTo(targetIndex, sourceOffsetMs)
+                applyClipPlaybackParams(clip)
+            }
         }
     }
 
@@ -192,21 +279,36 @@ class ExoPlayerPreviewController(
     }
 
     override fun setPlaying(play: Boolean) {
-        val p = exoPlayer ?: return
+        val p = player ?: return
         if (play && p.playbackState == Player.STATE_ENDED) {
             p.seekTo(0, 0L)
         }
-        p.playWhenReady = play
+        if (automaticTransport && !play && p.isPlaying) {
+            ramp(p,0f) { p.pause() }
+        } else {
+            if (automaticTransport) {
+                transport.removeCallbacksAndMessages(null)
+                fadingOut = false
+                if (play && !p.isPlaying) p.volume = 0f
+                if (play && p.isPlaying) ramp(p,1f)
+            }
+            p.playWhenReady = play
+        }
     }
 
     override fun togglePlayPause(): Boolean {
-        val p = exoPlayer ?: return false
+        val p = player ?: return false
+        if (automaticTransport) {
+            val play = fadingOut || !p.playWhenReady || p.playbackState == Player.STATE_ENDED
+            setPlaying(play)
+            return play
+        }
         if (p.playbackState == Player.STATE_ENDED) {
             p.seekTo(0, 0L)
             p.playWhenReady = true
             return true
         }
-        val next = !p.isPlaying
+        val next = !p.playWhenReady
         p.playWhenReady = next
         return next
     }
@@ -220,6 +322,7 @@ class ExoPlayerPreviewController(
     }
 
     override fun currentTimelinePositionUs(doc: ProjectDocument): Long {
+        compositionPlayer?.let { return (it.currentPosition * 1_000L).coerceIn(0L, doc.totalDurationUs) }
         val p = exoPlayer ?: return 0L
         val idx = p.currentMediaItemIndex
         val clip = orderedClips.getOrNull(idx) ?: return 0L
@@ -228,12 +331,23 @@ class ExoPlayerPreviewController(
         return (clip.timelineStartUs + timelineOffsetUs).coerceIn(0L, doc.totalDurationUs.coerceAtLeast(0L))
     }
 
-    override fun release() {
+    private fun releasePlayers() {
+        transport.removeCallbacksAndMessages(null)
+        fadingOut = false
         runCatching {
-            exoPlayer?.removeListener(playerListener)
-            exoPlayer?.release()
+            player?.removeListener(playerListener)
+            player?.release()
         }
+        compositionPlayer = null
         exoPlayer = null
+    }
+
+    override fun release() {
+        if (automaticTransport) transport.removeCallbacksAndMessages(null)
+        fadingOut = false
+        creative = null
+        mix = null
+        releasePlayers()
         lastPreparedSignature = null
         orderedClips = emptyList()
         _events.value = PreviewPlaybackEvents()

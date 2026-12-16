@@ -2,6 +2,7 @@ package com.vyomyn.ai.core.designsystem
 
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -49,7 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Authoritative VYOMYN AI Obsidian Header matching 01_home_authoritative.png and 04_settings_ghost.png:
+ * Authoritative VYOMYN Studio Obsidian Header matching 01_home_authoritative.png and 04_settings_ghost.png:
  * —— OBSIDIAN ——
  * VYOMYN  ΛI (custom wide geometric vector wordmark with metallic silver vertical sheen + fiery orange ΛI)
  * On-Device AI Video Studio
@@ -94,7 +95,7 @@ fun ObsidianBrandHeader(
 
         Spacer(modifier = Modifier.height(if (compact) 12.dp else 16.dp))
 
-        // Exact wide geometric vector wordmark: VYOMYN (metallic silver) + ΛI (fiery orange)
+        // Exact wide geometric vector wordmark: VYOMYN (metallic silver) + Studio (fiery orange)
         VyomynWordmarkLogo(
             height = if (compact) 22.dp else 27.dp,
             modifier = Modifier.testTag("vyomyn_wordmark_logo")
@@ -135,7 +136,7 @@ fun ObsidianBrandHeader(
 
 /**
  * Custom wide geometric vector wordmark matching 01_home_authoritative.png:
- * Bold, wide-stanced metallic silver `V Y O M Y N` paired with matching-height orange `Λ I`.
+ * Bold, wide-stanced metallic silver `V Y O M Y N` paired with matching-height orange `Studio`.
  */
 @Composable
 fun VyomynWordmarkLogo(
@@ -143,12 +144,12 @@ fun VyomynWordmarkLogo(
     height: Dp = 27.dp
 ) {
     // Aspect ratio 9.8 : 1 matches the exact wide geometric letter proportions in 01_home_authoritative.png
-    val width = height * 9.8f
+    val width = height * 10.1f
     Canvas(
         modifier = modifier
             .width(width)
             .height(height)
-            .semantics { contentDescription = "VYOMYN AI" }
+            .semantics { contentDescription = "VYOMYN Studio" }
     ) {
         val h = size.height
         val s = h / 27f // logical unit scale (264.6 x 27 logical grid)
@@ -246,24 +247,12 @@ fun VyomynWordmarkLogo(
             metallicBrush
         )
 
-        // 7. Λ — signature fiery orange AI chevron (x: 219..245)
-        strokeGlyph(
-            Path().apply {
-                moveTo(220.0f * s, bot)
-                lineTo(232.8f * s, top)
-                lineTo(245.5f * s, bot)
-            },
-            orangeBrush
-        )
-
-        // 8. I — crisp vertical orange bar (x: 256)
-        drawLine(
-            brush = orangeBrush,
-            start = Offset(256.5f * s, top - 0.8f * s),
-            end = Offset(256.5f * s, bot + 0.8f * s),
-            strokeWidth = strokeW,
-            cap = StrokeCap.Butt
-        )
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.rgb(255, 136, 52)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            textSize = 17f * s
+        }
+        drawContext.canvas.nativeCanvas.drawText("Studio", 213f * s, bot, paint)
     }
 }
 

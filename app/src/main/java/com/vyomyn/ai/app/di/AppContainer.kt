@@ -12,6 +12,9 @@ import com.vyomyn.ai.data.repository.ProjectRepository
 import com.vyomyn.ai.data.storage.ProjectStorageManager
 import com.vyomyn.ai.ghost.api.GhostEngineGateway
 import com.vyomyn.ai.ghost.integration.LocalGhostEngineGateway
+import com.vyomyn.ai.ghost.v1.CreativeHistoryStore
+import com.vyomyn.ai.ghost.v1.V1MediaWorkspace
+import java.io.File
 import com.vyomyn.ai.media.audio.VoiceOverRecorder
 import com.vyomyn.ai.media.export.Media3ExportBackend
 import com.vyomyn.ai.media.export.MediaExportBackend
@@ -42,11 +45,14 @@ class AppContainer(context: Context) {
     val storageManager: ProjectStorageManager = ProjectStorageManager(appContext)
     val preferencesRepository: VyomynPreferencesRepository = VyomynPreferencesRepository(appContext)
     val resourcePolicyManager: ResourcePolicyManager = ResourcePolicyManager(appContext)
+    internal val creativeHistory = CreativeHistoryStore({ File(appContext.noBackupFilesDir, "ghost-v1") })
+    internal val ghostV1MediaWorkspace = V1MediaWorkspace(storageManager, resourcePolicyManager)
     val projectRepository: ProjectRepository = ProjectRepository(
         projectDao = database.projectDao(),
         jobDao = database.processingJobDao(),
         storage = storageManager
     )
+    internal val montageService = com.vyomyn.ai.ghost.edit.MontageService(appContext, storageManager, resourcePolicyManager)
     val mediaImportManager: MediaImportManager = MediaImportManager(appContext, storageManager)
     val proxyMediaManager: ProxyMediaManager = ProxyMediaManager(appContext, storageManager, resourcePolicyManager)
     val voiceOverRecorder: VoiceOverRecorder = VoiceOverRecorder(appContext, storageManager)
@@ -58,9 +64,15 @@ class AppContainer(context: Context) {
         storage = storageManager,
         exportBackend = exportBackend,
         resourcePolicyManager = resourcePolicyManager,
-        preferencesRepository = preferencesRepository
+        preferencesRepository = preferencesRepository,
+        prepareExport = {
+            proxyMediaManager.cancelActiveProxyGeneration()
+            mediaImportManager.clearMemoryCaches()
+        }
     )
-    val ghostGateway: GhostEngineGateway = LocalGhostEngineGateway(storageManager)
+    val ghostGateway: GhostEngineGateway = LocalGhostEngineGateway(
+        storageManager, policy = resourcePolicyManager, scanner = com.vyomyn.ai.ghost.replayAnalyzer(appContext, storageManager, resourcePolicyManager)
+    )
 
     private val _deviceCapabilities = MutableStateFlow(unprobedCapabilities())
     val deviceCapabilitiesFlow: StateFlow<DeviceMediaCapabilities> = _deviceCapabilities.asStateFlow()
@@ -72,7 +84,7 @@ class AppContainer(context: Context) {
     private val _reconciledInterruptedCount = MutableStateFlow(0)
     val reconciledInterruptedCount: StateFlow<Int> = _reconciledInterruptedCount.asStateFlow()
 
-    fun createPreviewController(): MediaPreviewController = ExoPlayerPreviewController(appContext)
+    fun createPreviewController(montage: Boolean = false): MediaPreviewController = ExoPlayerPreviewController(appContext, montage)
 
     fun initializeStartupAsync() {
         appScope.launch {
@@ -110,6 +122,7 @@ class AppContainer(context: Context) {
     }
 
     fun onAppBackgrounded() {
+        ghostGateway.operationCoordinator.cancelActiveOperation()
         appScope.launch {
             projectRepository.flushAllPendingSaves()
         }

@@ -19,6 +19,9 @@ import com.vyomyn.ai.media.effects.BoundedVideoReverser
 import com.vyomyn.ai.media.timeline.CompositionPreflightValidator
 import com.vyomyn.ai.media.timeline.Media3CompositionCompiler
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -75,7 +78,7 @@ class Media3ExportBackend(
         val workDir = File(tempOutputFile.parentFile, "work_${cancellationToken.jobId}").apply { mkdirs() }
         try {
             // 1. Run single preflight validator before doing any heavy work (Audit H1, X1, X3)
-            onProgress(0.02f, "Validating timeline, assets & device codec support...")
+            onProgress(Float.NaN, "Validating timeline, assets & device codec support...")
             val caps = HardwareCapabilityInspector.inspect()
             val preflight = CompositionPreflightValidator.validate(doc, caps)
             if (!preflight.isValid) {
@@ -93,7 +96,7 @@ class Media3ExportBackend(
             val reversedClips = doc.videoClips.filter { it.isReversed && !it.isFreezeFrame }
             val reversedFiles = HashMap<String, File>()
             if (reversedClips.isNotEmpty()) {
-                onProgress(0.04f, "Reversing ${reversedClips.size} clip(s) via bounded GOP pass...")
+                onProgress(Float.NaN, "Reversing ${reversedClips.size} clip(s) via bounded GOP pass...")
                 for ((idx, clip) in reversedClips.withIndex()) {
                     if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
                     val asset = assetsById[clip.assetId]
@@ -114,20 +117,22 @@ class Media3ExportBackend(
                         )
                     }
                     reversedFiles[clip.id] = revRes.getOrThrow()
-                    onProgress(0.04f + ((idx + 1).toFloat() / reversedClips.size) * 0.06f, "Reversed clip ${idx + 1}/${reversedClips.size}")
+                    onProgress((idx + 1).toFloat() / reversedClips.size, "Reversed clip ${idx + 1}/${reversedClips.size}")
                 }
             }
             if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
 
             // 3. Synchronized floating-point PCM multi-track audio mix (Audit E17, E18)
+            var creative: androidx.media3.common.Effect? = null
             var mixedAudioWav: File? = null
-            if (doc.audioClips.any { !it.muted }) {
-                onProgress(0.11f, "Mixing multi-track audio at exact timeline offsets...")
+            if (com.vyomyn.ai.media.audio.MontageAudio.active(doc) || doc.audioClips.any { !it.muted }) {
+                onProgress(Float.NaN, "Mixing multi-track audio at exact timeline offsets...")
                 val wavTarget = File(workDir, "mixed_audio.wav")
                 val mixRes = VyomynMultiTrackAudioMixer.mixProjectAudioClipsToWav(
                     context = context,
                     doc = doc,
                     outputWavFile = wavTarget,
+                    effect = { creative = it },
                     cancellationToken = cancellationToken
                 )
                 if (mixRes.isFailure) {
@@ -142,12 +147,12 @@ class Media3ExportBackend(
             if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
 
             // 4. Compile Media3 Composition with all GPU shaders, timed overlays & frame cadence
-            onProgress(0.14f, "Compiling timeline composition...")
+            onProgress(Float.NaN, "Compiling timeline composition...")
             val compiledResult = Media3CompositionCompiler.compileForExport(
                 doc = doc,
                 context = context,
                 reversedClipFiles = reversedFiles,
-                mixedAudioTrackFile = mixedAudioWav
+                mixedAudioTrackFile = mixedAudioWav, creative = creative
             )
             if (compiledResult.isFailure) {
                 return ExportBackendOutcome.Failure(
@@ -179,7 +184,7 @@ class Media3ExportBackend(
             }
 
             // 6. Strict post-export stream & frame validation BEFORE promoting to final path (Audit X4)
-            onProgress(0.96f, "Validating exported dimensions, duration, audio & frames...")
+            onProgress(Float.NaN, "Validating exported dimensions, duration, audio & frames...")
             val validation = ExportOutputValidator.validateFile(
                 file = tempOutputFile,
                 expectedWidth = compiled.outputWidth,
@@ -200,15 +205,21 @@ class Media3ExportBackend(
                 return ExportBackendOutcome.Cancelled
             }
 
+            val audit = try {
+                val pacing = OutputPacing.audit(tempOutputFile,doc,cancellationToken)
+                if (com.vyomyn.ai.media.audio.MontageAudio.active(doc)) {
+                    onProgress(Float.NaN, "Checking decoded stereo peaks")
+                    listOf(pacing,VyomynMultiTrackAudioMixer.inspectAac(context,tempOutputFile,cancellationToken))
+                } else listOf(pacing)
+            } catch (e: Exception) {
+                if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
+                return ExportBackendOutcome.Failure("OUTPUT_PACING_FAILED",e.message ?: "Output timing validation failed.")
+            }
+            if (cancellationToken.isCancelled) return ExportBackendOutcome.Cancelled
             // 7. Atomic promotion to final unique output path
             finalOutputFile.parentFile?.mkdirs()
-            if (finalOutputFile.exists()) finalOutputFile.delete()
-            val promoted = tempOutputFile.renameTo(finalOutputFile) || runCatching {
-                tempOutputFile.copyTo(finalOutputFile, overwrite = true)
-                tempOutputFile.delete()
-                true
-            }.getOrDefault(false)
-
+            // Both locations are app-private on the same volume. Never expose a partial copy.
+            val promoted = !finalOutputFile.exists() && tempOutputFile.renameTo(finalOutputFile)
             if (!promoted) {
                 runCatching { tempOutputFile.delete() }
                 return ExportBackendOutcome.Failure(
@@ -221,9 +232,10 @@ class Media3ExportBackend(
             return ExportBackendOutcome.Success(
                 outputFile = finalOutputFile,
                 validation = validation,
-                warnings = preflight.warnings + compiled.warnings
+                warnings = preflight.warnings + compiled.warnings + audit
             )
         } finally {
+            runCatching { tempOutputFile.delete() }
             runCatching { workDir.deleteRecursively() }
         }
     }
@@ -242,6 +254,27 @@ class Media3ExportBackend(
         tempOutputFile: File,
         cancellationToken: ExportCancellationToken,
         onProgress: (Float, String) -> Unit
+    ): ExportBackendOutcome {
+        var unregister: (() -> Unit)? = null
+        try {
+            return awaitTransformer(doc, compiled, tempOutputFile, cancellationToken, onProgress) { unregister = it }
+        } finally {
+            unregister?.invoke()
+            // A cancelled coroutine can resume before its cancellation message reaches the main looper.
+            // Finish Media3 teardown here before the caller unlinks inputs or releases the media lease.
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                runCatching { activeTransformers.remove(cancellationToken.jobId)?.cancel() }
+            }
+        }
+    }
+
+    private suspend fun awaitTransformer(
+        doc: ProjectDocument,
+        compiled: Media3CompositionCompiler.CompilationResult,
+        tempOutputFile: File,
+        cancellationToken: ExportCancellationToken,
+        onProgress: (Float, String) -> Unit,
+        onRegistered: (() -> Unit) -> Unit
     ): ExportBackendOutcome = suspendCancellableCoroutine { cont: CancellableContinuation<ExportBackendOutcome> ->
         val settled = AtomicBoolean(false)
         val progressHolder = ProgressHolder()
@@ -254,10 +287,13 @@ class Media3ExportBackend(
             }
         }
 
-        cancellationToken.addOnCancelListener {
-            cancelExport(jobId)
-            finishOnce(ExportBackendOutcome.Cancelled)
+        fun stopOnMain() {
+            mainHandler.post {
+                runCatching { activeTransformers.remove(jobId)?.cancel() }
+                finishOnce(ExportBackendOutcome.Cancelled)
+            }
         }
+        onRegistered(cancellationToken.addOnCancelListener { stopOnMain() })
 
         val listener = object : Transformer.Listener {
             override fun onCompleted(composition: androidx.media3.transformer.Composition, exportResult: ExportResult) {
@@ -317,6 +353,7 @@ class Media3ExportBackend(
                     .build()
 
                 activeTransformers[jobId] = transformer
+                onProgress(Float.NaN, "Rendering video")
                 transformer.start(compiled.composition, tempOutputFile.absolutePath)
 
                 val pollRunnable = object : Runnable {
@@ -329,14 +366,15 @@ class Media3ExportBackend(
                         }
                         val state = transformer.getProgress(progressHolder)
                         if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                            val fraction = 0.15f + (progressHolder.progress.coerceIn(0, 100) / 100f) * 0.79f
-                            onProgress(fraction, "Rendering video (${progressHolder.progress}%)")
+                            val fraction = progressHolder.progress.coerceIn(0, 100) / 100f
+                            onProgress(fraction, "Rendering video")
                         }
                         mainHandler.postDelayed(this, 250L)
                     }
                 }
                 mainHandler.postDelayed(pollRunnable, 250L)
             } catch (t: Throwable) {
+                runCatching { activeTransformers.remove(jobId)?.cancel() }
                 finishOnce(
                     ExportBackendOutcome.Failure(
                         category = "TRANSFORMER_INIT_ERROR",
@@ -346,9 +384,6 @@ class Media3ExportBackend(
             }
         }
 
-        cont.invokeOnCancellation {
-            cancelExport(jobId)
-            finishOnce(ExportBackendOutcome.Cancelled)
-        }
+        cont.invokeOnCancellation { stopOnMain() }
     }
 }

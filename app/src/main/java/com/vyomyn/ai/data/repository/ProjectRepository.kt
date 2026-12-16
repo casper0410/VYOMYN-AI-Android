@@ -324,6 +324,22 @@ class ProjectRepository(
      * Commits & pins an immutable snapshot for a background export job (Audit C1, D4).
      * Pinned snapshots are never pruned while the export job is active.
      */
+    /** Auto Studio must never create a fresh revision or silently pick a newer snapshot. */
+    suspend fun pinPreview(doc: ProjectDocument): Result<PinnedExportSnapshot> = withContext(ioDispatcher) {
+        lockFor(doc.id).withLock {
+            runCatching {
+                check(!pendingEntries.containsKey(doc.id) && !deletedProjects.contains(doc.id))
+                val snap = checkNotNull(projectDao.getVerifiedSnapshotsForProject(doc.id).maxByOrNull { it.commitSeq })
+                check(snap.commitSeq == doc.commitSeq && snap.revision == doc.revision &&
+                    loadPinnedSnapshotDocument(snap.filePath, snap.checksumSha256) == doc) {
+                    "Project changed since preview. Reopen the latest revision."
+                }
+                projectDao.setSnapshotPinned(snap.snapshotId, true)
+                PinnedExportSnapshot(snap.snapshotId, doc.revision, doc.commitSeq, snap.filePath, snap.checksumSha256, doc)
+            }
+        }
+    }
+
     suspend fun pinSnapshotForExport(doc: ProjectDocument): Result<PinnedExportSnapshot> = withContext(ioDispatcher) {
         val committedResult = commitProjectNow(doc)
         if (committedResult.isFailure) {
@@ -335,9 +351,12 @@ class ProjectRepository(
         lockFor(committed.id).withLock {
             val latestSnap = projectDao.getVerifiedSnapshotsForProject(committed.id)
                 .firstOrNull { it.commitSeq == committed.commitSeq }
-                ?: projectDao.getVerifiedSnapshotsForProject(committed.id).firstOrNull()
                 ?: return@withContext Result.failure(IllegalStateException("Pinned snapshot not found in database"))
 
+            if (latestSnap.revision != committed.revision ||
+                loadPinnedSnapshotDocument(latestSnap.filePath, latestSnap.checksumSha256) != committed) {
+                return@withContext Result.failure(IllegalStateException("Export snapshot identity mismatch"))
+            }
             projectDao.setSnapshotPinned(latestSnap.snapshotId, true)
             Result.success(
                 PinnedExportSnapshot(

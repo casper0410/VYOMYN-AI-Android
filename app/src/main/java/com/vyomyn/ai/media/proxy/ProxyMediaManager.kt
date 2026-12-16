@@ -63,7 +63,7 @@ class ProxyMediaManager(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val generationMutex = Mutex()
     @Volatile
-    private var activeTransformer: Transformer? = null
+    private var cancelCurrent: (() -> Unit)? = null
 
     private val _proxiesByAssetId = MutableStateFlow<Map<String, String>>(emptyMap())
     val proxiesByAssetId: StateFlow<Map<String, String>> = _proxiesByAssetId.asStateFlow()
@@ -115,7 +115,7 @@ class ProxyMediaManager(
             generationMutex.withLock {
                 for (asset in toGenerate) {
                     val policy = resourcePolicyManager.policy.value
-                    if (!policy.allowOptionalProxyGeneration) break
+                    if (!policy.allowOptionalProxyGeneration || resourcePolicyManager.exportPending) break
                     if (!storage.hasEnoughStorage(64L * 1024L * 1024L)) break
 
                     enforceDiskLruBudget(PROXY_DISK_BUDGET_BYTES)
@@ -128,7 +128,12 @@ class ProxyMediaManager(
                     val tmpFile = File(storage.proxyCacheDir, "${targetFile.nameWithoutExtension}.tmp")
                     storage.acquireTempLease(tmpFile.absolutePath)
                     try {
-                        val ok = transcode720pProxy(asset, tmpFile)
+                        if (!resourcePolicyManager.mediaStage.tryLock()) break
+                        val ok = try {
+                            transcode720pProxy(asset, tmpFile)
+                        } finally {
+                            resourcePolicyManager.mediaStage.unlock()
+                        }
                         if (ok && tmpFile.exists() && tmpFile.length() > 1024L) {
                             if (targetFile.exists()) targetFile.delete()
                             val promoted = tmpFile.renameTo(targetFile) || runCatching {
@@ -153,8 +158,7 @@ class ProxyMediaManager(
 
     fun cancelActiveProxyGeneration() {
         mainHandler.post {
-            runCatching { activeTransformer?.cancel() }
-            activeTransformer = null
+            cancelCurrent?.invoke()
         }
     }
 
@@ -181,7 +185,7 @@ class ProxyMediaManager(
             val settled = AtomicBoolean(false)
             fun finish(ok: Boolean) {
                 if (settled.compareAndSet(false, true)) {
-                    activeTransformer = null
+                    cancelCurrent = null
                     if (cont.isActive) cont.resume(ok)
                 }
             }
@@ -194,6 +198,11 @@ class ProxyMediaManager(
 
             mainHandler.post {
                 try {
+                    if (!cont.isActive || resourcePolicyManager.exportPending ||
+                        !resourcePolicyManager.policy.value.allowOptionalProxyGeneration) {
+                        finish(false)
+                        return@post
+                    }
                     val mediaItem = MediaItem.fromUri(sourceUri)
                     val targetHeight = if (asset.width > 0 && asset.height > asset.width) {
                         (((PROXY_TARGET_SHORT_EDGE.toFloat() * asset.height / asset.width).toInt().coerceAtLeast(PROXY_TARGET_SHORT_EDGE)) / 2) * 2
@@ -229,16 +238,19 @@ class ProxyMediaManager(
                             }
                         })
                         .build()
-                    activeTransformer = transformer
+                    cancelCurrent = {
+                        runCatching { transformer.cancel() }
+                        finish(false)
+                    }
                     transformer.start(comp, tmpOut.absolutePath)
                 } catch (_: Throwable) {
+                    cancelCurrent?.invoke()
                     finish(false)
                 }
             }
 
             cont.invokeOnCancellation {
-                cancelActiveProxyGeneration()
-                finish(false)
+                mainHandler.post { if (!settled.get()) cancelCurrent?.invoke() }
             }
         }
 }

@@ -17,17 +17,15 @@ import java.nio.ByteBuffer
 /**
  * Pure Kotlin/Android bounded GOP-window video reverser (Audit E07).
  *
- * Indexes sync-sample timestamps across `[clip.sourceStartUs, clip.sourceEndUs]`, decodes
- * one bounded GOP chunk at a time into NV12/I420 YUV buffers (capped at [MAX_FRAMES_PER_CHUNK]
- * frames so memory stays strictly bounded), reverses frame order within each chunk, iterates
- * chunks from last to first, and encodes monotonically increasing PTS into a temp MP4 file.
+ * Seek backward by GOP and keep only a byte-budgeted tail in a reusable ring.
+ * Re-decode the earlier prefix when a GOP is larger than the ring.
  *
  * Never silently exports forward footage: if hardware/software YUV reversal fails on a given
  * codec/format, returns Result.failure so preflight/export surfaces an honest error.
  */
 object BoundedVideoReverser {
 
-    private const val MAX_FRAMES_PER_CHUNK = 24
+    private const val FRAME_BUDGET = 16 * 1024 * 1024
     private const val TIMEOUT_US = 10_000L
 
     fun reverseClipToTempMp4(
@@ -74,30 +72,13 @@ object BoundedVideoReverser {
 
             extractor.selectTrack(videoIdx)
 
-            // 1. Index all video sample timestamps & sync points within [sourceStartUs, sourceEndUs]
-            val syncTimestamps = ArrayList<Long>()
-            extractor.seekTo(clip.sourceStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            var lastSync = -1L
-            while (true) {
-                if (cancellationToken?.isCancelled == true) throw InterruptedException("Reverse cancelled")
-                val pts = extractor.sampleTime
-                if (pts < 0L || pts > clip.sourceEndUs) break
-                if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0 && pts != lastSync) {
-                    syncTimestamps.add(pts)
-                    lastSync = pts
-                }
-                if (!extractor.advance()) break
-            }
-            if (syncTimestamps.isEmpty()) {
-                syncTimestamps.add(clip.sourceStartUs)
-            }
+            require(width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0)
+            val frameSize = Math.multiplyExact(width.toLong() * height, 3L) / 2
+            require(frameSize in 1..FRAME_BUDGET.toLong()) { "Reverse frame exceeds safe YUV budget" }
+            val ring = Array(minOf(24, FRAME_BUDGET / frameSize.toInt())) { ByteArray(frameSize.toInt()) }
 
-            // Build GOP intervals [startUs, endUs) in reverse chronological order
-            val intervals = ArrayList<Pair<Long, Long>>()
-            for (i in syncTimestamps.indices.reversed()) {
-                val segStart = syncTimestamps[i]
-                val segEnd = if (i + 1 < syncTimestamps.size) syncTimestamps[i + 1] else clip.sourceEndUs + 1L
-                intervals.add(segStart to segEnd)
+            fun checkpoint() {
+                if (cancellationToken?.isCancelled == true) throw InterruptedException("Reverse cancelled")
             }
 
             // 2. Configure AVC encoder accepting flexible YUV420
@@ -107,10 +88,9 @@ object BoundedVideoReverser {
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps.coerceIn(15, 60))
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
-            }
+            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder.start()
 
             outputMp4File.parentFile?.mkdirs()
             if (outputMp4File.exists()) outputMp4File.delete()
@@ -123,10 +103,9 @@ object BoundedVideoReverser {
                 if (videoFmt.containsKey("csd-1")) setByteBuffer("csd-1", videoFmt.getByteBuffer("csd-1"))
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             }
-            decoder = MediaCodec.createDecoderByType(mime).apply {
-                configure(decFormat, null, null, 0)
-                start()
-            }
+            decoder = MediaCodec.createDecoderByType(mime)
+            decoder.configure(decFormat, null, null, 0)
+            decoder.start()
 
             val encInfo = MediaCodec.BufferInfo()
             val decInfo = MediaCodec.BufferInfo()
@@ -135,13 +114,10 @@ object BoundedVideoReverser {
             var encodedFrames = 0
 
             fun drainEncoder(endOfStream: Boolean) {
-                if (endOfStream) {
-                    val inIdx = encoder.dequeueInputBuffer(TIMEOUT_US)
-                    if (inIdx >= 0) {
-                        encoder.queueInputBuffer(inIdx, 0, 0, outPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    }
-                }
+                val start = System.nanoTime()
                 while (true) {
+                    checkpoint()
+                    check(System.nanoTime() - start < 15_000_000_000L) { "Reverse encoder stalled" }
                     val outIdx = encoder.dequeueOutputBuffer(encInfo, TIMEOUT_US)
                     when {
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) break
@@ -166,85 +142,91 @@ object BoundedVideoReverser {
                 }
             }
 
-            // 3. Process each GOP chunk in reverse order, buffering at most MAX_FRAMES_PER_CHUNK frames
-            for ((segStart, segEnd) in intervals) {
-                if (cancellationToken?.isCancelled == true) throw InterruptedException("Reverse cancelled")
-
-                decoder.flush()
-                extractor.seekTo(segStart, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                val chunkFrames = ArrayList<ByteArray>(MAX_FRAMES_PER_CHUNK)
-                var inputDone = false
-                var outputDone = false
-
-                while (!outputDone) {
-                    if (cancellationToken?.isCancelled == true) throw InterruptedException("Reverse cancelled")
-                    if (!inputDone) {
-                        val inIdx = decoder.dequeueInputBuffer(TIMEOUT_US)
-                        if (inIdx >= 0) {
-                            val inBuf = decoder.getInputBuffer(inIdx)
-                            if (inBuf != null) {
-                                val size = extractor.readSampleData(inBuf, 0)
-                                val pts = extractor.sampleTime
-                                if (size < 0 || pts >= segEnd) {
-                                    decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    inputDone = true
-                                } else {
-                                    decoder.queueInputBuffer(inIdx, 0, size, pts, 0)
-                                    extractor.advance()
-                                }
-                            }
-                        }
-                    }
-                    val outIdx = decoder.dequeueOutputBuffer(decInfo, TIMEOUT_US)
-                    if (outIdx >= 0) {
-                        if (decInfo.size > 0 && decInfo.presentationTimeUs in clip.sourceStartUs..clip.sourceEndUs) {
-                            val img = runCatching { decoder.getOutputImage(outIdx) }.getOrNull()
-                            val yuv = if (img != null) {
-                                copyImageToYuv420SemiPlanar(img, width, height).also { img.close() }
-                            } else {
-                                decoder.getOutputBuffer(outIdx)?.let { buf ->
-                                    val arr = ByteArray(decInfo.size)
-                                    buf.position(decInfo.offset)
-                                    buf.get(arr)
-                                    arr
-                                }
-                            }
-                            if (yuv != null) {
-                                if (chunkFrames.size >= MAX_FRAMES_PER_CHUNK) {
-                                    // Flush oldest sub-batch to keep memory strictly bounded
-                                    chunkFrames.removeAt(0)
-                                }
-                                chunkFrames.add(yuv)
-                            }
-                        }
-                        decoder.releaseOutputBuffer(outIdx, false)
-                        if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            outputDone = true
-                        }
-                    }
-                }
-
-                // Feed reversed frames into encoder with monotonically increasing PTS
-                for (frameBytes in chunkFrames.asReversed()) {
-                    if (cancellationToken?.isCancelled == true) throw InterruptedException("Reverse cancelled")
-                    val encInIdx = encoder.dequeueInputBuffer(TIMEOUT_US)
-                    if (encInIdx >= 0) {
-                        val encInBuf = encoder.getInputBuffer(encInIdx)
-                        if (encInBuf != null && encInBuf.capacity() >= frameBytes.size) {
-                            encInBuf.clear()
-                            encInBuf.put(frameBytes)
-                            encoder.queueInputBuffer(encInIdx, 0, frameBytes.size, outPtsUs, 0)
+            fun encode(frame: ByteArray?) {
+                val start = System.nanoTime()
+                while (true) {
+                    checkpoint()
+                    check(System.nanoTime() - start < 15_000_000_000L) { "No reverse encoder input buffer" }
+                    val input = encoder.dequeueInputBuffer(TIMEOUT_US)
+                    if (input >= 0) {
+                        if (frame == null) {
+                            encoder.queueInputBuffer(input, 0, 0, outPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        } else {
+                            checkNotNull(encoder.getInputBuffer(input)).apply { clear(); put(frame) }
+                            encoder.queueInputBuffer(input, 0, frame.size, outPtsUs, 0)
                             outPtsUs += frameStepUs
                             encodedFrames++
-                        } else {
-                            encoder.queueInputBuffer(encInIdx, 0, 0, outPtsUs, 0)
                         }
+                        return
                     }
-                    drainEncoder(endOfStream = false)
+                    drainEncoder(false)
                 }
-                chunkFrames.clear()
             }
 
+            var untilUs = clip.sourceEndUs
+            while (untilUs > clip.sourceStartUs) {
+                checkpoint()
+                extractor.seekTo(untilUs - 1, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                val sync = extractor.sampleTime
+                check(sync in 0 until untilUs) { "Cannot locate previous video sync sample" }
+                decoder.flush()
+                val times = LongArray(ring.size)
+                var count = 0
+                var inputDone = false
+                var lastProgress = System.nanoTime()
+                while (true) {
+                    checkpoint()
+                    check(System.nanoTime() - lastProgress < 15_000_000_000L) { "Reverse decoder stalled" }
+                    if (!inputDone) {
+                        val input = decoder.dequeueInputBuffer(TIMEOUT_US)
+                        if (input >= 0) {
+                            val pts = extractor.sampleTime
+                            // Feed the complete GOP, including reference frames for B pictures.
+                            if (pts < 0 || (pts != sync && extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)) {
+                                decoder.queueInputBuffer(input, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                val size = extractor.readSampleData(checkNotNull(decoder.getInputBuffer(input)), 0)
+                                check(size >= 0)
+                                decoder.queueInputBuffer(input, 0, size, pts, 0)
+                                extractor.advance()
+                            }
+                            lastProgress = System.nanoTime()
+                        }
+                    }
+                    val index = decoder.dequeueOutputBuffer(decInfo, TIMEOUT_US)
+                    if (index < 0) continue
+                    lastProgress = System.nanoTime()
+                    try {
+                        val pts = decInfo.presentationTimeUs
+                        if (decInfo.size > 0 && pts in clip.sourceStartUs until untilUs) {
+                            val slot = count % ring.size
+                            val image = decoder.getOutputImage(index)
+                            if (image != null) {
+                                image.use { copyImageToYuv420SemiPlanar(it, width, height, ring[slot]) }
+                            } else {
+                                check(decInfo.size == frameSize.toInt()) { "Unexpected reverse frame layout" }
+                                val buffer = checkNotNull(decoder.getOutputBuffer(index))
+                                buffer.position(decInfo.offset)
+                                buffer.get(ring[slot])
+                            }
+                            times[slot] = pts
+                            count++
+                        }
+                    } finally {
+                        decoder.releaseOutputBuffer(index, false)
+                    }
+                    if (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
+                }
+                val first = (count - ring.size).coerceAtLeast(0)
+                for (i in count - 1 downTo first) {
+                    encode(ring[i % ring.size])
+                    drainEncoder(false)
+                }
+                untilUs = if (first == 0) sync else times[first % ring.size]
+            }
+
+            encode(null)
             drainEncoder(endOfStream = true)
             if (muxerStarted) {
                 muxer.stop()
@@ -257,17 +239,18 @@ object BoundedVideoReverser {
             runCatching { outputMp4File.delete() }
             throw t
         } finally {
-            runCatching { decoder?.stop(); decoder?.release() }
-            runCatching { encoder?.stop(); encoder?.release() }
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
             runCatching { muxer?.release() }
             runCatching { extractor.release() }
         }
     }
 
-    private fun copyImageToYuv420SemiPlanar(image: Image, width: Int, height: Int): ByteArray {
+    private fun copyImageToYuv420SemiPlanar(image: Image, width: Int, height: Int, out: ByteArray) {
         val ySize = width * height
         val uvSize = ySize / 2
-        val out = ByteArray(ySize + uvSize)
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
@@ -277,7 +260,6 @@ object BoundedVideoReverser {
         val chromaH = height / 2
         copyPlane(uPlane.buffer, uPlane.rowStride, uPlane.pixelStride, chromaW, chromaH, out, ySize, 2)
         copyPlane(vPlane.buffer, vPlane.rowStride, vPlane.pixelStride, chromaW, chromaH, out, ySize + 1, 2)
-        return out
     }
 
     private fun copyPlane(

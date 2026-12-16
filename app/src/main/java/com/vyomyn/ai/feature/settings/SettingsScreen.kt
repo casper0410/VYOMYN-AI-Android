@@ -454,7 +454,7 @@ fun SettingsScreen(
                         Text("Accent: Restrained Obsidian Orange (#FF7A1A)", style = MaterialTheme.typography.bodySmall)
                         Text("Typography: Locally bundled Space Grotesk (Offline)", style = MaterialTheme.typography.bodySmall)
                         Text(
-                            "VYOMYN AI preserves its locked Obsidian 3D visual identity across all studio screens while honoring Android system font scaling and reduced-motion accessibility preferences.",
+                            "VYOMYN Studio preserves its locked Obsidian 3D visual identity across all studio screens while honoring Android system font scaling and reduced-motion accessibility preferences.",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -478,7 +478,7 @@ fun SettingsScreen(
             AlertDialog(
                 onDismissRequest = { activeDialog = SettingsDialogSection.NONE },
                 containerColor = ObsidianColors.SurfaceCardMid,
-                title = { Text("About VYOMYN AI", color = ObsidianColors.TextPrimary) },
+                title = { Text("About VYOMYN Studio", color = ObsidianColors.TextPrimary) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Version: ${BuildConfig.VERSION_NAME} (Offline-First Native Android)", style = MaterialTheme.typography.titleSmall)

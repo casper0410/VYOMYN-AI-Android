@@ -1,5 +1,7 @@
 package com.vyomyn.ai.domain.model
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
@@ -339,11 +341,18 @@ enum class MontageStyle(val label: String) {
 }
 
 @Serializable
+enum class AutoMontageMode(val label: String) {
+    NORMAL("Normal Montage"),
+    SNIPER("Sniper Montage")
+}
+
+@Serializable
 data class AutoStudioConfig(
     val style: MontageStyle = MontageStyle.HIGHLIGHT,
     val targetDurationUs: Long = 60_000_000L,
     val musicAssetId: String? = null,
-    val musicLabel: String = "No Music"
+    val musicLabel: String = "No Music",
+    val mode: AutoMontageMode = AutoMontageMode.NORMAL
 )
 
 @Serializable
@@ -398,6 +407,7 @@ data class ExportSettings(
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ProjectDocument(
     val id: String = UUID.randomUUID().toString(),
@@ -406,8 +416,8 @@ data class ProjectDocument(
     val type: ProjectType = ProjectType.EDIT,
     val status: ProjectStatus = ProjectStatus.DRAFT,
     val folderName: String? = null,
-    val createdAtMs: Long = System.currentTimeMillis(),
-    val updatedAtMs: Long = System.currentTimeMillis(),
+    @EncodeDefault val createdAtMs: Long = System.currentTimeMillis(),
+    @EncodeDefault val updatedAtMs: Long = System.currentTimeMillis(),
     val revision: Long = 1L,
     val commitSeq: Long = 1L,
     val aspectRatio: AspectRatio = AspectRatio.RATIO_16_9,
@@ -422,8 +432,32 @@ data class ProjectDocument(
     val lastExportedPath: String? = null,
     val lastExportedSizeBytes: Long = 0L,
     val lastExportedRevision: Long? = null,
-    val thumbnailPath: String? = null
+    val thumbnailPath: String? = null,
+    val montagePlan: com.vyomyn.ai.ghost.edit.MontagePlan? = null,
+    val sniperSync: com.vyomyn.ai.ghost.sniper.SniperSyncPlan? = null,
+    val gemmaSelection: com.vyomyn.ai.ghost.creative.GemmaSelection? = null,
+    val sniperMusicPeaks: List<com.vyomyn.ai.ghost.beat.Small0Peak>? = null,
+    val sniperVisualImpacts: List<com.vyomyn.ai.ghost.sniper.SniperImpact> = emptyList(),
+    // Only encoding-setting edits may explicitly carry forward an approved editorial revision.
+    val montageEncodingRevision: Long? = null,
+    val gemmaCreativePlan: com.vyomyn.ai.ghost.creative.GemmaCreativePlan? = null
 ) {
+    val pinnedMontageRevision: Long?
+        get() = montagePlan?.revision?.takeIf { it == revision ||
+            (montageEncodingRevision == revision && it < revision) }
+
+    val hasPinnedMontage: Boolean get() = pinnedMontageRevision != null
+
+    /** The output frame may change while the project canvas and editorial content remain pinned. */
+    fun withExportSettings(settings: ExportSettings, framing: AspectRatio): ProjectDocument {
+        if (settings == exportSettings && framing == aspectRatio) return this
+        val nextRevision = Math.addExact(revision, 1L)
+        val encodingOnly = framing == aspectRatio
+        return copy(aspectRatio = framing, exportSettings = settings, revision = nextRevision,
+            montageEncodingRevision = nextRevision.takeIf { encodingOnly && hasPinnedMontage },
+            updatedAtMs = System.currentTimeMillis())
+    }
+
     val totalDurationUs: Long
         get() {
             val maxVideo = videoClips.maxOfOrNull { it.timelineEndUs } ?: 0L

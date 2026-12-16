@@ -3,6 +3,17 @@ package com.vyomyn.ai
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.performClick
+import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.vyomyn.ai.domain.model.AutoMontageMode
+import com.vyomyn.ai.feature.autostudio.AutoMontageModePicker
+import com.vyomyn.ai.feature.autostudio.AutoScanReview
+import com.vyomyn.ai.feature.autostudio.ScanReviewActions
+import org.junit.Assert.assertEquals
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -32,6 +43,35 @@ class VyomynUiSmokeRobolectricTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun autoStudioOffersBothModesAndContinuesWithSupportedHighlights() {
+        val launched = mutableListOf<AutoMontageMode>()
+        composeRule.setContent {
+            ObsidianTheme {
+                var mode by remember { mutableStateOf(AutoMontageMode.NORMAL) }
+                Column {
+                    AutoMontageModePicker(mode) { mode = it }
+                    ScanReviewActions(AutoScanReview(2, emptyList(), emptyList(), 0)) { launched += mode }
+                }
+            }
+        }
+        composeRule.onNodeWithText("Normal Montage").assertIsDisplayed()
+        composeRule.onNodeWithText("Sniper Montage").assertIsDisplayed()
+        composeRule.onNodeWithTag("auto_build_reviewed").performClick()
+        composeRule.onNodeWithText("Sniper Montage").performClick()
+        composeRule.onNodeWithTag("auto_build_reviewed").performClick()
+        assertEquals(listOf(AutoMontageMode.NORMAL, AutoMontageMode.SNIPER), launched)
+    }
+
+    @Test
+    fun autoStudioExplainsWhyMontageCannotBeBuiltWhenNothingIsSupported() {
+        composeRule.setContent {
+            ObsidianTheme { Column { ScanReviewActions(AutoScanReview(0, emptyList(), emptyList(), 0)) {} } }
+        }
+        composeRule.onNodeWithText("No supported highlights.", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("auto_build_reviewed").assertDoesNotExist()
+    }
 
     @Test
     fun homeScreen_rendersAuthoritativeCardsEmptyProjectsAndBottomNav() {
@@ -185,7 +225,7 @@ class VyomynUiSmokeRobolectricTest {
     }
 
     @Test
-    fun ghostScreens_truthfullyReportZeroInstalledModelsWithoutFabricatedVersions() {
+    fun ghostScreens_showIntegratedCounterWithoutFabricatedVersions() {
         val context: Context = ApplicationProvider.getApplicationContext()
         val container = AppContainer(context)
         try {
@@ -200,7 +240,7 @@ class VyomynUiSmokeRobolectricTest {
             }
             composeRule.waitForIdle()
 
-            composeRule.onNodeWithText("Verified Installed Models (0)").assertIsDisplayed()
+            composeRule.onNodeWithText("CounterNet and HUDGuard").assertIsDisplayed()
             composeRule.onNodeWithText("v2.4.0", substring = true).assertDoesNotExist()
             composeRule.onNodeWithText("482 MB", substring = true).assertDoesNotExist()
             composeRule.onNodeWithText("Check for Updates", substring = true).assertDoesNotExist()
@@ -224,7 +264,7 @@ class VyomynUiSmokeRobolectricTest {
                 }
             }
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("Model Management").assertIsDisplayed()
+            composeRule.onNodeWithText("GHOST Engine").assertIsDisplayed()
             composeRule.onNodeWithText("v2.4.0", substring = true).assertDoesNotExist()
         } finally {
             container.database.close()
@@ -246,7 +286,7 @@ class VyomynUiSmokeRobolectricTest {
                 }
             }
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("Model Details").assertIsDisplayed()
+            composeRule.onNodeWithText("GHOST Engine").assertIsDisplayed()
             composeRule.onNodeWithText("v2.4.0", substring = true).assertDoesNotExist()
         } finally {
             container.database.close()

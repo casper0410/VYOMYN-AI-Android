@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">VYOMYN AI</string>
+    <string name="app_name">VYOMYN Studio</string>
     <string name="brand_obsidian">OBSIDIAN</string>
     <string name="brand_vyomyn">VYOMYN</string>
-    <string name="brand_ai">AI</string>
+    <string name="brand_ai">Studio</string>
     <string name="brand_subtitle">On-Device AI Video Studio</string>
     <string name="brand_powered_by">POWERED BY</string>
     <string name="brand_ghost">GHOST</string>
