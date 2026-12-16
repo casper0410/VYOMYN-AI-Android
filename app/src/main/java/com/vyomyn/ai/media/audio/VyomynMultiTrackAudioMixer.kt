@@ -13,6 +13,14 @@ import com.vyomyn.ai.media.export.ExportCancellationToken
 import java.io.File
 import java.nio.ByteOrder
 
+/** A signed presentation timestamp is data; only the extractor track sentinel signals exhaustion. */
+internal fun audioInputEndReason(sampleTrackIndex: Int, ptsUs: Long, endUs: Long): String? =
+    when {
+        sampleTrackIndex < 0 -> "extractor exhausted"
+        ptsUs >= endUs -> "clip end"
+        else -> null
+    }
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 object VyomynMultiTrackAudioMixer {
     fun mixProjectAudioClipsToWav(
@@ -125,20 +133,39 @@ object VyomynMultiTrackAudioMixer {
         var rate = 0
         var channels = 0
         var idleSince = System.nanoTime()
+        var queuedPackets = 0L
+        var decodedFrames = 0L
+        var firstInputPts: Long? = null
+        var lastInputPts: Long? = null
+        var firstOutputPts: Long? = null
+        var lastOutputPts: Long? = null
+        var eosReason: String? = null
+        fun diagnostics() = "stage=${clip.label}; codec=${codec.name}; trim=${clip.sourceStartUs}..${clip.sourceEndUs}; " +
+            "packets=$queuedPackets; inputPts=$firstInputPts..$lastInputPts; " +
+            "pcmFrames=$decodedFrames; outputPts=$firstOutputPts..$lastOutputPts; eos=$eosReason"
         while (true) {
             checkpoint()
-            check(System.nanoTime() - idleSince < 15_000_000_000L) { "Audio decoder stalled" }
+            check(System.nanoTime() - idleSince < 15_000_000_000L) { "Audio decoder stalled: ${diagnostics()}" }
             if (!inputDone) {
                 val input = codec.dequeueInputBuffer(5_000L)
                 if (input >= 0) {
                     val pts = extractor.sampleTime
-                    val size = if (pts < 0 || pts >= clip.sourceEndUs) -1
-                        else extractor.readSampleData(checkNotNull(codec.getInputBuffer(input)), 0)
+                    val endReason = audioInputEndReason(extractor.sampleTrackIndex, pts, clip.sourceEndUs)
+                    val size = if (endReason != null) -1 else {
+                        val bytes = checkNotNull(codec.getInputBuffer(input))
+                        bytes.clear()
+                        require(extractor.sampleSize <= bytes.capacity()) { "Audio input packet exceeds codec buffer" }
+                        extractor.readSampleData(bytes, 0)
+                    }
                     if (size < 0) {
-                        codec.queueInputBuffer(input, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        eosReason = endReason ?: "readSampleData exhausted"
+                        codec.queueInputBuffer(input, 0, 0, maxOf(0L, lastInputPts ?: 0L), MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputDone = true
                     } else {
                         codec.queueInputBuffer(input, 0, size, pts, 0)
+                        if (firstInputPts == null) firstInputPts = pts
+                        lastInputPts = pts
+                        queuedPackets++
                         extractor.advance()
                     }
                     idleSince = System.nanoTime()
@@ -168,6 +195,11 @@ object VyomynMultiTrackAudioMixer {
                             clip.volume, clip.fadeInUs, clip.fadeOutUs, outputWindow
                         )
                     }
+                    val bytesPerFrame = channels * if (floating) 4 else 2
+                    require(bytesPerFrame > 0 && info.size % bytesPerFrame == 0) { "Invalid decoder PCM frame size" }
+                    decodedFrames += info.size / bytesPerFrame
+                    if (firstOutputPts == null) firstOutputPts = info.presentationTimeUs
+                    lastOutputPts = info.presentationTimeUs
                     val pcm = checkNotNull(codec.getOutputBuffer(output)).order(ByteOrder.nativeOrder())
                     pcm.limit(info.offset + info.size)
                     pcm.position(info.offset)
@@ -182,6 +214,7 @@ object VyomynMultiTrackAudioMixer {
             }
             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
         }
-        if (meter == null && observer == null) checkNotNull(track) { "No decoded audio" }.finish()
+        check(decodedFrames > 0) { "No decoded audio: ${diagnostics()}" }
+        if (meter == null && observer == null) checkNotNull(track) { "No decoded audio: ${diagnostics()}" }.finish()
     }
 }
