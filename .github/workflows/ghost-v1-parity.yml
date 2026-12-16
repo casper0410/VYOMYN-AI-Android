@@ -1,0 +1,40 @@
+name: GHOST V1 Parity Evidence
+on:
+  push:
+    branches: [validation/ghost-v1-parity]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ghost-v1-parity-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  parity-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      ORG_GRADLE_PROJECT_ghostBeatThis: 'true'
+      ORG_GRADLE_PROJECT_vyomynDiagnostics: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Test evidence gate
+        run: python3 -m unittest discover -s tools/ghost_v1 -p test_parity_report.py
+      - name: Run existing host reference and contract tests
+        run: ./gradlew :app:testDebugUnitTest --rerun-tasks --stacktrace
+      - name: Generate host evidence report
+        if: always()
+        run: |
+          python3 tools/ghost_v1/parity_report.py --junit app/build/test-results/testDebugUnitTest --commit "$GITHUB_SHA" --out build/ghost-parity --require-host
+      - name: Upload evidence only, no APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghost-parity-${{ github.sha }}
+          path: build/ghost-parity/
+          if-no-files-found: error
+          retention-days: 7
