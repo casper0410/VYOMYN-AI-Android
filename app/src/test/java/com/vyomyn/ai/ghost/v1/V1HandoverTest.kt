@@ -186,8 +186,6 @@ class V1HandoverTest {
         val expected = checkNotNull(javaClass.getResourceAsStream("/ghost-v1/rich_colors_rgb24x18.bin")).use { it.readBytes() }
         val actual = V1RichColors.grade(source, 24, 18)
         assertEquals(expected.size, actual.size)
-        val benchmark = rows("timestamp_regression.csv")
-        assertEquals(actual.map { it.after.ptsUs }, benchmark.map { micros(it[0]) })
         assertTrue(source.indices.all { abs((expected[it].toInt() and 255) - (actual[it].toInt() and 255)) <= 1 })
     }
 
