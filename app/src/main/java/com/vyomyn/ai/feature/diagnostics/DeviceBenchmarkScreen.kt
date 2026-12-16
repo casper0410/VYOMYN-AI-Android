@@ -43,6 +43,7 @@ internal fun DeviceBenchmarkScreen(container: AppContainer, onBack: () -> Unit) 
     var saving by remember { mutableStateOf(false) }
     var qualifying by remember { mutableStateOf(false) }
     var v1Open by rememberSaveable { mutableStateOf(false) }
+    var v1ScanOpen by rememberSaveable { mutableStateOf(false) }
     fun persisted(uri: Uri?): String? {
         if (uri == null) return null
         runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
@@ -62,6 +63,18 @@ internal fun DeviceBenchmarkScreen(container: AppContainer, onBack: () -> Unit) 
         }
     }
     val busy = state.running || job?.isActive == true || saving || qualifying
+    if (v1ScanOpen) {
+        BackHandler { if (!qualifying) v1ScanOpen=false }
+        ObsidianScreenBackground {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal=16.dp)) {
+                ObsidianTopBar(title="GHOST V1 scanner",onBack={if(!qualifying) v1ScanOpen=false})
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical=12.dp)) {
+                    V1ScanPanel(container) { qualifying=it }
+                }
+            }
+        }
+        return
+    }
     if (v1Open) {
         BackHandler { if (!qualifying) v1Open = false }
         ObsidianScreenBackground {
@@ -148,6 +161,8 @@ internal fun DeviceBenchmarkScreen(container: AppContainer, onBack: () -> Unit) 
                 }
                 message?.let { text -> item { Text(text, color = ObsidianColors.StatusWarning) } }
                 if (!busy) item {
+                    if(com.vyomyn.ai.BuildConfig.DEBUG) ObsidianSecondaryButton("Open GHOST V1 scanner qualification",
+                        { v1ScanOpen=true },Modifier.fillMaxWidth(),enabled=!busy)
                     ObsidianSecondaryButton("Open GHOST V1 render qualification", { v1Open = true },
                         Modifier.fillMaxWidth(), enabled = hp != null || snd != null)
                 }

@@ -225,7 +225,7 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
 }
 
 @Composable
-private fun RegionPreview(bitmap: Bitmap, viewport: HudRegion, region: HudRegion?, enabled: Boolean,
+internal fun RegionPreview(bitmap: Bitmap, viewport: HudRegion, region: HudRegion?, enabled: Boolean,
     navigating: Boolean, modifier: Modifier, onViewport: (HudRegion) -> Unit,
     onMagnify: (HudRegion) -> Unit, onSelect: (HudRegion) -> Unit) {
     val image = remember(bitmap) { bitmap.asImageBitmap() }

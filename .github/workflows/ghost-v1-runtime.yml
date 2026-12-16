@@ -5,6 +5,8 @@ on:
     paths:
       - 'app/src/androidTest/java/com/vyomyn/ai/ghost/v1/**'
       - 'app/src/main/java/com/vyomyn/ai/ghost/v1/**'
+      - 'app/src/debug/java/com/vyomyn/ai/ghost/**'
+      - 'app/src/debug/java/com/vyomyn/ai/feature/diagnostics/**'
       - 'app/src/main/java/com/vyomyn/ai/media/audio/**'
       - 'tools/ghost_v1/device_fixture.py'
       - 'tools/ghost_v1/run_native_parity.sh'
@@ -39,6 +41,7 @@ jobs:
       - name: Generate synthetic source and enable KVM
         run: |
           python3 tools/ghost_v1/device_fixture.py make app/src/androidTest/assets/ghost-parity
+          ffmpeg -nostdin -v error -f lavfi -i color=black:s=1920x1080:r=30:d=1 -c:v libx264 -pix_fmt yuv420p -bf 0 -colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m -color_range tv app/src/androidTest/assets/ghost-parity/blank-hud.mp4
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm

@@ -193,7 +193,7 @@ internal class V1NativeHudScanner(private val context: Context,private val check
                     coarse+=read(pts,image,rotation,owned,model)
                 }
             }
-            val windows=V1CounterEvidence.windows(coarse,decoder.durationUs)
+            val windows=V1CounterEvidence.adaptiveWindows(coarse,decoder.durationUs)
             // One sequential dense pass; avoids repeating decoder startup for each window.
             if(windows.isNotEmpty()) {
                 var index=0
@@ -211,7 +211,7 @@ internal class V1NativeHudScanner(private val context: Context,private val check
         // Any coarse disagreement without one-to-one dense support stays visible for review.
         val unresolved=coarse.zipWithNext().mapNotNull { (a,b) ->
             if(a.status!=V1ReadStatus.ACCEPTED || b.status!=V1ReadStatus.ACCEPTED ||
-                (a.value!=b.value && transitions.count { it.after.ptsUs in a.ptsUs..b.ptsUs }!=1))
+                (a.value!=b.value && transitions.count { it.after.ptsUs in a.ptsUs..b.ptsUs }!=b.value!!-a.value!!))
                 a.ptsUs..b.ptsUs else null
         }
         requireSource(source)
