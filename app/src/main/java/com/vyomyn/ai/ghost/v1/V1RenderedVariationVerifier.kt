@@ -17,8 +17,12 @@ internal class V1RenderedVariationVerifier(
 ) {
     internal class Evidence private constructor(
         val operationId: String, val comparedFrames: Long, val changedFrames: Long,
-        val changedGroups: Set<Int>, val actualEndingDifference: Boolean
+        val changedGroups: Set<Int>, val actualEndingDifference: Boolean,
+        val sourceSha256: String,
+        private val blurPair: Pair<List<V1MotionEvidence>,List<V1MotionEvidence>>?
     ) {
+        fun matchesBlurPair(established: List<V1MotionEvidence>,candidate: List<V1MotionEvidence>): Boolean =
+            blurPair == (established to candidate)
         val qualifies: Boolean get() = changedFrames >= 18 &&
             (changedGroups.size >= 2 || actualEndingDifference)
 
@@ -26,7 +30,7 @@ internal class V1RenderedVariationVerifier(
             internal fun completed(verifier: V1RenderedVariationVerifier): Evidence {
                 check(verifier.finished && !verifier.failed)
                 return Evidence(verifier.operationId, verifier.compared, verifier.changed,
-                    verifier.groups.toSet(), verifier.endingChanged)
+                    verifier.groups.toSet(), verifier.endingChanged, verifier.sourceSha256, verifier.validatedBlurPair)
             }
         }
     }
@@ -41,6 +45,7 @@ internal class V1RenderedVariationVerifier(
     private var endingChanged = false
     private var finished = false
     private var failed = false
+    private var validatedBlurPair: Pair<List<V1MotionEvidence>,List<V1MotionEvidence>>? = null
 
     init {
         require(operationId.isNotBlank() && sourceSha256.matches(sha256Pattern))
@@ -56,7 +61,7 @@ internal class V1RenderedVariationVerifier(
     }
 
     fun validateBlurPair(established: List<V1MotionEvidence>, candidate: List<V1MotionEvidence>) {
-        require(!endingDiffers)
+        require(!endingDiffers && compared==0L && !failed && !finished && validatedBlurPair==null)
         for (lane in listOf(established,candidate)) {
             require(lane.map { it.frame }.distinct().size == lane.size)
             for (row in lane) {
@@ -70,6 +75,7 @@ internal class V1RenderedVariationVerifier(
         val a = established.associateBy { it.frame }
         val b = candidate.associateBy { it.frame }
         require((a.keys+b.keys).filter { a[it]!=b[it] }.toSet()==blurDifferenceFrames)
+        validatedBlurPair=established.toList() to candidate.toList()
     }
 
     private fun isSafe(index: Long): Boolean =

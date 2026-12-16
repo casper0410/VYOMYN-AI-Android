@@ -25,7 +25,13 @@ Branch: integration/ghost-v1-native.
 - Uses existing V1Motion kernel, two RGB8 rounding stages and strength blend; clamp border/strength-blend assumptions are explicitly diagnostic until recovered original Python parity. Diagnostic readback is bounded to small synthetic fixture sizes; not a gameplay resolution restriction.
 - Native two-group synthetic plan drives established/candidate lanes using the existing selector. Requires 24 actual changed safe frames, two groups, zero protected differences, and persistent stable-ID measured proof after a synthetic committed operation. Output cadence checked independently.
 - Does not count 100 repeated synthetic decisions as actual renders. Persistent 70:30 across real render outcomes, real LK, reference blur/border/blend parity, paired fade+blur and shipping integration remain pending. No production activation or APK.
-- CI pending for this checkpoint.
+- Commit 3a8be6d: host run 49907176727 and runtime run 49907176722 passed.
+
+## C3 — measured creative scheduling (implementation checkpoint)
+- Single-owner scheduler reads persisted actual lanes, renders selected blur recipe against established on matching PTS, binds proof to operation/source/recipe, publishes through a commit callback, then records actual lane. Insufficient variation falls back to a newly rendered established recipe. A failed publication does not enter history. Already recorded operations do not render or publish again.
+- Native instrumentation runs ten distinct synthetic codec/GPU operations with history reopened each time, checks seven established and three measured variations (operations 4,7,10), and retries all stable operation IDs without rerender. All ten encoded videos and CSV are transferred for host cadence/ratio verification. Same synthetic fixture repeated; not ten independent gameplay recordings.
+- Host-only test covers fallback and publication failure using controlled sample pixels, not native render evidence.
+- CI pending. Combined fade/blur, actual gameplay/reference parity, native LK hookup, and shipping project commit/crash recovery remain unqualified. No APK or merge.
 
 ## Remaining
 A native audio frontend; C real rendered variation/history; D calibrated scanner and POV (1080p+, no 720p); E combined pipeline; real HP/SnD/Control and physical device qualification. Preserve all mandatory gates. No model replacement.

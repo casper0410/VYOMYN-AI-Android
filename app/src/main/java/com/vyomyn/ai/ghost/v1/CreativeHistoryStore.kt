@@ -66,6 +66,11 @@ internal class CreativeHistoryStore(
         return append(entry)
     }
 
+    suspend fun findOperation(operationId: String): CreativeHistoryEntry? = locked {
+        require(operationId.matches(historyId))
+        read(File(directory(),fileName)).firstOrNull { it.operationId == operationId }
+    }
+
     suspend fun recent(policyVersion: String, limit: Int): List<CreativeHistoryEntry> = locked {
         require(policyVersion.matches(historyId) && limit in 1..capacity)
         read(File(directory(), fileName)).asReversed().filter { it.policyVersion == policyVersion }.take(limit)

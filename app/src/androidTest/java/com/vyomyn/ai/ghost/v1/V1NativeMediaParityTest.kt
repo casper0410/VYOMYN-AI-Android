@@ -153,6 +153,53 @@ class V1NativeMediaParityTest {
             assertEquals(listOf(entry),reopened.recent("elt/1",100))
         }
         Log.i("GhostVariation","paired-blur frames=${pairProof.comparedFrames} changed=${pairProof.changedFrames} groups=${pairProof.changedGroups} eligible=${pairProof.qualifies}")
+        // Ten separate real codec/GPU executions on the synthetic fixture, not ten
+        // copies of a single proof. Reopen persisted history for each operation.
+        kotlinx.coroutines.runBlocking {
+            val historyDir=File(directory,"ratio-history")
+            val report=File(directory,"ratio.csv")
+            report.writeText("operation,requested,actual,changed,frames\n")
+            for (i in 1..10) {
+                val op=V1CreativeRenderScheduler.Operation("ratio-$i","synthetic-ratio",i.toLong(),"elt/1",i.toLong())
+                val store=CreativeHistoryStore({ historyDir })
+                val scheduler=V1CreativeRenderScheduler(store)
+                val committed=File(directory,"ratio-$i.mp4")
+                val outcome=scheduler.execute(op,digest,twoPlan,rows,true,
+                    render={ base,selected ->
+                        val a=base.blur.associateBy { it.frame }
+                        val b=selected.blur.associateBy { it.frame }
+                        val differences=(a.keys+b.keys).filter { a[it]!=b[it] }.toSet()
+                        val verifier=V1RenderedVariationVerifier(op.operationId,digest,twoPlan,twoSchedule,
+                            protection,differences,false)
+                        val staging=File(directory,"ratio-$i.pending.mp4")
+                        val result=V1CfrVideoWriter.writeBlurPairProbe(context,source,twoSchedule,staging,"video/avc",
+                            2_000_000,base.blur,selected.blur,verifier,check) { _,_ -> }
+                        assertEquals(twoPlan.frames,result.frames)
+                        V1CreativeRenderScheduler.Rendered(staging,verifier.finish())
+                    },
+                    commit={ file,entry ->
+                        assertFalse(committed.exists())
+                        assertEquals(op.operationId,entry.operationId)
+                        java.nio.file.Files.move(file.toPath(),committed.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                        assertTrue(committed.length()>0)
+                    })
+                val expected=if(i in listOf(4,7,10)) CreativeLane.VARIATION else CreativeLane.ESTABLISHED
+                assertEquals(expected,outcome.entry.lane)
+                assertEquals(expected,outcome.requested)
+                assertEquals(if(expected==CreativeLane.VARIATION) 24L else 0L,outcome.changedFrames!!)
+                report.appendText("$i,${outcome.requested},${outcome.entry.lane},${outcome.changedFrames},${twoPlan.frames}\n")
+                val retry=V1CreativeRenderScheduler(CreativeHistoryStore({ historyDir })).execute(
+                    op,digest,twoPlan,rows,true,render={ _,_ -> error("Retry re-rendered") },
+                    commit={ _,_ -> error("Retry republished") })
+                assertTrue(retry.replayed)
+                assertEquals(outcome.entry,retry.entry)
+            }
+            val persisted=CreativeHistoryStore({ historyDir }).recent("elt/1",100)
+            assertEquals(10,persisted.size)
+            assertEquals(7,persisted.count { it.lane==CreativeLane.ESTABLISHED })
+            assertEquals(3,persisted.count { it.lane==CreativeLane.VARIATION })
+            Log.i("GhostVariation","persisted native synthetic ratio: established=7 variation=3")
+        }
         Log.i("GhostParity", "Native media completed: decoder=${written.decoder}, encoder=${written.encoder}, frames=${written.frames}, PCM=${plan.audioFrames}")
     }
 }

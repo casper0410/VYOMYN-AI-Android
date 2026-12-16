@@ -15,7 +15,7 @@ test "$(printf '%s\n' "$runner" | wc -l)" -eq 1
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMediaParityTest "$runner" | tr -d '\r' | tee "$out/instrumentation.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/instrumentation.txt"
 # Preserve all synthetic stages and verify every transfer before host analysis.
-for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4 faded.mp4 paired-blur.mp4; do
+for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4 faded.mp4 paired-blur.mp4 ratio.csv ratio-{1..10}.mp4; do
   remote="cache/ghost-parity-native/$name"
   adb shell run-as "$pkg" ls -l "$remote" | tee -a "$out/device-file.txt"
   adb shell run-as "$pkg" sha256sum "$remote" | tr -d '\r' | tee "$out/$name.device-sha256.txt"
@@ -44,4 +44,24 @@ import sys
 pts=[Fraction(x.strip()) for x in open(sys.argv[1]) if x.strip()]
 assert pts and all(abs(t-Fraction(i,60))<=Fraction(2,1000000) for i,t in enumerate(pts))
 print("Paired blur encoded cadence:",len(pts),"frames")
+PY
+
+# Independently validate the recorded native operations and all ten transferred video cadences.
+python3 - "$out" <<'PY'
+import csv, subprocess, sys
+from fractions import Fraction
+from pathlib import Path
+root=Path(sys.argv[1])
+rows=list(csv.DictReader((root/"ratio.csv").open()))
+assert len(rows)==10
+for i,row in enumerate(rows,1):
+    assert int(row["operation"])==i
+    expected="VARIATION" if i in (4,7,10) else "ESTABLISHED"
+    assert row["requested"]==row["actual"]==expected
+    assert int(row["changed"])==(24 if expected=="VARIATION" else 0)
+    pts=subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_entries","packet=pts_time","-of","csv=p=0",str(root/f"ratio-{i}.mp4")],text=True)
+    frames=[Fraction(t) for t in pts.splitlines() if t.strip()]
+    assert len(frames)==int(row["frames"])
+    assert all(abs(t-Fraction(j,60))<=Fraction(2,1000000) for j,t in enumerate(frames))
+print("Ten native synthetic exports independently checked: 7 established / 3 variation")
 PY
