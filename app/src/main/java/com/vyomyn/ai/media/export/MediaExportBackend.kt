@@ -19,6 +19,9 @@ import com.vyomyn.ai.media.effects.BoundedVideoReverser
 import com.vyomyn.ai.media.timeline.CompositionPreflightValidator
 import com.vyomyn.ai.media.timeline.Media3CompositionCompiler
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -251,6 +254,27 @@ class Media3ExportBackend(
         tempOutputFile: File,
         cancellationToken: ExportCancellationToken,
         onProgress: (Float, String) -> Unit
+    ): ExportBackendOutcome {
+        var unregister: (() -> Unit)? = null
+        try {
+            return awaitTransformer(doc, compiled, tempOutputFile, cancellationToken, onProgress) { unregister = it }
+        } finally {
+            unregister?.invoke()
+            // A cancelled coroutine can resume before its cancellation message reaches the main looper.
+            // Finish Media3 teardown here before the caller unlinks inputs or releases the media lease.
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                runCatching { activeTransformers.remove(cancellationToken.jobId)?.cancel() }
+            }
+        }
+    }
+
+    private suspend fun awaitTransformer(
+        doc: ProjectDocument,
+        compiled: Media3CompositionCompiler.CompilationResult,
+        tempOutputFile: File,
+        cancellationToken: ExportCancellationToken,
+        onProgress: (Float, String) -> Unit,
+        onRegistered: (() -> Unit) -> Unit
     ): ExportBackendOutcome = suspendCancellableCoroutine { cont: CancellableContinuation<ExportBackendOutcome> ->
         val settled = AtomicBoolean(false)
         val progressHolder = ProgressHolder()
@@ -269,7 +293,7 @@ class Media3ExportBackend(
                 finishOnce(ExportBackendOutcome.Cancelled)
             }
         }
-        cancellationToken.addOnCancelListener { stopOnMain() }
+        onRegistered(cancellationToken.addOnCancelListener { stopOnMain() })
 
         val listener = object : Transformer.Listener {
             override fun onCompleted(composition: androidx.media3.transformer.Composition, exportResult: ExportResult) {

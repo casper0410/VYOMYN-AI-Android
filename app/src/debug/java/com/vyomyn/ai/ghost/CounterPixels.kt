@@ -1,12 +1,15 @@
 package com.vyomyn.ai.ghost
 
+import com.vyomyn.ai.ghost.v1.CounterNetV3Contract
+import com.vyomyn.ai.ghost.v1.HudGuardPort
+import com.vyomyn.ai.ghost.v1.HudRead
 import java.nio.ByteBuffer
 import kotlin.math.sqrt
 
-internal const val RGB_SIZE = 43 * 100 * 3
+internal const val RGB_SIZE = CounterNetV3Contract.RGB_BYTES
 internal const val HUD_THRESHOLD = 5.323213815689087
 
-internal class CounterPixels {
+internal class CounterPixels : HudGuardPort {
     private val centre = FloatArray(1550)
     private val sides = FloatArray(1240)
     private val sums = FloatArray(8)
@@ -30,10 +33,15 @@ internal class CounterPixels {
             scaled[i] = d
             deviations[i % 3] += d * d
         }
-        for (c in 0..2) deviations[c] = sqrt(deviations[c] / 4300f).coerceAtLeast(.03f)
+        for (c in 0..2) deviations[c] = sqrt(deviations[c] / 4300f).coerceAtLeast(CounterNetV3Contract.STD_FLOOR)
         buffer.clear()
         for (i in scaled.indices) buffer.putFloat(scaled[i] / deviations[i % 3])
         buffer.flip()
+    }
+
+    override fun observe(rgb: ByteArray): HudRead {
+        val value = ratio(rgb)
+        return HudRead(value, value > HUD_THRESHOLD)
     }
 
     /** OpenCV RGB2GRAY on uint8, 3x3 Sobel with REFLECT_101 at the side edges. */

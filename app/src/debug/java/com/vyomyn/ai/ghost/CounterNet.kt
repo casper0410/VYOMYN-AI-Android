@@ -1,6 +1,9 @@
 package com.vyomyn.ai.ghost
 
 import android.content.res.AssetManager
+import com.vyomyn.ai.ghost.v1.CounterNetRead
+import com.vyomyn.ai.ghost.v1.CounterNetV3Contract
+import com.vyomyn.ai.ghost.v1.CounterNetV3Port
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -10,11 +13,11 @@ import org.tensorflow.lite.Interpreter
 internal fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 
 /** One instance per scan. Buffers and the interpreter stay on the scanner worker. */
-internal class CounterNet(assets: AssetManager) : AutoCloseable {
+internal class CounterNet(assets: AssetManager) : CounterNetV3Port {
     companion object {
-        const val SHA = "bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
-        const val SIGNATURE = "serving_default"
-        val sizes = mapOf("centre" to 10, "length" to 2, "left" to 10, "right" to 10)
+        const val SHA = CounterNetV3Contract.SHA256
+        const val SIGNATURE = CounterNetV3Contract.SIGNATURE
+        val sizes = CounterNetV3Contract.headSizes
 
         fun decode(logits: Map<String, Array<FloatArray>>): Pair<Int, Int> {
             fun digit(name: String): Int {
@@ -29,7 +32,7 @@ internal class CounterNet(assets: AssetManager) : AutoCloseable {
     }
 
     private val input = ByteBuffer.allocateDirect(RGB_SIZE * 4).order(ByteOrder.nativeOrder())
-    private val inputs = mapOf("rgb" to input)
+    private val inputs = mapOf(CounterNetV3Contract.INPUT to input)
     val logits = sizes.mapValues { arrayOf(FloatArray(it.value)) }
     private val pixels = CounterPixels()
     private val interpreter: Interpreter
@@ -43,9 +46,9 @@ internal class CounterNet(assets: AssetManager) : AutoCloseable {
         try {
             runtime.allocateTensors()
             check(SIGNATURE in runtime.signatureKeys)
-            check(runtime.getSignatureInputs(SIGNATURE).toList() == listOf("rgb"))
-            val rgb = runtime.getInputTensorFromSignature("rgb", SIGNATURE)
-            check(rgb.dataType() == DataType.FLOAT32 && rgb.shape().contentEquals(intArrayOf(1, 43, 100, 3)))
+            check(runtime.getSignatureInputs(SIGNATURE).toList() == listOf(CounterNetV3Contract.INPUT))
+            val rgb = runtime.getInputTensorFromSignature(CounterNetV3Contract.INPUT, SIGNATURE)
+            check(rgb.dataType() == DataType.FLOAT32 && rgb.shape().contentEquals(intArrayOf(1, CounterNetV3Contract.HEIGHT, CounterNetV3Contract.WIDTH, 3)))
             check(runtime.getSignatureOutputs(SIGNATURE).toSet() == sizes.keys)
             sizes.forEach { (name, size) ->
                 val tensor = runtime.getOutputTensorFromSignature(name, SIGNATURE)
@@ -72,6 +75,11 @@ internal class CounterNet(assets: AssetManager) : AutoCloseable {
         }
         return confident("length") && if (layout == 0) confident("centre")
             else confident("left") && confident("right")
+    }
+
+    override fun read(rgb: ByteArray): CounterNetRead {
+        val (value, layout) = infer(rgb)
+        return CounterNetRead(value, layout, hasReliableRead(layout))
     }
 
     override fun close() = interpreter.close()

@@ -12,6 +12,9 @@ import com.vyomyn.ai.data.repository.ProjectRepository
 import com.vyomyn.ai.data.storage.ProjectStorageManager
 import com.vyomyn.ai.ghost.api.GhostEngineGateway
 import com.vyomyn.ai.ghost.integration.LocalGhostEngineGateway
+import com.vyomyn.ai.ghost.v1.CreativeHistoryStore
+import com.vyomyn.ai.ghost.v1.V1MediaWorkspace
+import java.io.File
 import com.vyomyn.ai.media.audio.VoiceOverRecorder
 import com.vyomyn.ai.media.export.Media3ExportBackend
 import com.vyomyn.ai.media.export.MediaExportBackend
@@ -42,6 +45,8 @@ class AppContainer(context: Context) {
     val storageManager: ProjectStorageManager = ProjectStorageManager(appContext)
     val preferencesRepository: VyomynPreferencesRepository = VyomynPreferencesRepository(appContext)
     val resourcePolicyManager: ResourcePolicyManager = ResourcePolicyManager(appContext)
+    internal val creativeHistory = CreativeHistoryStore({ File(appContext.noBackupFilesDir, "ghost-v1") })
+    internal val ghostV1MediaWorkspace = V1MediaWorkspace(storageManager, resourcePolicyManager)
     val projectRepository: ProjectRepository = ProjectRepository(
         projectDao = database.projectDao(),
         jobDao = database.processingJobDao(),

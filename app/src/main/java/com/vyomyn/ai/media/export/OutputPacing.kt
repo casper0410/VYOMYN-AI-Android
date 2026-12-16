@@ -3,6 +3,8 @@ package com.vyomyn.ai.media.export
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import com.vyomyn.ai.domain.model.ProjectDocument
+import com.vyomyn.ai.ghost.v1.V1EncodedCadence
+import com.vyomyn.ai.ghost.v1.V1OutputClock
 import com.vyomyn.ai.media.audio.MontageAudio
 import java.io.File
 import java.util.PriorityQueue
@@ -10,7 +12,7 @@ import kotlin.math.abs
 
 /** Track samples in presentation order, tolerating bounded codec reordering.
  * Does not retain a duration-sized index or decode another video stream. */
-internal class OutputPacing {
+internal class OutputPacing(private val onPts: (Long) -> Unit = {}) {
     private val pending = PriorityQueue<Long>()
     private var first = Long.MIN_VALUE
     private var last = Long.MIN_VALUE
@@ -26,6 +28,7 @@ internal class OutputPacing {
             require(t > last) { "Duplicate or disordered output timestamps" }
             gap = maxOf(gap,t-last)
         }
+        onPts(t)
         last = t
         count++
     }
@@ -54,11 +57,21 @@ internal class OutputPacing {
     }
 
     companion object {
-        fun audit(file: File, doc: ProjectDocument, token: ExportCancellationToken): String {
+        fun audit(file: File, doc: ProjectDocument, token: ExportCancellationToken): String =
+            audit(file, doc, token, null, MontageAudio.active(doc))
+
+        /** Future V1 publication gate. The existing frame-drop path is not a CFR writer. */
+        fun auditGhostV1(file: File, doc: ProjectDocument, token: ExportCancellationToken, requireAudio: Boolean): String {
+            require(doc.exportSettings.frameRate == V1OutputClock.VIDEO_FPS)
+            return audit(file, doc, token, V1EncodedCadence(doc.totalDurationUs), requireAudio)
+        }
+
+        private fun audit(file: File, doc: ProjectDocument, token: ExportCancellationToken,
+                          strictCadence: V1EncodedCadence?, requireAudio: Boolean): String {
             val extractor = MediaExtractor()
             try {
                 extractor.setDataSource(file.absolutePath)
-                val video = OutputPacing()
+                val video = OutputPacing { strictCadence?.accept(it) }
                 var audio: OutputPacing? = null
                 var vi = -1
                 val settings = doc.exportSettings
@@ -78,13 +91,14 @@ internal class OutputPacing {
                     } else continue
                     extractor.selectTrack(i)
                 }
-                require(vi >= 0 && (!MontageAudio.active(doc) || audio != null))
+                require(vi >= 0 && (!requireAudio || audio != null))
                 while (extractor.sampleTrackIndex >= 0) {
                     check(!token.isCancelled)
                     (if (extractor.sampleTrackIndex == vi) video else requireNotNull(audio)).accept(extractor.sampleTime)
                     if (!extractor.advance()) break
                 }
                 val fps = video.verify(settings.frameRate,audio,doc.totalDurationUs)
+                strictCadence?.finish()
                 return "${settings.codec.mimeType} · %.2f fps average".format(fps)
             } finally {
                 extractor.release()
