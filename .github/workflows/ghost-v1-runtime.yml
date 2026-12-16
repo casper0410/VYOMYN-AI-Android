@@ -7,6 +7,7 @@ on:
       - 'app/src/main/java/com/vyomyn/ai/ghost/v1/**'
       - 'app/src/main/java/com/vyomyn/ai/media/audio/**'
       - 'tools/ghost_v1/device_fixture.py'
+      - 'tools/ghost_v1/run_native_parity.sh'
       - '.github/workflows/ghost-v1-runtime.yml'
   workflow_dispatch:
 permissions:
@@ -46,9 +47,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
-            ./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.vyomyn.ai.ghost.v1.V1NativeMediaParityTest --stacktrace
-            adb exec-out run-as com.aistudio.vyomynai.vymnkr.diagnostics cat cache/ghost-parity-native/result.mp4 > build/ghost-runtime/result.mp4
-            bash -o pipefail -c 'python3 tools/ghost_v1/device_fixture.py check build/ghost-runtime/result.mp4 | tee build/ghost-runtime/sync.txt'
+            bash tools/ghost_v1/run_native_parity.sh
       - name: Upload synthetic evidence only
         if: always()
         uses: actions/upload-artifact@v4
