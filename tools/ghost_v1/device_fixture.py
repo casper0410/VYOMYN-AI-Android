@@ -9,7 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-MARKER = Fraction(47, 20)  # Scene flash and source-audio tone start at 2.35 s.
+MARKER = Fraction(47, 20)  # Protected kill anchor.
+MARKERS = (Fraction(1, 20), MARKER, Fraction(69, 20))
 
 
 def probe(path, selector, section, fields):
@@ -34,9 +35,9 @@ def generate(directory):
         "ffmpeg", "-nostdin", "-v", "error", "-n",
         "-f", "lavfi", "-i", "color=black:s=320x180:r=120:d=5",
         "-f", "lavfi", "-i",
-        "aevalsrc=0.55*sin(2*PI*1000*t)*between(t\\,2.35\\,2.441666667):s=48000:d=5",
+        "aevalsrc=0.55*sin(2*PI*1000*t)*(between(t\\,0.05\\,0.1)+between(t\\,2.35\\,2.441666667)+between(t\\,3.45\\,3.541666667)):s=48000:d=5",
         "-vf", "drawbox=x=10:y=15:w=65:h=18:c=blue:t=fill,"
-               "drawbox=c=white:t=fill:enable='between(t,2.35,2.441666667)',select='not(eq(mod(n,19),5))'",
+               "drawbox=c=white:t=fill:enable='between(t,0.05,0.1)+between(t,2.35,2.441666667)+between(t,3.45,3.541666667)',select='not(eq(mod(n,19),5))'",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0", "-fps_mode", "vfr",
         "-video_track_timescale", "120000", "-c:a", "aac", "-ar", "48000", "-ac", "2", str(source)
     ], check=True)
@@ -85,15 +86,33 @@ def check(path):
     ]))
     if sys.byteorder != "little":
         pcm.byteswap()
-    onset = next((i for i in range(0, len(pcm), 2) if max(abs(pcm[i]), abs(pcm[i + 1])) >= 1300), None)
-    if onset is None:
-        raise ValueError("Decoded montage lost the protected stereo tone")
-    pulse = Fraction(onset // 2, 48000)
-    flash = times[flashes[0]]
-    if abs(pulse - flash) > Fraction(1, 60) or abs(flash - MARKER) > Fraction(1, 60):
-        raise ValueError(f"Decoded marker mismatch: flash={float(flash):.6f}s tone={float(pulse):.6f}s")
-    print(f"{len(frames)} video frames, {len(pcm) // 2} decoded stereo frames")
-    print(f"flash={float(flash):.6f}s tone={float(pulse):.6f}s delta={float(pulse-flash)*1000:+.2f}ms")
+    audible = [i // 2 for i in range(0, len(pcm), 2) if max(abs(pcm[i]), abs(pcm[i + 1])) >= 1300]
+    if not audible:
+        raise ValueError("Decoded montage lost the stereo tones")
+    def groups(indices, gap):
+        starts, ends = [indices[0]], []
+        for a, b in zip(indices, indices[1:]):
+            if b - a > gap:
+                ends.append(a)
+                starts.append(b)
+        return list(zip(starts, ends + [indices[-1]]))
+    visual = groups(flashes, 2)
+    sonic = groups(audible, 960)
+    if len(visual) != len(MARKERS) or len(sonic) != len(MARKERS):
+        raise ValueError(f"Expected three independent marker groups: video={visual}, audio={sonic}")
+    logical_samples = len(frames) * 800
+    decoded_samples = len(pcm) // 2
+    if not logical_samples <= decoded_samples < logical_samples + 1024:
+        raise ValueError(f"Unexpected decoded length: {decoded_samples}/{logical_samples}")
+    for index, ((v0, v1), (a0, a1), expected) in enumerate(zip(visual, sonic, MARKERS)):
+        flash, pulse = times[v0], Fraction(a0, 48000)
+        if abs(pulse - flash) > Fraction(1, 60) or abs(flash - expected) > Fraction(1, 60):
+            raise ValueError(f"Marker {index+1} mismatch: flash={float(flash):.6f}s tone={float(pulse):.6f}s")
+        if abs(Fraction(a1, 48000) - times[v1]) > Fraction(1, 30):
+            raise ValueError(f"Marker {index+1} tail mismatch")
+        print(f"marker={index+1} flash={float(flash):.6f}s tone={float(pulse):.6f}s delta={float(pulse-flash)*1000:+.2f}ms")
+    print(f"{len(frames)} video frames, {decoded_samples}/{logical_samples} decoded/logical stereo frames")
+
 
 
 if __name__ == "__main__":

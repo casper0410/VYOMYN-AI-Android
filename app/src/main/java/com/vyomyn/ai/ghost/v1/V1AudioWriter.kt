@@ -3,6 +3,12 @@ package com.vyomyn.ai.ghost.v1
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.util.Log
+import kotlin.math.PI
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.abs
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
@@ -19,6 +25,8 @@ import java.nio.ByteOrder
 internal object V1AudioWriter {
     private const val RATE = V1OutputClock.AUDIO_RATE
     private const val AAC = "audio/mp4a-latm"
+    private const val AAC_BLOCK = 1024L // AAC-LC access unit, not a fixed codec delay.
+    private const val MAX_PRIMING_BLOCKS = 8
 
     fun gameplay(context: Context, asset: MediaAssetRef, plan: V1EditPlan, destination: File, check: () -> Unit) {
         StreamingPcm.rawFrames(destination, plan.audioFrames, check) { pcm ->
@@ -54,10 +62,12 @@ internal object V1AudioWriter {
         var gain = 1.0
         var verified = false
         try {
+            val encoder = requireNotNull(MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(aacFormat()))
+            val priming = calibrate(context, destination.parentFile ?: error("Missing output directory"), encoder, check)
             repeat(3) {
                 check()
                 destination.delete()
-                encode(pcm, destination, gain, check)
+                encode(pcm, destination, gain, encoder, priming, check)
                 val peak = measure(context, destination, check)
                 if (peak <= V1TruePeak.LIMIT) {
                     verified = true
@@ -89,17 +99,108 @@ internal object V1AudioWriter {
         return meter.finish()
     }
 
-    private fun encode(pcm: File, output: File, gain: Double, check: () -> Unit) {
-        val codec = MediaCodec.createEncoderByType(AAC)
+    private fun aacFormat() = MediaFormat.createAudioFormat(AAC, RATE, 2).apply {
+        setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+        setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+    }
+
+    /** Calibrate this exact encoder with a bounded nonperiodic stereo signal.
+     * Reject unsupported fractional-block delays instead of silently shifting gameplay.
+     * Also validate the compensated beginning, middle and tail before encoding user PCM.
+     */
+    private fun calibrate(context: Context, directory: File, encoder: String, check: () -> Unit): Int {
+        val raw = File.createTempFile("aac-probe-", ".f32", directory)
+        val encoded = File.createTempFile("aac-probe-", ".m4a", directory)
+        val corrected = File.createTempFile("aac-check-", ".m4a", directory)
         try {
-            val format = MediaFormat.createAudioFormat(AAC, RATE, 2).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+            val size = 17040
+            val expected = FloatArray(size)
+            val starts = intArrayOf(0, 7168, size - 2048)
+            for ((band, start) in starts.withIndex()) {
+                for (i in 0 until 2048) {
+                    val envelope = minOf(1.0, i / 64.0, (2047 - i) / 64.0)
+                    val phase = 2 * PI * ((320.0 + band * 170) * i / RATE + 1900.0 * i * i / (2048.0 * RATE))
+                    expected[start + i] = (.35 * envelope * sin(phase)).toFloat()
+                }
             }
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            V1FloatPcm(raw, true).use { file ->
+                var at = 0
+                while (at < size) {
+                    check()
+                    val count = minOf(8192, size - at)
+                    val stereo = FloatArray(count * 2) { expected[at + it / 2] }
+                    file.write(at.toLong(), count, stereo)
+                    at += count
+                }
+            }
+            encoded.delete()
+            encode(raw, encoded, 1.0, encoder, null, check)
+            val decoded = probePcm(context, encoded, size + 20 * AAC_BLOCK.toInt(), check)
+            fun correlation(actual: FloatArray, start: Int, delay: Int): Double {
+                if (start + delay + 2048 > actual.size) return -1.0
+                var dot = 0.0
+                var x2 = 0.0
+                var y2 = 0.0
+                for (i in start until start + 2048) {
+                    val x = expected[i].toDouble()
+                    val y = actual[i + delay].toDouble()
+                    dot += x * y
+                    x2 += x * x
+                    y2 += y * y
+                }
+                if (x2 == 0.0 || y2 == 0.0) return -1.0
+                return dot / sqrt(x2 * y2)
+            }
+            val candidates = (0..MAX_PRIMING_BLOCKS).map { blocks ->
+                blocks to starts.minOf { correlation(decoded, it, blocks * AAC_BLOCK.toInt()) }
+            }.sortedByDescending { it.second }
+            val best = candidates.first()
+            require(best.second >= .92 && best.second - candidates[1].second >= .12) {
+                "AAC priming not uniquely aligned to complete access units: $candidates"
+            }
+            corrected.delete()
+            encode(raw, corrected, 1.0, encoder, best.first, check)
+            val aligned = probePcm(context, corrected, size + 2 * AAC_BLOCK.toInt(), check)
+            require(aligned.size.toLong() in size.toLong() until size.toLong() + AAC_BLOCK) {
+                "AAC calibration lost source samples or added excess padding: ${aligned.size}/$size"
+            }
+            val scores = starts.map { correlation(aligned, it, 0) }
+            require(scores.all { it >= .90 }) { "AAC compensated signal failed beginning/middle/end correlation: $scores" }
+            Log.i("GhostAac", "codec=$encoder primingSamples=${best.first * AAC_BLOCK} rawCorrelation=${best.second} aligned=$scores frames=${aligned.size}/$size")
+            return best.first
+        } finally {
+            raw.delete()
+            encoded.delete()
+            corrected.delete()
+        }
+    }
+
+    private fun probePcm(context: Context, file: File, maxFrames: Int, check: () -> Unit): FloatArray {
+        val asset = MediaAssetRef(uriString = Uri.fromFile(file).toString(), managedCopyPath = file.absolutePath,
+            displayName = "AAC timing calibration", kind = MediaAssetKind.AUDIO)
+        val data = FloatArray(maxFrames)
+        var n = 0
+        VyomynMultiTrackAudioMixer.decode(context, asset, AudioClip(assetId = asset.id, label = "AAC timing calibration",
+            sourceEndUs = Long.MAX_VALUE), null, check, observer = { pcm, _, rate, channels, floating ->
+            require(rate == RATE && channels == 2)
+            while (pcm.hasRemaining()) {
+                require(n < maxFrames) { "AAC probe exceeded bounded output" }
+                val left = if (floating) pcm.float else pcm.short / 32768f
+                val right = if (floating) pcm.float else pcm.short / 32768f
+                require(left.isFinite() && right.isFinite())
+                data[n++] = (left + right) * .5f
+            }
+        })
+        return data.copyOf(n)
+    }
+
+    private fun encode(pcm: File, output: File, gain: Double, encoder: String, primingBlocks: Int?, check: () -> Unit) {
+        val codec = MediaCodec.createByCodecName(encoder)
+        try {
+            codec.configure(aacFormat(), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
             val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            try { V1FloatPcm(pcm).use { encodeBlocks(codec, muxer, it, gain, check) }; muxer.stop() }
+            try { V1FloatPcm(pcm).use { encodeBlocks(codec, muxer, it, gain, primingBlocks, check) }; muxer.stop() }
             finally { muxer.release() }
         } finally {
             runCatching { codec.stop() }
@@ -107,12 +208,19 @@ internal object V1AudioWriter {
         }
     }
 
-    private fun encodeBlocks(codec: MediaCodec, muxer: MediaMuxer, src: V1FloatPcm, gain: Double, check: () -> Unit) {
+    private fun encodeBlocks(codec: MediaCodec, muxer: MediaMuxer, src: V1FloatPcm, gain: Double, primingBlocks: Int?, check: () -> Unit) {
         val info = MediaCodec.BufferInfo()
         val block = FloatArray(8192 * 2)
+        require(src.frames > 0)
+        val logicalPackets = (src.frames + AAC_BLOCK - 1) / AAC_BLOCK
+        // Explicit zero input past the logical ending flushes delayed content and partial access units.
+        val inputFrames = (logicalPackets + MAX_PRIMING_BLOCKS + 2) * AAC_BLOCK
         var position = 0L
         var inputEnded = false
         var muxTrack = -1
+        var packets = 0L
+        var written = 0L
+        var previousPts: Long? = null
         var active = System.nanoTime()
         while (true) {
             check()
@@ -122,10 +230,10 @@ internal object V1AudioWriter {
                 if (ix >= 0) {
                     val input = requireNotNull(codec.getInputBuffer(ix)).order(ByteOrder.LITTLE_ENDIAN)
                     input.clear()
-                    val n = minOf(src.frames - position, 8192L, input.capacity().toLong() / 4).toInt()
+                    val n = minOf(inputFrames - position, 8192L, input.capacity().toLong() / 4).toInt()
                     val us = position * 1_000_000L / RATE
                     if (n == 0) {
-                        check(position == src.frames)
+                        require(position == inputFrames)
                         codec.queueInputBuffer(ix, 0, 0, us, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputEnded = true
                     } else {
@@ -148,13 +256,35 @@ internal object V1AudioWriter {
             try {
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                     check(muxTrack >= 0)
-                    val buffer = requireNotNull(codec.getOutputBuffer(ix))
-                    buffer.position(info.offset)
-                    buffer.limit(info.offset + info.size)
-                    muxer.writeSampleData(muxTrack, buffer, info)
+                    previousPts?.let {
+                        require(abs(info.presentationTimeUs - it - AAC_BLOCK * 1_000_000L / RATE) <= 2L) {
+                            "Unsupported AAC access-unit cadence: $it -> ${info.presentationTimeUs}"
+                        }
+                    }
+                    previousPts = info.presentationTimeUs
+                    if (primingBlocks == null || (packets >= primingBlocks.toLong() && written < logicalPackets)) {
+                        val buffer = requireNotNull(codec.getOutputBuffer(ix))
+                        buffer.position(info.offset)
+                        buffer.limit(info.offset + info.size)
+                        val rebased = MediaCodec.BufferInfo().apply {
+                            set(info.offset, info.size, written * AAC_BLOCK * 1_000_000L / RATE,
+                                info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv())
+                        }
+                        muxer.writeSampleData(muxTrack, buffer, rebased)
+                        written++
+                    }
+                    packets++
                 }
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
             } finally { codec.releaseOutputBuffer(ix, false) }
+        }
+        if (primingBlocks != null) {
+            require(written == logicalPackets) { "AAC encoder lost logical tail: $written/$logicalPackets packets" }
+            // MP4 last sample duration is the logical PCM endpoint, not a guessed packet duration.
+            val end = MediaCodec.BufferInfo().apply {
+                set(0, 0, src.frames * 1_000_000L / RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            }
+            muxer.writeSampleData(muxTrack, ByteBuffer.allocateDirect(0), end)
         }
     }
 
@@ -205,6 +335,11 @@ internal object V1AudioWriter {
                         val logicalEnd = plan.audioFrames * 1_000_000L / RATE
                         require(firstAudio in 0..22_000L && lastAudio >= firstAudio &&
                             kotlin.math.abs(lastAudio - logicalEnd) <= 44_000L) { "AAC endpoint drift" }
+                        val end = MediaCodec.BufferInfo().apply {
+                            set(0, 0, logicalEnd, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        }
+                        require(lastAudio < logicalEnd) { "AAC last packet begins beyond logical duration" }
+                        muxer.writeSampleData(at, ByteBuffer.allocateDirect(0), end)
                         muxer.stop()
                         complete = true
                     } finally { muxer.release() }
