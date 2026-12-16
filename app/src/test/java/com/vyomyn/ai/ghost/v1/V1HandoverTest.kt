@@ -172,6 +172,47 @@ class V1HandoverTest {
         assertTrue(fallback.blur.isEmpty())
     }
 
+    @Test fun eligibleCreativeDecisionsMeetSeventyThirtyAndUnavailableVariationIsNotCounted() {
+        val plan = V1EditPlanner.reference(listOf(
+            V1KillAnchor("a", 18_000_000), V1KillAnchor("b", 24_000_000),
+            V1KillAnchor("c", 72_000_000), V1KillAnchor("d", 120_000_000)
+        ), 150_000_000, V1MatchMode.SND)
+        assertEquals(3, plan.groups.size)
+        val rows = plan.groups.flatMap { group ->
+            (group.startFrame + 30 until group.startFrame + 42).map {
+                V1MotionEvidence(it, group.id, 5.0, 0.0, .7)
+            }
+        }
+        val history = mutableListOf<CreativeHistoryEntry>()
+        fun record(decision: V1CreativeDecision) {
+            val n = history.size + 1
+            history += CreativeHistoryEntry(
+                operationId = "operation-$n", projectId = "project", committedRevision = n.toLong(),
+                policyVersion = "elt/1", recipeId = "recipe-$n", lane = decision.actual, committedAtMs = n.toLong()
+            )
+        }
+        repeat(100) {
+            val decision = V1Creative.choose(plan, rows, history, blurQualified = true, fadeQualified = true)
+            assertEquals(decision.requested, decision.actual)
+            if (decision.actual == CreativeLane.VARIATION) {
+                assertTrue(decision.differentFrames >= 18)
+                assertTrue(decision.blur.map { it.group }.distinct().size >= 2)
+            } else {
+                assertEquals(listOf(plan.groups.first().id), decision.blur.map { it.group }.distinct())
+            }
+            record(decision)
+        }
+        assertEquals(30, history.count { it.lane == CreativeLane.VARIATION })
+        assertEquals(70, history.count { it.lane == CreativeLane.ESTABLISHED })
+        // A render lacking qualified effects must never earn variation credit.
+        history.clear()
+        repeat(4) { record(V1Creative.choose(plan, emptyList(), history, false, false)) }
+        assertEquals(0, history.count { it.lane == CreativeLane.VARIATION })
+        val catchUp = V1Creative.choose(plan, rows, history, true, true)
+        assertEquals(CreativeLane.VARIATION, catchUp.requested)
+        assertEquals(CreativeLane.VARIATION, catchUp.actual)
+    }
+
     @Test fun creativeSelectionProtectsExactKillAndCutMarginsAndSafeEnding() {
         val plan = V1EditPlanner.reference(listOf(
             V1KillAnchor("a", 18_000_000), V1KillAnchor("b", 24_000_000),
