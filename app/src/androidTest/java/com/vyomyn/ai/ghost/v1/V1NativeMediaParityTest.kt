@@ -1,0 +1,88 @@
+package com.vyomyn.ai.ghost.v1
+
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import android.util.Log
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.vyomyn.ai.domain.model.MediaAssetKind
+import com.vyomyn.ai.domain.model.MediaAssetRef
+import com.vyomyn.ai.ghost.api.PovRange
+import java.io.File
+import java.security.MessageDigest
+import kotlin.math.abs
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Synthetic-only qualification of the actual V1 native media writers, not the scanner or UI. */
+@RunWith(AndroidJUnit4::class)
+class V1NativeMediaParityTest {
+    @Test fun renderVfrFlashAndTone() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val directory = File(context.cacheDir, "ghost-parity-native")
+        directory.deleteRecursively()
+        check(directory.mkdirs())
+        val sourceFile = File(directory, "source.mp4")
+        instrumentation.context.assets.open("ghost-parity/ghost-v1-120fps-vfr.mp4").use { input ->
+            sourceFile.outputStream().use { output -> input.copyTo(output) }
+        }
+        val spec = instrumentation.context.assets.open("ghost-parity/ghost-v1-qualification.json").bufferedReader().use {
+            kotlinx.serialization.json.Json.decodeFromString<V1QualificationInput>(it.readText())
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(sourceFile.readBytes())
+            .joinToString("") { "%02x".format(it) }
+        assertEquals(spec.sourceSha256, digest)
+        val extractor = MediaExtractor()
+        val points = mutableListOf<Long>()
+        val durationUs: Long
+        try {
+            extractor.setDataSource(sourceFile.absolutePath)
+            val track = (0 until extractor.trackCount).single {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+            }
+            durationUs = extractor.getTrackFormat(track).getLong(MediaFormat.KEY_DURATION)
+            extractor.selectTrack(track)
+            while (extractor.sampleTrackIndex >= 0) {
+                points.add(extractor.sampleTime)
+                extractor.advance()
+            }
+        } finally { extractor.release() }
+        val pts = points.sorted().toLongArray()
+        assertTrue(pts.size > 500)
+        assertEquals(0L, pts.first())
+        assertTrue((1 until pts.size).map { pts[it] - pts[it-1] }.toSet().size > 1)
+        // The synthetic source is wholly owned. Use Android's actual native presentation boundaries;
+        // the independent flash/tone timestamp is still verified by the host checker after export.
+        val marker = pts.indices.minBy { abs(pts[it] - 2_350_000L) }
+        assertTrue(abs(pts[marker] - 2_350_000L) <= 2L)
+        val anchor = V1KillAnchor("synthetic-flash-and-tone", pts[marker] * 6L,
+            pts[marker-1] * 6L, pts[marker+11] * 6L)
+        val plan = V1EditPlanner.native(listOf(anchor), pts, durationUs, V1MatchMode.SND,
+            listOf(PovRange(pts.first()*6L, pts.last()*6L)))
+        val pin = V1FramePin(plan.groups.single().killFrames.single(), pts[marker], 0)
+        val schedule = V1FrameSchedule(pts, plan.spans, durationUs, pins = listOf(pin))
+        val asset = MediaAssetRef(uriString = Uri.fromFile(sourceFile).toString(),
+            managedCopyPath = sourceFile.absolutePath, displayName = "Synthetic VFR",
+            kind = MediaAssetKind.VIDEO, durationUs = durationUs, hasAudio = true)
+        val source = V1Source(asset, digest, 320, 180)
+        val game = File(directory, "game.f32")
+        val mixed = File(directory, "mixed.f32")
+        val aac = File(directory, "audio.m4a")
+        val video = File(directory, "video.mp4")
+        val target = File(directory, "result.mp4")
+        val check = {}
+        V1AudioWriter.gameplay(context, asset, plan, game, check)
+        V1FloatPcm(game).use { assertEquals(plan.audioFrames, it.frames) }
+        V1AudioNet.mix(game, null, plan.audioFrames, mixed, check)
+        V1AudioWriter.encodeQualified(context, mixed, aac, check)
+        val written = V1CfrVideoWriter.write(context, source, schedule, video, "video/avc", 2_000_000, check) { _, _ -> }
+        assertEquals(plan.frames, written.frames)
+        V1AudioWriter.mux(video, aac, target, plan, check)
+        assertTrue(V1AudioWriter.measure(context, target, check) <= V1TruePeak.LIMIT)
+        assertTrue(target.length() > 0)
+        Log.i("GhostParity", "Native media completed: decoder=${written.decoder}, encoder=${written.encoder}, frames=${written.frames}, PCM=${plan.audioFrames}")
+    }
+}
