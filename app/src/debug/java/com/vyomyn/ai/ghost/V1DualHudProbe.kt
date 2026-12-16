@@ -20,7 +20,7 @@ internal class V1DualHudProbe(references: Map<V1HudPlacement, List<ByteArray>>) 
         listOfNotNull(probe(V1HudPlacement.P1, p1), probe(V1HudPlacement.P2, p2))
     )
 
-    private fun probe(placement: V1HudPlacement, strip: ByteArray): Read? {
+    fun probe(placement: V1HudPlacement, strip: ByteArray): Read? {
         val counter = field(strip, 390)
         val ratio = pixels.ratio(counter)
         if (ratio <= HUD_THRESHOLD) return null

@@ -31,7 +31,14 @@ Branch: integration/ghost-v1-native.
 - Single-owner scheduler reads persisted actual lanes, renders selected blur recipe against established on matching PTS, binds proof to operation/source/recipe, publishes through a commit callback, then records actual lane. Insufficient variation falls back to a newly rendered established recipe. A failed publication does not enter history. Already recorded operations do not render or publish again.
 - Native instrumentation runs ten distinct synthetic codec/GPU operations with history reopened each time, checks seven established and three measured variations (operations 4,7,10), and retries all stable operation IDs without rerender. All ten encoded videos and CSV are transferred for host cadence/ratio verification. Same synthetic fixture repeated; not ten independent gameplay recordings.
 - Host-only test covers fallback and publication failure using controlled sample pixels, not native render evidence.
-- CI pending. Combined fade/blur, actual gameplay/reference parity, native LK hookup, and shipping project commit/crash recovery remain unqualified. No APK or merge.
+- Commit 26eed0d: host run 49911310579 and native runtime run 49911310586 passed (ten distinct synthetic renders).
+- Combined fade/blur, actual gameplay/reference parity, native LK hookup, and shipping project commit/crash recovery remain unqualified. No APK or merge.
+
+## D1 — native dual-HUD scan and calibration foundations (checkpoint)
+- Debug-only native YUV crop adapter shares strict BT.601 limited SDR policy, native PTS and unchanged frozen CPU FP32 model. Explicit normalized P1/P2 counter fields map to 500x43 strips. 1080p+ landscape; reuse only same exact upright aspect ratio. Calibrate each placement from corroborated native reads; atomic app-private layout bank, no stored player identity.
+- Source-bound player-name selection is independent of counter evidence, checked on every presentation. Unowned/unknown, both HUDs valid, absent HUD and insufficient model margin remain non-kills. Coarse 500ms grid follows supplied observations; dense original presentations inside recovered windows. Coarse disagreements without unique dense support reported unresolved.
+- Coverage does not bridge unknown or missing presentations, and transitions require continuous selected-player coverage. Source is hashed before and after. No automatic kill authority. New path not yet wired to Studio UI or resource lease, held-out HP/SnD/Control, native positive/negative fixture execution, color/layout compatibility and throughput remain unqualified. Coarse-only detection of very rapid changes is a known recall risk; do not claim 100%.
+- Host geometry/coverage tests and CI pending. No production activation or APK.
 
 ## Remaining
 A native audio frontend; C real rendered variation/history; D calibrated scanner and POV (1080p+, no 720p); E combined pipeline; real HP/SnD/Control and physical device qualification. Preserve all mandatory gates. No model replacement.
