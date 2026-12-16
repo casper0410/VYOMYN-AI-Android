@@ -14,12 +14,16 @@ test -n "$runner"
 test "$(printf '%s\n' "$runner" | wc -l)" -eq 1
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMediaParityTest "$runner" | tr -d '\r' | tee "$out/instrumentation.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/instrumentation.txt"
-# Never interpret adb error output as an MP4. Verify on-device size and hash first.
-adb shell run-as "$pkg" ls -l "$remote" | tee "$out/device-file.txt"
-adb shell run-as "$pkg" sha256sum "$remote" | tr -d '\r' | tee "$out/device-sha256.txt"
-expected=$(awk 'NR==1{print $1}' "$out/device-sha256.txt")
-[[ "$expected" =~ ^[a-f0-9]{64}$ ]]
-adb exec-out run-as "$pkg" cat "$remote" > "$out/result.mp4"
-test -s "$out/result.mp4"
-printf '%s  %s\n' "$expected" "$out/result.mp4" | sha256sum --check | tee "$out/transfer-check.txt"
+# Preserve all synthetic stages and verify every transfer before host analysis.
+for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4; do
+  remote="cache/ghost-parity-native/$name"
+  adb shell run-as "$pkg" ls -l "$remote" | tee -a "$out/device-file.txt"
+  adb shell run-as "$pkg" sha256sum "$remote" | tr -d '\r' | tee "$out/$name.device-sha256.txt"
+  expected=$(awk 'NR==1{print $1}' "$out/$name.device-sha256.txt")
+  [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+  adb exec-out run-as "$pkg" cat "$remote" > "$out/$name"
+  test -s "$out/$name"
+  printf '%s  %s\n' "$expected" "$out/$name" | sha256sum --check | tee -a "$out/transfer-check.txt"
+done
+python3 tools/ghost_v1/audio_stage_diagnostics.py "$out" | tee "$out/audio-stages.txt"
 python3 tools/ghost_v1/device_fixture.py check "$out/result.mp4" | tee "$out/sync.txt"
