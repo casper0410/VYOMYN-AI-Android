@@ -15,7 +15,7 @@ test "$(printf '%s\n' "$runner" | wc -l)" -eq 1
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMediaParityTest "$runner" | tr -d '\r' | tee "$out/instrumentation.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/instrumentation.txt"
 # Preserve all synthetic stages and verify every transfer before host analysis.
-for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4 faded.mp4 paired-blur.mp4 ratio.csv ratio-{1..10}.mp4; do
+for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4 faded.mp4 paired-blur.mp4 ratio.csv ratio-{1..10}.mp4 combined-qualified.mp4 combined-evidence.csv; do
   remote="cache/ghost-parity-native/$name"
   adb shell run-as "$pkg" ls -l "$remote" | tee -a "$out/device-file.txt"
   adb shell run-as "$pkg" sha256sum "$remote" | tr -d '\r' | tee "$out/$name.device-sha256.txt"
@@ -74,3 +74,27 @@ grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/scanner-instrumentation.txt"
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMusicTest "$runner" | tr -d '\r' | tee "$out/music-instrumentation.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/music-instrumentation.txt"
 adb logcat -d -s GhostV1Music:I '*:S' > "$out/music-native.txt"
+
+# Combined final mux: independently inspect video grid, stereo AAC and logical sample clock.
+python3 - "$out" <<'PY'
+import csv,json,subprocess,sys
+from fractions import Fraction
+from pathlib import Path
+root=Path(sys.argv[1])
+row=next(csv.DictReader((root/"combined-evidence.csv").open()))
+frames=int(row["frames"])
+assert int(row["samples"])==800*frames
+assert row["status"]=="ORIGINAL_TRIMMED" and row["fade"]=="true"
+assert row["lane"]=="VARIATION" and int(row["changed"])>=18
+assert float(row["peak"])<=10**(-1/20)
+path=str(root/"combined-qualified.mp4")
+probe=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-show_packets","-of","json",path]))
+video=next(s for s in probe["streams"] if s["codec_type"]=="video")
+audio=next(s for s in probe["streams"] if s["codec_type"]=="audio")
+assert audio["codec_name"]=="aac" and audio["sample_rate"]=="48000" and audio["channels"]==2
+pts=[Fraction(p["pts_time"]) for p in probe["packets"] if p["stream_index"]==video["index"]]
+assert len(pts)==frames and all(abs(v-Fraction(i,60))<=Fraction(2,1000000) for i,v in enumerate(pts))
+assert abs(Fraction(audio["duration_ts"])*Fraction(audio["time_base"])-Fraction(frames,60))<=Fraction(1,48000)
+print("Combined synthetic final MP4 verified:",row)
+PY
+adb logcat -d -s GhostV1Combined:I '*:S' > "$out/combined-native.txt"

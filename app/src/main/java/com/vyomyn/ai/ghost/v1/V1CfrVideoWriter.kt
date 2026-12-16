@@ -74,15 +74,29 @@ internal object V1CfrVideoWriter {
             false,null,comparison,established.associateBy { it.frame } to candidate.associateBy { it.frame })
     }
 
+    /** Combined synthetic qualification: common grade/fade, paired blur differences.
+     * The fade is deliberately identical in both lanes; it earns no variation credit.
+     * Full-raster pair readback remains a small-fixture diagnostic, not a shipping path.
+     */
+    fun writeCombinedProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
+        outputMime: String, bitrate: Int, established: List<V1MotionEvidence>, candidate: List<V1MotionEvidence>,
+        fade: V1T13?, comparison: V1RenderedVariationVerifier, checkpoint: () -> Unit,
+        progress: (Long, Long) -> Unit): V1VideoWriteResult {
+        require((established + candidate).all { fade == null || it.frame < fade.startFrame })
+        comparison.validateBlurPair(established,candidate)
+        return writeInternal(context,source,schedule,output,outputMime,bitrate,checkpoint,progress,
+            true,fade,comparison,established.associateBy { it.frame } to candidate.associateBy { it.frame })
+    }
+
     private fun writeInternal(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit,
         visualProbe: Boolean, fade: V1T13? = null,
         comparison: V1RenderedVariationVerifier? = null,
         blurPair: Pair<Map<Long,V1MotionEvidence>,Map<Long,V1MotionEvidence>>? = null): V1VideoWriteResult {
         require(comparison == null || fade != null || blurPair != null)
-        require(blurPair == null || (!visualProbe && fade == null && comparison != null))
+        require(blurPair == null || (comparison != null && (visualProbe || fade == null)))
         comparison?.requireBoundTo(source, schedule)
-        require(fade == null || (!visualProbe && fade.totalFrames == V1OutputClock.frameCount(schedule.durationTicks)))
+        require(fade == null || ((!visualProbe || blurPair != null) && fade.totalFrames == V1OutputClock.frameCount(schedule.durationTicks)))
         require(outputMime in setOf("video/avc", "video/hevc") && bitrate > 0 && !output.exists())
         val extractor = openSource(context, source.asset)
         var complete = false
@@ -327,7 +341,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             coordinate = GL.glGetAttribLocation(program, "coord")
             matrix = GL.glGetUniformLocation(program, "transform")
             fadeGain = GL.glGetUniformLocation(program, "fadeGain")
-            if (!visualProbe) check(fadeGain >= 0)
+            check(fadeGain >= 0)
             gradeEnabled = GL.glGetUniformLocation(program, "gradeEnabled")
             exposure = GL.glGetUniformLocation(program, "exposure")
             contrast = GL.glGetUniformLocation(program, "contrast")
@@ -374,8 +388,8 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         vertices.position(2)
         GL.glVertexAttribPointer(coordinate, 2, GL.GL_FLOAT, false, 16, vertices)
         GL.glUniform1i(gradeEnabled, 0)
-        if (!visualProbe) GL.glUniform1f(fadeGain, 1f)
-        if (fade != null && (index >= fade.startFrame || comparison != null)) {
+        GL.glUniform1f(fadeGain, 1f)
+        if (!visualProbe && fade != null && (index >= fade.startFrame || comparison != null)) {
             // Read the very same decoded presentation with and without the fade.
             // Diagnostic only: no per-frame readbacks in the normal writer.
             val sw = minOf(width, 96)
@@ -421,11 +435,13 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
                 android.util.Log.i("GhostVisual", "frame=$index RGB8 maxError=$maxError checks=$checkedFrames")
             }
             GL.glViewport(0, 0, width, height)
+            if (fade != null) GL.glUniform1f(fadeGain, fade.gain(index).toFloat())
         }
         if (blurPair != null) {
             val (a,b) = requireNotNull(pairedBlur).drawPair(blurPair.first[index],blurPair.second[index]) {
                 GL.glDrawArrays(GL.GL_TRIANGLE_STRIP,0,4)
             }
+            if (visualProbe && fade != null && index == fade.totalFrames-1) check(b.all { it == 0.toByte() }) { "Combined fade final frame is not black" }
             requireNotNull(comparison).observe(target,target,a,b)
         } else GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
         check(GL.glGetError() == GL.GL_NO_ERROR) { "GPU frame draw failed" }
@@ -467,7 +483,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             """.trimIndent() else """
                 #extension GL_OES_EGL_image_external : require
                 precision highp float; varying vec2 uv; uniform samplerExternalOES video;
-                uniform int gradeEnabled; uniform float exposure; uniform float contrast;
+                uniform int gradeEnabled; uniform float exposure; uniform float contrast; uniform float fadeGain;
                 float luma(vec3 c) { return dot(c,vec3(.2126,.7152,.0722)); }
                 float decodeS(float x) { return x<=.04045 ? x/12.92 : pow((x+.055)/1.055,2.4); }
                 float encodeS(float x) { x=clamp(x,0.,1.); return x<=.0031308 ? x*12.92 : 1.055*pow(x,1./2.4)-.055; }
@@ -489,7 +505,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
                     float anchor=clamp(luma(c),0.,1.), maximum=max(c.r,max(c.g,c.b));
                     float ratio=maximum>1. ? (1.-anchor)/max(maximum-anchor,1e-6) : 1.;
                     c=vec3(anchor)+(c-vec3(anchor))*ratio;
-                    gl_FragColor=vec4(mix(orig,vec3(encodeS(c.r),encodeS(c.g),encodeS(c.b)),.65),sampled.a);
+                    gl_FragColor=vec4(mix(orig,vec3(encodeS(c.r),encodeS(c.g),encodeS(c.b)),.65)*fadeGain,sampled.a);
                 }
             """.trimIndent())
         } catch (failure: Throwable) {

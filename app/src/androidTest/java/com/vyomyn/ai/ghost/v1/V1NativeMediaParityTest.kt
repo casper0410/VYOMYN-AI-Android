@@ -200,6 +200,53 @@ class V1NativeMediaParityTest {
             assertEquals(3,persisted.count { it.lane==CreativeLane.VARIATION })
             Log.i("GhostVariation","persisted native synthetic ratio: established=7 variation=3")
         }
+        // E1: one combined synthetic render, with actual grade/blur/fade/AAC and
+        // history recorded only after final mux/peak validation. Separate from the 10 prior renders.
+        kotlinx.coroutines.runBlocking {
+            val integratedPlan=V1EditPlanner.native(twoAnchors,pts,durationUs,V1MatchMode.SND,
+                listOf(PovRange(pts.first()*6,nearest(2_000_000)*6),
+                    PovRange(nearest(2_600_000)*6,pts.last()*6)))
+            val integratedMotion=integratedPlan.groups.flatMap { g ->
+                (g.startFrame+28..g.startFrame+39).map { V1MotionEvidence(it,g.id,5.0,4.0,.7) }
+            }
+            val song=File(directory,"combined-song.f32")
+            V1FloatPcm(song,true).use { pcm ->
+                val block=FloatArray(8192*2)
+                val length=48000L*8
+                while(pcm.frames<length) {
+                    val start=pcm.frames
+                    val n=minOf(8192L,length-start).toInt()
+                    for(i in 0 until n) {
+                        val p=start+i; val time=p/48000.0
+                        val envelope=.15+.85*kotlin.math.exp(-(p%24000)/48000.0*28)
+                        val v=(.10*envelope*kotlin.math.sin(2*kotlin.math.PI*440*time)).toFloat()
+                        block[i*2]=v;block[i*2+1]=v
+                    }
+                    pcm.write(start,n,block)
+                }
+            }
+            val store=CreativeHistoryStore({File(directory,"combined-history")})
+            for(entry in previous) assertTrue(store.append(entry))
+            val operation=V1CreativeRenderScheduler.Operation("combined-4","synthetic-combined",4,"elt/1",4)
+            val destination=File(directory,"combined-qualified.mp4")
+            val result=V1CombinedQualification.render(context,source,pts,twoAnchors,
+                listOf(PovRange(pts.first()*6,nearest(2_000_000)*6),
+                    PovRange(nearest(2_600_000)*6,pts.last()*6)),V1MatchMode.SND,integratedMotion,song,
+                operation,store,directory,destination,check){_,_->}
+            assertEquals(integratedPlan.frames,result.frames)
+            assertEquals(result.frames*800,result.audioFrames)
+            assertEquals(V1MusicStatus.ORIGINAL_TRIMMED,result.musicStatus)
+            assertTrue(result.fadeApplied)
+            assertEquals(CreativeLane.VARIATION,result.outcome.entry.lane)
+            assertTrue(result.outcome.changedFrames!!>=18)
+            assertEquals(result.outcome.entry,store.findOperation(operation.operationId))
+            assertTrue(result.truePeak<=V1TruePeak.LIMIT)
+            assertFalse(File(directory,"combined-staging.mp4").exists())
+            assertFalse(File(directory,"combined-video.mp4").exists())
+            File(directory,"combined-evidence.csv").writeText("frames,samples,status,peak,fade,lane,changed\n"+
+                "${result.frames},${result.audioFrames},${result.musicStatus},${result.truePeak},${result.fadeApplied},${result.outcome.entry.lane},${result.outcome.changedFrames}\n")
+            Log.i("GhostV1Combined","frames=${result.frames} samples=${result.audioFrames} lane=${result.outcome.entry.lane} fade=${result.fadeApplied} peak=${result.truePeak}")
+        }
         Log.i("GhostParity", "Native media completed: decoder=${written.decoder}, encoder=${written.encoder}, frames=${written.frames}, PCM=${plan.audioFrames}")
     }
 }
