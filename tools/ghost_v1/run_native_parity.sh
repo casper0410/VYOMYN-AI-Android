@@ -15,7 +15,7 @@ test "$(printf '%s\n' "$runner" | wc -l)" -eq 1
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMediaParityTest "$runner" | tr -d '\r' | tee "$out/instrumentation.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/instrumentation.txt"
 # Preserve all synthetic stages and verify every transfer before host analysis.
-for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4; do
+for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4; do
   remote="cache/ghost-parity-native/$name"
   adb shell run-as "$pkg" ls -l "$remote" | tee -a "$out/device-file.txt"
   adb shell run-as "$pkg" sha256sum "$remote" | tr -d '\r' | tee "$out/$name.device-sha256.txt"

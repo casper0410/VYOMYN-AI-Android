@@ -50,7 +50,16 @@ internal object V1CfrVideoWriter {
     fun write(
         context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit
-    ): V1VideoWriteResult {
+    ): V1VideoWriteResult = writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, false)
+
+    // Qualification-only entry point; the approved clean writer remains the default.
+    fun writeVisualProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
+        outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit): V1VideoWriteResult =
+        writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, true)
+
+    private fun writeInternal(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
+        outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit,
+        visualProbe: Boolean): V1VideoWriteResult {
         require(outputMime in setOf("video/avc", "video/hevc") && bitrate > 0 && !output.exists())
         val extractor = openSource(context, source.asset)
         var complete = false
@@ -85,7 +94,7 @@ internal object V1CfrVideoWriter {
             val encoder = startCodec(config, encoder = true, target = null, checkpoint = checkpoint)
             val sink = requireNotNull(encoder.second)
             try {
-                V1EglFrames(sink, rotation, width, height).use { frames ->
+                V1EglFrames(sink, rotation, width, height, visualProbe).use { frames ->
                     extractor.selectTrack(index)
                     val decoder = startCodec(input, encoder = false, target = frames.input, checkpoint = checkpoint).first
                     try {
@@ -240,7 +249,7 @@ internal object V1CfrVideoWriter {
     }
 }
 
-private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int) : AutoCloseable {
+private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean) : AutoCloseable {
     private val signal = Semaphore(0)
     private val callback = HandlerThread("ghost-v1-decoder-surface")
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -256,6 +265,10 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
     private var position = -1
     private var coordinate = -1
     private var matrix = -1
+    private var gradeEnabled = -1
+    private var exposure = -1
+    private var contrast = -1
+    private var checkedFrames = 0
 
     init {
         try {
@@ -288,6 +301,9 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             position = GL.glGetAttribLocation(program, "position")
             coordinate = GL.glGetAttribLocation(program, "coord")
             matrix = GL.glGetUniformLocation(program, "transform")
+            gradeEnabled = GL.glGetUniformLocation(program, "gradeEnabled")
+            exposure = GL.glGetUniformLocation(program, "exposure")
+            contrast = GL.glGetUniformLocation(program, "contrast")
             for ((x, y) in listOf(0f to 0f, 1f to 0f, 0f to 1f, 1f to 1f)) {
                 vertices.put(x * 2 - 1).put(y * 2 - 1)
                 val (u, v) = when (rotation) {
@@ -328,10 +344,42 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         GL.glVertexAttribPointer(position, 2, GL.GL_FLOAT, false, 16, vertices)
         vertices.position(2)
         GL.glVertexAttribPointer(coordinate, 2, GL.GL_FLOAT, false, 16, vertices)
+        GL.glUniform1i(gradeEnabled, 0)
+        if (visualProbe) {
+            // Sample the actual decoded OES texture in display orientation. This small
+            // diagnostic readback is not enabled in the production/clean writer.
+            val sw = minOf(width, 96)
+            val sh = minOf(height, 54)
+            GL.glViewport(0, 0, sw, sh)
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            val rgb = readRgb(sw, sh)
+            // GL rows are bottom-up; the symmetric crop in the reference is orientation invariant.
+            val params = V1RichColors.parameters(rgb, sw, sh)
+            GL.glUniform1f(exposure, params.exposure.toFloat())
+            GL.glUniform1f(contrast, params.contrast.toFloat())
+            GL.glUniform1i(gradeEnabled, 1)
+            if (index % 60L == 0L) {
+                GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+                val actual = readRgb(sw, sh)
+                val expected = V1RichColors.grade(rgb, sw, sh, params)
+                val maxError = expected.indices.maxOf { kotlin.math.abs((expected[it].toInt() and 255) - (actual[it].toInt() and 255)) }
+                check(maxError <= 3) { "Rich Colors GPU/CPU mismatch at frame $index: $maxError RGB8 levels" }
+                checkedFrames++
+                android.util.Log.i("GhostVisual", "frame=$index RGB8 maxError=$maxError checks=$checkedFrames")
+            }
+            GL.glViewport(0, 0, width, height)
+        }
         GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
         check(GL.glGetError() == GL.GL_NO_ERROR) { "GPU frame draw failed" }
         check(EGLExt.eglPresentationTimeANDROID(display, window, Math.multiplyExact(index, 1_000_000_000L) / 60))
         check(EGL14.eglSwapBuffers(display, window)) { "Encoder surface swap failed" }
+    }
+
+    private fun readRgb(w: Int, h: Int): ByteArray {
+        val rgba = ByteBuffer.allocateDirect(w * h * 4)
+        GL.glReadPixels(0, 0, w, h, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, rgba)
+        check(GL.glGetError() == GL.GL_NO_ERROR) { "Visual probe readback failed" }
+        return ByteArray(w * h * 3) { i -> rgba.get((i / 3) * 4 + i % 3) }
     }
 
     private fun link(): Int {
@@ -353,10 +401,37 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             void main() { gl_Position=vec4(position,0.,1.); uv=(transform*vec4(coord,0.,1.)).xy; }
         """.trimIndent())
         val fragment = try {
-            shader(GL.GL_FRAGMENT_SHADER, """
+            shader(GL.GL_FRAGMENT_SHADER, if (!visualProbe) """
                 #extension GL_OES_EGL_image_external : require
                 precision mediump float; varying vec2 uv; uniform samplerExternalOES video;
                 void main() { gl_FragColor=texture2D(video,uv); }
+            """.trimIndent() else """
+                #extension GL_OES_EGL_image_external : require
+                precision highp float; varying vec2 uv; uniform samplerExternalOES video;
+                uniform int gradeEnabled; uniform float exposure; uniform float contrast;
+                float luma(vec3 c) { return dot(c,vec3(.2126,.7152,.0722)); }
+                float decodeS(float x) { return x<=.04045 ? x/12.92 : pow((x+.055)/1.055,2.4); }
+                float encodeS(float x) { x=clamp(x,0.,1.); return x<=.0031308 ? x*12.92 : 1.055*pow(x,1./2.4)-.055; }
+                void main() {
+                    vec4 sampled=texture2D(video,uv);
+                    if (gradeEnabled==0) { gl_FragColor=sampled; return; }
+                    vec3 orig=floor(clamp(sampled.rgb,0.,1.)*255.+.5)/255.;
+                    vec3 c=vec3(decodeS(orig.r),decodeS(orig.g),decodeS(orig.b))*exp2(exposure);
+                    float y=luma(c), yc=pow(y,1./2.2);
+                    float goal=clamp(.42+(yc-.42)*contrast,0.,1.);
+                    goal=mix(goal,yc,smoothstep(.72,1.,yc)*.65);
+                    goal=mix(goal,yc,(1.-smoothstep(.02,.16,yc))*.45);
+                    goal=.95*goal+.05*goal*goal*(3.-2.*goal);
+                    c*=pow(goal,2.2)/max(y,.0001);
+                    float lum=luma(c), hi=max(c.r,max(c.g,c.b)), lo=min(c.r,min(c.g,c.b));
+                    float vivid=(hi-lo)/max(hi,.001);
+                    float sat=1.18-.18*smoothstep(.65,1.,vivid)*.60;
+                    c=(vec3(lum)+(c-vec3(lum))*sat)*vec3(1.005,1.,.995);
+                    float anchor=clamp(luma(c),0.,1.), maximum=max(c.r,max(c.g,c.b));
+                    float ratio=maximum>1. ? (1.-anchor)/max(maximum-anchor,1e-6) : 1.;
+                    c=vec3(anchor)+(c-vec3(anchor))*ratio;
+                    gl_FragColor=vec4(mix(orig,vec3(encodeS(c.r),encodeS(c.g),encodeS(c.b)),.65),sampled.a);
+                }
             """.trimIndent())
         } catch (failure: Throwable) {
             GL.glDeleteShader(vertex)

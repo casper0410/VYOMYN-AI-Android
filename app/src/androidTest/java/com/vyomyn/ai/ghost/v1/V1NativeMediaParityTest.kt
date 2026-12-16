@@ -83,6 +83,11 @@ class V1NativeMediaParityTest {
         V1AudioWriter.mux(video, aac, target, plan, check)
         assertTrue(V1AudioWriter.measure(context, target, check) <= V1TruePeak.LIMIT)
         assertTrue(target.length() > 0)
+        // An opt-in native GPU probe, separate from the clean synchronization output.
+        val graded = File(directory, "graded.mp4")
+        val visual = V1CfrVideoWriter.writeVisualProbe(context, source, schedule, graded, "video/avc", 2_000_000, check) { _, _ -> }
+        assertEquals(plan.frames, visual.frames)
+        assertTrue(graded.length() > 0)
         Log.i("GhostParity", "Native media completed: decoder=${written.decoder}, encoder=${written.encoder}, frames=${written.frames}, PCM=${plan.audioFrames}")
     }
 }
