@@ -22,6 +22,6 @@ class V1HudLayoutTest {
             40_000L to true,200_000L to true,210_000L to true).forEach { (p,o) -> coverage.observe(p,o) }
         val ranges=coverage.finish()
         assertEquals(listOf(0L to 120_000L,180_000L to 240_000L,1_200_000L to 1_260_000L),
-            ranges.map { it.startTick to it.endExclusiveTick })
+            ranges.map { it.start to it.endExclusive })
     }
 }

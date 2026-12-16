@@ -1,7 +1,7 @@
 package com.vyomyn.ai.ghost
 
 import android.content.Context
-import android.graphics.Image
+import android.media.Image
 import android.net.Uri
 import android.util.AtomicFile
 import com.vyomyn.ai.ghost.api.HudRegion
@@ -206,7 +206,7 @@ internal class V1NativeHudScanner(private val context: Context,private val check
         val accepted=V1CounterEvidence.reconcile(dense,coarse+barriers)
         val owned=coverage.finish()
         val transitions=accepted.filter { row ->
-            owned.any { range -> row.before.ptsUs*6>=range.startTick && row.lastSupportUs*6<range.endExclusiveTick }
+            owned.any { range -> row.before.ptsUs*6>=range.start && row.lastSupportUs*6<range.endExclusive }
         }
         // Any coarse disagreement without one-to-one dense support stays visible for review.
         val unresolved=coarse.zipWithNext().mapNotNull { (a,b) ->
