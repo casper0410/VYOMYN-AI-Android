@@ -160,11 +160,12 @@ internal object V1AudioWriter {
             }
             corrected.delete()
             encode(raw, corrected, 1.0, encoder, best.first, check)
-            val aligned = probePcm(context, corrected, size + 2 * AAC_BLOCK.toInt(), check)
-            require(aligned.size.toLong() in size.toLong() until size.toLong() + AAC_BLOCK) {
+            val aligned = probePcm(context, corrected, size + (best.first + 2) * AAC_BLOCK.toInt(), check)
+            val delay = best.first * AAC_BLOCK.toInt()
+            require((aligned.size - delay).toLong() in size.toLong() until size.toLong() + AAC_BLOCK) {
                 "AAC calibration lost source samples or added excess padding: ${aligned.size}/$size"
             }
-            val scores = starts.map { correlation(aligned, it, 0) }
+            val scores = starts.map { correlation(aligned, it, delay) }
             require(scores.all { it >= .90 }) { "AAC compensated signal failed beginning/middle/end correlation: $scores" }
             Log.i("GhostAac", "codec=$encoder primingSamples=${best.first * AAC_BLOCK} rawCorrelation=${best.second} aligned=$scores frames=${aligned.size}/$size")
             return best.first
@@ -262,7 +263,7 @@ internal object V1AudioWriter {
                         }
                     }
                     previousPts = info.presentationTimeUs
-                    if (primingBlocks == null || (packets >= primingBlocks.toLong() && written < logicalPackets)) {
+                    if (primingBlocks == null || written < logicalPackets + primingBlocks.toLong()) {
                         val buffer = requireNotNull(codec.getOutputBuffer(ix))
                         buffer.position(info.offset)
                         buffer.limit(info.offset + info.size)
@@ -279,10 +280,10 @@ internal object V1AudioWriter {
             } finally { codec.releaseOutputBuffer(ix, false) }
         }
         if (primingBlocks != null) {
-            require(written == logicalPackets) { "AAC encoder lost logical tail: $written/$logicalPackets packets" }
-            // MP4 last sample duration is the logical PCM endpoint, not a guessed packet duration.
+            require(written == logicalPackets + primingBlocks) { "AAC encoder lost priming or logical tail: $written packets" }
+            // Intermediate track retains complete AAC access units, including decoder pre-roll.
             val end = MediaCodec.BufferInfo().apply {
-                set(0, 0, src.frames * 1_000_000L / RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                set(0, 0, written * AAC_BLOCK * 1_000_000L / RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
             muxer.writeSampleData(muxTrack, ByteBuffer.allocateDirect(0), end)
         }
@@ -309,6 +310,7 @@ internal object V1AudioWriter {
                         val cadence = V1EncodedCadence(plan.durationTicks / 6)
                         var firstAudio = -1L
                         var lastAudio = -1L
+                        var audioPackets = 0L
                         while (ve.sampleTrackIndex >= 0 || ae.sampleTrackIndex >= 0) {
                             check()
                             val isVideo = ae.sampleTrackIndex < 0 ||
@@ -320,6 +322,7 @@ internal object V1AudioWriter {
                                 if (firstAudio < 0) firstAudio = pts
                                 if (lastAudio >= 0) require(pts - lastAudio <= 22_000L) { "AAC presentation gap" }
                                 lastAudio = pts
+                                audioPackets++
                             }
                             require(source.sampleSize in 1..bytes.capacity().toLong()) { "Encoded sample exceeds mux capacity" }
                             bytes.clear()
@@ -332,15 +335,20 @@ internal object V1AudioWriter {
                             source.advance()
                         }
                         cadence.finish()
-                        val logicalEnd = plan.audioFrames * 1_000_000L / RATE
-                        require(firstAudio in 0..22_000L && lastAudio >= firstAudio &&
-                            kotlin.math.abs(lastAudio - logicalEnd) <= 44_000L) { "AAC endpoint drift" }
-                        val end = MediaCodec.BufferInfo().apply {
-                            set(0, 0, logicalEnd, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        val logicalPackets = (plan.audioFrames + AAC_BLOCK - 1) / AAC_BLOCK
+                        val priming = audioPackets - logicalPackets
+                        require(priming in 0..MAX_PRIMING_BLOCKS.toLong() && firstAudio in 0..2L) {
+                            "Unexpected AAC packet coverage: $audioPackets/$logicalPackets"
                         }
-                        require(lastAudio < logicalEnd) { "AAC last packet begins beyond logical duration" }
+                        require(abs(lastAudio - (audioPackets - 1) * AAC_BLOCK * 1_000_000L / RATE) <= 2L) {
+                            "AAC endpoint drift"
+                        }
+                        val end = MediaCodec.BufferInfo().apply {
+                            set(0, 0, audioPackets * AAC_BLOCK * 1_000_000L / RATE, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        }
                         muxer.writeSampleData(at, ByteBuffer.allocateDirect(0), end)
                         muxer.stop()
+                        V1AacEditList.apply(target, priming * AAC_BLOCK, plan.audioFrames, RATE, check)
                         complete = true
                     } finally { muxer.release() }
                 }
