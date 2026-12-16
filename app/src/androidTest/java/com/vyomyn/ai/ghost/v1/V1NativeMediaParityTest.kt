@@ -106,6 +106,53 @@ class V1NativeMediaParityTest {
         assertTrue(measured.actualEndingDifference)
         assertFalse("Fade-only cannot earn variation credit", measured.qualifies)
         Log.i("GhostVariation", "paired=${measured.comparedFrames} changed=${measured.changedFrames} eligible=${measured.qualifies}")
+        // Separate two-group synthetic plan; anchors and owned boundaries are source PTS.
+        fun nearest(us: Long) = pts.minBy { abs(it-us) }
+        val twoAnchors = listOf(V1KillAnchor("pair-a",nearest(1_300_000)*6),
+            V1KillAnchor("pair-b",nearest(4_000_000)*6))
+        val twoPlan = V1EditPlanner.native(twoAnchors,pts,durationUs,V1MatchMode.HP,
+            listOf(PovRange(pts.first()*6,nearest(2_000_000)*6),
+                PovRange(nearest(2_600_000)*6,pts.last()*6)))
+        assertEquals(2,twoPlan.groups.size)
+        val twoPins = twoPlan.groups.mapIndexed { i,g ->
+            V1FramePin(g.killFrames.single(),twoAnchors[i].tick/6,i)
+        }
+        val twoSchedule = V1FrameSchedule(pts,twoPlan.spans,durationUs,pins=twoPins)
+        val rows = twoPlan.groups.flatMap { g ->
+            (g.startFrame+28..g.startFrame+39).map { V1MotionEvidence(it,g.id,5.0,4.0,.7) }
+        }
+        val previous = (1L..3L).map {
+            CreativeHistoryEntry("old-$it","synthetic",it,"elt/1","old-$it",CreativeLane.ESTABLISHED,it)
+        }
+        val established = V1Creative.choose(twoPlan,rows,emptyList(),true,false)
+        val candidate = V1Creative.choose(twoPlan,rows,previous,true,false)
+        assertEquals(CreativeLane.ESTABLISHED,established.actual)
+        assertEquals(CreativeLane.VARIATION,candidate.actual)
+        assertEquals(24,candidate.blur.size)
+        val protection = twoPlan.groups.flatMap { g -> g.killFrames.map { it-27..it+27 } }
+        val pairComparison = V1RenderedVariationVerifier("synthetic-pair",digest,twoPlan,twoSchedule,
+            protection,candidate.blur.map { it.frame }.toSet(),false)
+        val paired = File(directory,"paired-blur.mp4")
+        val pairWrite = V1CfrVideoWriter.writeBlurPairProbe(context,source,twoSchedule,paired,"video/avc",
+            2_000_000,established.blur,candidate.blur,pairComparison,check) { _,_ -> }
+        assertEquals(twoPlan.frames,pairWrite.frames)
+        val pairProof = pairComparison.finish()
+        assertTrue("Native paired render must actually qualify",pairProof.qualifies)
+        assertEquals(24L,pairProof.changedFrames)
+        assertEquals(twoPlan.groups.map { it.id }.toSet(),pairProof.changedGroups)
+        assertFalse(pairProof.actualEndingDifference)
+        // Exercise the actual measured proof with a local synthetic committed-operation record.
+        kotlinx.coroutines.runBlocking {
+            val entry = CreativeHistoryEntry("synthetic-pair","synthetic",4,"elt/1","paired",
+                CreativeLane.VARIATION,4)
+            val dir = File(directory,"synthetic-history")
+            val store = CreativeHistoryStore({ dir })
+            assertTrue(store.appendRenderedVariation(entry,pairProof))
+            val reopened = CreativeHistoryStore({ dir })
+            assertFalse(reopened.appendRenderedVariation(entry,pairProof))
+            assertEquals(listOf(entry),reopened.recent("elt/1",100))
+        }
+        Log.i("GhostVariation","paired-blur frames=${pairProof.comparedFrames} changed=${pairProof.changedFrames} groups=${pairProof.changedGroups} eligible=${pairProof.qualifies}")
         Log.i("GhostParity", "Native media completed: decoder=${written.decoder}, encoder=${written.encoder}, frames=${written.frames}, PCM=${plan.audioFrames}")
     }
 }

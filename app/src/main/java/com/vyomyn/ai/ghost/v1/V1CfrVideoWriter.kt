@@ -64,11 +64,23 @@ internal object V1CfrVideoWriter {
         progress: (Long, Long) -> Unit): V1VideoWriteResult =
         writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, false, fade, comparison)
 
+    // Diagnostic pair only. Keep production and T13 paths unchanged.
+    fun writeBlurPairProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
+        outputMime: String, bitrate: Int, established: List<V1MotionEvidence>, candidate: List<V1MotionEvidence>,
+        comparison: V1RenderedVariationVerifier, checkpoint: () -> Unit,
+        progress: (Long, Long) -> Unit): V1VideoWriteResult {
+        comparison.validateBlurPair(established,candidate)
+        return writeInternal(context,source,schedule,output,outputMime,bitrate,checkpoint,progress,
+            false,null,comparison,established.associateBy { it.frame } to candidate.associateBy { it.frame })
+    }
+
     private fun writeInternal(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit,
         visualProbe: Boolean, fade: V1T13? = null,
-        comparison: V1RenderedVariationVerifier? = null): V1VideoWriteResult {
-        require(comparison == null || fade != null)
+        comparison: V1RenderedVariationVerifier? = null,
+        blurPair: Pair<Map<Long,V1MotionEvidence>,Map<Long,V1MotionEvidence>>? = null): V1VideoWriteResult {
+        require(comparison == null || fade != null || blurPair != null)
+        require(blurPair == null || (!visualProbe && fade == null && comparison != null))
         comparison?.requireBoundTo(source, schedule)
         require(fade == null || (!visualProbe && fade.totalFrames == V1OutputClock.frameCount(schedule.durationTicks)))
         require(outputMime in setOf("video/avc", "video/hevc") && bitrate > 0 && !output.exists())
@@ -105,7 +117,7 @@ internal object V1CfrVideoWriter {
             val encoder = startCodec(config, encoder = true, target = null, checkpoint = checkpoint)
             val sink = requireNotNull(encoder.second)
             try {
-                V1EglFrames(sink, rotation, width, height, visualProbe, fade, comparison).use { frames ->
+                V1EglFrames(sink, rotation, width, height, visualProbe, fade, comparison, blurPair).use { frames ->
                     extractor.selectTrack(index)
                     val decoder = startCodec(input, encoder = false, target = frames.input, checkpoint = checkpoint).first
                     try {
@@ -260,7 +272,7 @@ internal object V1CfrVideoWriter {
     }
 }
 
-private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean, private val fade: V1T13?, private val comparison: V1RenderedVariationVerifier?) : AutoCloseable {
+private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean, private val fade: V1T13?, private val comparison: V1RenderedVariationVerifier?, private val blurPair: Pair<Map<Long,V1MotionEvidence>,Map<Long,V1MotionEvidence>>?) : AutoCloseable {
     private val signal = Semaphore(0)
     private val callback = HandlerThread("ghost-v1-decoder-surface")
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -281,6 +293,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
     private var exposure = -1
     private var contrast = -1
     private var checkedFrames = 0
+    private var pairedBlur: V1PairedGpuBlur? = null
 
     init {
         try {
@@ -330,6 +343,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             }
             vertices.position(0)
             GL.glViewport(0, 0, width, height)
+            if (blurPair != null) pairedBlur = V1PairedGpuBlur(width,height)
         } catch (failure: Throwable) {
             close()
             throw failure
@@ -408,7 +422,12 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             }
             GL.glViewport(0, 0, width, height)
         }
-        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+        if (blurPair != null) {
+            val (a,b) = requireNotNull(pairedBlur).drawPair(blurPair.first[index],blurPair.second[index]) {
+                GL.glDrawArrays(GL.GL_TRIANGLE_STRIP,0,4)
+            }
+            requireNotNull(comparison).observe(target,target,a,b)
+        } else GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
         check(GL.glGetError() == GL.GL_NO_ERROR) { "GPU frame draw failed" }
         check(EGLExt.eglPresentationTimeANDROID(display, window, Math.multiplyExact(index, 1_000_000_000L) / 60))
         check(EGL14.eglSwapBuffers(display, window)) { "Encoder surface swap failed" }
@@ -499,6 +518,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         decoded?.release()
         callback.quitSafely()
         if (eglContext != EGL14.EGL_NO_CONTEXT && EGL14.eglGetCurrentContext() == eglContext) {
+            pairedBlur?.close()
             if (program != 0) GL.glDeleteProgram(program)
             if (texture != 0) GL.glDeleteTextures(1, intArrayOf(texture), 0)
         }

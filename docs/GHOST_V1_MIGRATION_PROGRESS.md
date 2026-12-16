@@ -18,6 +18,13 @@ Branch: integration/ghost-v1-native.
 - Native T13 probe now compares the clean and fade outputs from the same OES texture over the complete synthetic timeline and must reject fade-only variation (at most 17 changed frames).
 - Existing atomic history store gains a measured-variation append guard, tied to stable operation ID, only to be called after committed edit. Tests cover incomplete, unsafe, unchanged, insufficient, and duplicate/reopened history.
 - Pending: actual paired blur/ending renders, full-resolution/reference pixel parity, real LK evidence, shipping commit integration, persistent 70:30 qualification with actual rendered outcomes. The >3 RGB8 diagnostic threshold is not a new creative algorithm. No production activation.
+- Commit 3094e30: host run 49904578765 and native runtime run 49904578803 both passed.
+
+## C2 — native paired directional blur (implementation checkpoint)
+- Opt-in full-raster OES-to-RGBA8 FBO and directional GPU convolution, then actual candidate draw to encoder surface. Compare every paired source frame and independently verify GPU pixels with CPU convolution.
+- Uses existing V1Motion kernel, two RGB8 rounding stages and strength blend; clamp border/strength-blend assumptions are explicitly diagnostic until recovered original Python parity. Diagnostic readback is bounded to small synthetic fixture sizes; not a gameplay resolution restriction.
+- Native two-group synthetic plan drives established/candidate lanes using the existing selector. Requires 24 actual changed safe frames, two groups, zero protected differences, and persistent stable-ID measured proof after a synthetic committed operation. Output cadence checked independently.
+- Does not count 100 repeated synthetic decisions as actual renders. Persistent 70:30 across real render outcomes, real LK, reference blur/border/blend parity, paired fade+blur and shipping integration remain pending. No production activation or APK.
 - CI pending for this checkpoint.
 
 ## Remaining

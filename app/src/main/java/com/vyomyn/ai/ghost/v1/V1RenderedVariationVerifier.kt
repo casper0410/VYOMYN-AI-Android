@@ -55,6 +55,23 @@ internal class V1RenderedVariationVerifier(
         require(source.contentSha256 == sourceSha256 && schedule === this.schedule)
     }
 
+    fun validateBlurPair(established: List<V1MotionEvidence>, candidate: List<V1MotionEvidence>) {
+        require(!endingDiffers)
+        for (lane in listOf(established,candidate)) {
+            require(lane.map { it.frame }.distinct().size == lane.size)
+            for (row in lane) {
+                require(row.frame in 0 until timeline.frames && isSafe(row.frame))
+                val group = timeline.groups.single { it.id == row.group }
+                require(row.frame in group.startFrame until group.endFrame)
+                require(row.dx.isFinite() && row.dy.isFinite() &&
+                    kotlin.math.hypot(row.dx,row.dy) >= 1.5 && row.strength in .05..1.0)
+            }
+        }
+        val a = established.associateBy { it.frame }
+        val b = candidate.associateBy { it.frame }
+        require((a.keys+b.keys).filter { a[it]!=b[it] }.toSet()==blurDifferenceFrames)
+    }
+
     private fun isSafe(index: Long): Boolean =
         kills.none { abs(it - index) <= 27 } && cuts.none { abs(it - index) <= 24 } &&
             protectedFrames.none { index in it }

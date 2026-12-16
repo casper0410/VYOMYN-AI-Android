@@ -15,7 +15,7 @@ test "$(printf '%s\n' "$runner" | wc -l)" -eq 1
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMediaParityTest "$runner" | tr -d '\r' | tee "$out/instrumentation.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/instrumentation.txt"
 # Preserve all synthetic stages and verify every transfer before host analysis.
-for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4 faded.mp4; do
+for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4 faded.mp4 paired-blur.mp4; do
   remote="cache/ghost-parity-native/$name"
   adb shell run-as "$pkg" ls -l "$remote" | tee -a "$out/device-file.txt"
   adb shell run-as "$pkg" sha256sum "$remote" | tr -d '\r' | tee "$out/$name.device-sha256.txt"
@@ -35,3 +35,13 @@ done
 cmp "$out/video.pts.txt" "$out/faded.pts.txt"
 # Collect native readback evidence; the instrumentation assertion also gates success.
 adb logcat -d -s GhostT13:I '*:S' > "$out/t13-gpu.txt"
+
+adb logcat -d -s GhostPairedBlur:I GhostVariation:I '*:S' > "$out/paired-blur-gpu.txt"
+ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$out/paired-blur.mp4" > "$out/paired-blur.pts.txt"
+python3 - "$out/paired-blur.pts.txt" <<'PY'
+from fractions import Fraction
+import sys
+pts=[Fraction(x.strip()) for x in open(sys.argv[1]) if x.strip()]
+assert pts and all(abs(t-Fraction(i,60))<=Fraction(2,1000000) for i,t in enumerate(pts))
+print("Paired blur encoded cadence:",len(pts),"frames")
+PY
