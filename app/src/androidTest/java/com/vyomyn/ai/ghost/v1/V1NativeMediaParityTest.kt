@@ -93,11 +93,19 @@ class V1NativeMediaParityTest {
         val killFrame = plan.groups.single().killFrames.single()
         val fade = requireNotNull(V1T13.eligible(plan.frames, listOf(killFrame),
             listOf(maxOf(0L, killFrame - 27)..(killFrame + 27))))
+        val comparison = V1RenderedVariationVerifier("synthetic-fade-only", digest, plan, schedule,
+            listOf(maxOf(0L, killFrame - 27)..(killFrame + 27)), emptySet(), true)
         val faded = File(directory, "faded.mp4")
         val fadeWrite = V1CfrVideoWriter.writeFadeProbe(context, source, schedule, faded,
-            "video/avc", 2_000_000, fade, check) { _, _ -> }
+            "video/avc", 2_000_000, fade, check, comparison) { _, _ -> }
         assertEquals(plan.frames, fadeWrite.frames)
         assertTrue(faded.length() > 0)
+        val measured = comparison.finish()
+        assertEquals(plan.frames, measured.comparedFrames)
+        assertTrue(measured.changedFrames in 1L..17L)
+        assertTrue(measured.actualEndingDifference)
+        assertFalse("Fade-only cannot earn variation credit", measured.qualifies)
+        Log.i("GhostVariation", "paired=${measured.comparedFrames} changed=${measured.changedFrames} eligible=${measured.qualifies}")
         Log.i("GhostParity", "Native media completed: decoder=${written.decoder}, encoder=${written.encoder}, frames=${written.frames}, PCM=${plan.audioFrames}")
     }
 }

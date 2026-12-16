@@ -60,12 +60,16 @@ internal object V1CfrVideoWriter {
     // Opt-in T13 qualification only; never enables creative scheduling or shipping render.
     fun writeFadeProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, fade: V1T13, checkpoint: () -> Unit,
+        comparison: V1RenderedVariationVerifier? = null,
         progress: (Long, Long) -> Unit): V1VideoWriteResult =
-        writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, false, fade)
+        writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, false, fade, comparison)
 
     private fun writeInternal(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit,
-        visualProbe: Boolean, fade: V1T13? = null): V1VideoWriteResult {
+        visualProbe: Boolean, fade: V1T13? = null,
+        comparison: V1RenderedVariationVerifier? = null): V1VideoWriteResult {
+        require(comparison == null || fade != null)
+        comparison?.requireBoundTo(source, schedule)
         require(fade == null || (!visualProbe && fade.totalFrames == V1OutputClock.frameCount(schedule.durationTicks)))
         require(outputMime in setOf("video/avc", "video/hevc") && bitrate > 0 && !output.exists())
         val extractor = openSource(context, source.asset)
@@ -101,7 +105,7 @@ internal object V1CfrVideoWriter {
             val encoder = startCodec(config, encoder = true, target = null, checkpoint = checkpoint)
             val sink = requireNotNull(encoder.second)
             try {
-                V1EglFrames(sink, rotation, width, height, visualProbe, fade).use { frames ->
+                V1EglFrames(sink, rotation, width, height, visualProbe, fade, comparison).use { frames ->
                     extractor.selectTrack(index)
                     val decoder = startCodec(input, encoder = false, target = frames.input, checkpoint = checkpoint).first
                     try {
@@ -227,7 +231,7 @@ internal object V1CfrVideoWriter {
                         released = true
                         frames.await(checkpoint)
                         do {
-                            frames.draw(target.index)
+                            frames.draw(target)
                             submitted++
                             drainEncoder(false)
                             if (submitted % 60L == 0L || submitted == count) progress(submitted, count)
@@ -256,7 +260,7 @@ internal object V1CfrVideoWriter {
     }
 }
 
-private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean, private val fade: V1T13?) : AutoCloseable {
+private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean, private val fade: V1T13?, private val comparison: V1RenderedVariationVerifier?) : AutoCloseable {
     private val signal = Semaphore(0)
     private val callback = HandlerThread("ghost-v1-decoder-surface")
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -343,7 +347,8 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         ready.getTransformMatrix(transform)
     }
 
-    fun draw(index: Long) {
+    fun draw(target: V1ScheduledFrame) {
+        val index = target.index
         GL.glUseProgram(program)
         GL.glActiveTexture(GL.GL_TEXTURE0)
         GL.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture)
@@ -356,7 +361,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         GL.glVertexAttribPointer(coordinate, 2, GL.GL_FLOAT, false, 16, vertices)
         GL.glUniform1i(gradeEnabled, 0)
         if (!visualProbe) GL.glUniform1f(fadeGain, 1f)
-        if (fade != null && index >= fade.startFrame) {
+        if (fade != null && (index >= fade.startFrame || comparison != null)) {
             // Read the very same decoded presentation with and without the fade.
             // Diagnostic only: no per-frame readbacks in the normal writer.
             val sw = minOf(width, 96)
@@ -375,7 +380,8 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             check(maxError <= 2) { "T13 GPU/CPU mismatch at frame $index: $maxError RGB8 levels" }
             if (index == fade.startFrame) check(before.contentEquals(after))
             if (index == fade.totalFrames - 1) check(after.all { it == 0.toByte() })
-            android.util.Log.i("GhostT13", "frame=$index gain=$gain RGB8 maxError=$maxError")
+            comparison?.observe(target, target, before, after)
+            if (index >= fade.startFrame) android.util.Log.i("GhostT13", "frame=$index gain=$gain RGB8 maxError=$maxError")
             GL.glViewport(0, 0, width, height)
         }
         if (visualProbe) {
