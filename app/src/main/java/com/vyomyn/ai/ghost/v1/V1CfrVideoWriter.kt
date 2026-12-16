@@ -74,7 +74,7 @@ internal object V1CfrVideoWriter {
             false,null,comparison,established.associateBy { it.frame } to candidate.associateBy { it.frame })
     }
 
-    /** Combined synthetic qualification: common grade/fade, paired blur differences.
+    /** Combined qualification: common grade/fade, paired blur differences.
      * The fade is deliberately identical in both lanes; it earns no variation credit.
      * Full-raster pair readback remains a small-fixture diagnostic, not a shipping path.
      */

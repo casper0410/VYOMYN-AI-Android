@@ -34,10 +34,14 @@ internal object V1CombinedQualification {
     suspend fun render(context:Context,source:V1Source,pts:LongArray,anchors:List<V1KillAnchor>,
         owned:List<PovRange>,mode:V1MatchMode,motion:List<V1MotionEvidence>,musicPcm:File?,
         operation:V1CreativeRenderScheduler.Operation,history:CreativeHistoryStore,work:File,
-        destination:File,check:()->Unit,progress:(Long,Long)->Unit):Result {
-        require(work.isDirectory && destination.parentFile==work && !destination.exists())
-        require(source.displayWidth<=640 && source.displayHeight<=360) {
-            "Combined exhaustive GPU readback only qualifies synthetic fixtures"
+        destination:File,check:()->Unit,
+        motionProvider:((V1EditPlan,V1FrameSchedule,List<LongRange>)->List<V1MotionEvidence>)?=null,
+        beforePublish:()->Unit={},progress:(Long,Long)->Unit):Result {
+        require(work.isDirectory && destination.parentFile?.isDirectory==true && !destination.exists())
+        val synthetic=source.displayWidth<=640 && source.displayHeight<=360
+        if(!synthetic) {
+            V1HudLayout(source.displayWidth,source.displayHeight)
+            require(motionProvider!=null && motion.isEmpty()) { "Gameplay requires native motion evidence" }
         }
         val plan=V1EditPlanner.native(anchors,pts,source.asset.durationUs,mode,owned,check)
         val byId=anchors.associateBy{it.id}
@@ -62,7 +66,9 @@ internal object V1CombinedQualification {
         }
         active?.let{protected+=it..last}
         val fade=V1T13.eligible(plan.frames,killFrames,protected)
-        val eligibleMotion=motion.filter{row->protected.none{row.frame in it} && (fade==null||row.frame<fade.startFrame)}
+        val observed=motionProvider?.invoke(plan,schedule,protected)?:motion
+        val eligibleMotion=observed.filter{row->protected.none{row.frame in it} && (fade==null||row.frame<fade.startFrame)}
+        val bitrate=if(synthetic)2_000_000 else 19_000_000
         val game=File(work,"combined-game.f32")
         val mix=File(work,"combined-mix.f32")
         val audio=File(work,"combined-audio.m4a")
@@ -89,7 +95,7 @@ internal object V1CombinedQualification {
                     check(!video.exists())
                     try {
                         val result=V1CfrVideoWriter.writeCombinedProbe(context,source,schedule,video,"video/avc",
-                            2_000_000,base.blur,selected.blur,fade,verifier,check,progress)
+                            bitrate,base.blur,selected.blur,fade,verifier,check,progress)
                         check(result.frames==plan.frames)
                         val proof=verifier.finish()
                         val muxed=File(work,"combined-staging.mp4")
@@ -101,6 +107,7 @@ internal object V1CombinedQualification {
                 },commit={file,entry->
                     check(entry.operationId==operation.operationId)
                     check()
+                    beforePublish()
                     java.nio.file.Files.move(file.toPath(),destination.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE)
                 })
             check(!outcome.replayed && destination.isFile && destination.length()>0)

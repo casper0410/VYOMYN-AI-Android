@@ -21,6 +21,8 @@ import com.vyomyn.ai.ghost.*
 import com.vyomyn.ai.ghost.api.HudRegion
 import com.vyomyn.ai.ghost.v1.*
 import java.security.MessageDigest
+import java.io.File
+import android.provider.DocumentsContract
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.Json
 import kotlin.math.roundToInt
@@ -48,6 +50,8 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
     var truth by remember { mutableStateOf<V1ScanTruth?>(null) }
     var result by remember { mutableStateOf<V1NativeCounterResult?>(null) }
     var score by remember { mutableStateOf<V1ScanScore?>(null) }
+    var music by remember { mutableStateOf<Uri?>(null) }
+    var montage by remember { mutableStateOf<V1GameplayQualification.Result?>(null) }
     val busy=job?.isActive==true
     fun run(action:suspend ()->Unit) {
         if(job?.isActive==true) return
@@ -62,17 +66,15 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
     fun clearSelection() { selection=null; viewport=calibrationViewport(.5,.5,1.0); navigating=true }
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri!=null) run {
-            source=null; pair=null; p1=null; names=emptyMap(); truth=null; result=null; score=null
+            source=null; pair=null; p1=null; names=emptyMap(); truth=null; result=null; score=null; montage=null
             preview=null; loaded=-1; clearSelection()
             message="Checking local video and compatible HUD calibration…"
             val prepared=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
                 val asset=MediaAssetRef(uriString=uri.toString(),displayName="V1 scanner replay",kind=MediaAssetKind.VIDEO)
                 val ex=openSource(context,asset)
-                val format=try {
-                    (0 until ex.trackCount).map(ex::getTrackFormat).single {
-                        it.getString(MediaFormat.KEY_MIME)?.startsWith("video/")==true
-                    }
-                } finally { ex.release() }
+                val formats=try { (0 until ex.trackCount).map(ex::getTrackFormat) } finally { ex.release() }
+                val format=formats.single { it.getString(MediaFormat.KEY_MIME)?.startsWith("video/")==true }
+                val hasAudio=formats.any { it.getString(MediaFormat.KEY_MIME)?.startsWith("audio/")==true }
                 val w=format.getInteger(MediaFormat.KEY_WIDTH); val h=format.getInteger(MediaFormat.KEY_HEIGHT)
                 val rot=format.getInteger(MediaFormat.KEY_ROTATION,0)
                 require(rot in listOf(0,90,180,270))
@@ -84,7 +86,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     val buf=ByteArray(256*1024)
                     while(true) { work.checkpoint(); val n=input.read(buf); if(n<0) break; digest.update(buf,0,n) }
                 }
-                val src=V1Source(asset.copy(durationUs=duration),digest.digest().hex(),layout.width,layout.height)
+                val src=V1Source(asset.copy(durationUs=duration,hasAudio=hasAudio),digest.digest().hex(),layout.width,layout.height)
                 src to bank.read(layout)
             }
             source=prepared.first; pair=prepared.second; step=if(pair!=null) 2 else 0
@@ -106,6 +108,25 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
             }
             score=null; result=null
             message="Independent labels loaded. Tolerance: ${truth!!.toleranceUs} µs."
+        }
+    }
+    val chooseMusic=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->
+        if(uri!=null)music=uri
+    }
+    val saveMontage=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")){uri->
+        val file=montage?.file
+        if(uri!=null && file!=null)run {
+            withContext(Dispatchers.IO) {
+                try {
+                    requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use { out ->
+                        file.inputStream().use{input->
+                            val buf=ByteArray(256*1024)
+                            while(true){ensureActive();val n=input.read(buf);if(n<0)break;out.write(buf,0,n)}
+                        }
+                    }
+                } catch(e:Exception){runCatching{DocumentsContract.deleteDocument(context.contentResolver,uri)};throw e}
+            }
+            message="Montage saved."
         }
     }
     LaunchedEffect(source,time,step) {
@@ -187,6 +208,19 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     message=if(scanned.coarse.none { it.status==V1ReadStatus.ACCEPTED }) "No verified HUD reads. Check your selections or recalibrate."
                         else "Scan complete. Evidence is review-only."
                 }}) { Text("Scan and verify") }
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                    Button(enabled=!busy,onClick={chooseMusic.launch(arrayOf("audio/*"))}) { Text(if(music==null)"Choose music (optional)" else "Change music") }
+                    if(music!=null)TextButton(enabled=!busy,onClick={music=null}){Text("Clear")}
+                }
+                Button(enabled=!busy && truth!=null,onClick={run {
+                    montage=null
+                    val rendered=V1GameplayQualification.run(context,container.ghostV1MediaWorkspace,src,
+                        requireNotNull(pair),names,requireNotNull(truth),music){message=it}
+                    montage=rendered
+                    score=rendered.score
+                    message="Native gameplay qualification montage created."
+                }}) { Text("Scan + generate GHOST V1 montage") }
+                Text("Requires independent labels. Candidate full-resolution output; release not qualified.",style=MaterialTheme.typography.bodySmall)
             }
             TextButton(enabled=!busy,onClick={run { withContext(Dispatchers.IO) { bank.clear() }
                 pair=null;p1=null;names=emptyMap();result=null;score=null;step=0;clearSelection();message="Calibration reset." }}) { Text("Reset both HUD placements") }
@@ -194,6 +228,10 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         result?.let { r -> Text("${r.transitions.size} supported transitions · ${r.unresolved.size} unresolved intervals · ${r.owned.size} owned ranges") }
         score?.let { s -> Text("Matched ${s.matched}/${s.expected} · false positives ${s.falsePositives} · missed ${s.missed} · foreign ticks ${s.foreignCoverageTicks} · missing protection ${s.missingKillCoverage} · unresolved labelled kills ${s.unresolved}")
             Text(if(s.passes) "This labelled fixture passed. Other modes remain separate gates." else "Accuracy gate not passed.") }
+        montage?.let { result ->
+            Text("${result.rendered.frames} frames · ${result.rendered.musicStatus} · ${result.rendered.outcome.entry.lane}")
+            Button(enabled=!busy,onClick={saveMontage.launch("GHOST-V1-gameplay.mp4")}) { Text("Save generated montage") }
+        }
         if(busy) { LinearProgressIndicator(Modifier.fillMaxWidth()); TextButton(onClick={job?.cancel()}) { Text("Cancel") } }
         Text(message)
     }

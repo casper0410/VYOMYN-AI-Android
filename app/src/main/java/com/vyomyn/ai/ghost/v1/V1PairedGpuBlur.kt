@@ -19,11 +19,18 @@ internal class V1PairedGpuBlur(private val width: Int, private val height: Int) 
     private val vertices = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
         put(floatArrayOf(-1f,-1f,1f,-1f,-1f,1f,1f,1f)); position(0)
     }
-    private val pixels = ByteBuffer.allocateDirect(width * height * 4)
+    private val exhaustive = width <= 640 && height <= 360
+    private val sw = if(exhaustive) width else minOf(width, 96)
+    private val sh = if(exhaustive) height else minOf(height, 54)
+    private val pixels = ByteBuffer.allocateDirect(sw * sh * 4)
+    private data class RuntimeShader(val id:Int,val position:Int,val source:Int,val strength:Int,val taps:Int)
+    private val runtimePrograms=linkedMapOf<Int,RuntimeShader>()
 
     init {
-        // Bound this exhaustive readback to synthetic CI fixtures; never a gameplay admission rule.
-        require(width in 1..640 && height in 1..360)
+        require(width>0 && height>0)
+        val limit=IntArray(1)
+        GL.glGetIntegerv(GL.GL_MAX_TEXTURE_SIZE,limit,0)
+        require(width<=limit[0] && height<=limit[0]) { "Full-raster texture exceeds device GPU limit" }
         try {
             val names = IntArray(1)
             GL.glGenTextures(1, names, 0)
@@ -53,6 +60,21 @@ internal class V1PairedGpuBlur(private val width: Int, private val height: Int) 
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,framebuffer)
         GL.glViewport(0,0,width,height)
         resolveOes()
+        if(!exhaustive) {
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,0)
+            // Render both recipes on the same small viewport using the full-resolution
+            // texture and kernel. Only the final selected recipe is drawn at full size.
+            GL.glViewport(0,0,sw,sh)
+            drawRuntime(established)
+            val first=read()
+            val second=if(established==candidate)first else {
+                drawRuntime(candidate);read()
+            }
+            GL.glViewport(0,0,width,height)
+            drawRuntime(candidate)
+            check(GL.glGetError()==GL.GL_NO_ERROR)
+            return first to second
+        }
         val original = read()
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,0)
         val first = draw(established)
@@ -84,9 +106,9 @@ internal class V1PairedGpuBlur(private val width: Int, private val height: Int) 
 
     private fun read(): ByteArray {
         pixels.clear()
-        GL.glReadPixels(0,0,width,height,GL.GL_RGBA,GL.GL_UNSIGNED_BYTE,pixels)
+        GL.glReadPixels(0,0,sw,sh,GL.GL_RGBA,GL.GL_UNSIGNED_BYTE,pixels)
         check(GL.glGetError()==GL.GL_NO_ERROR) { "Paired GPU render/readback failed" }
-        return ByteArray(width*height*3) { i -> pixels.get(i/3*4+i%3) }
+        return ByteArray(sw*sh*3) { i -> pixels.get(i/3*4+i%3) }
     }
 
     private fun verify(original: ByteArray, actual: ByteArray, effect: V1MotionEvidence?) {
@@ -150,7 +172,73 @@ internal class V1PairedGpuBlur(private val width: Int, private val height: Int) 
         } finally { GL.glDeleteShader(vs) }
     }
 
+    /** Runtime program is keyed by tap count, not per-frame LK direction. Exact
+     * existing kernel offsets/weights are uploaded as uniforms; no quantization.
+     */
+    private fun drawRuntime(effect:V1MotionEvidence?) {
+        val taps=effect?.let{V1Motion.kernel(it.dx,it.dy,width)}.orEmpty()
+        val count=taps.size
+        val program=runtimePrograms[count]?:run {
+            if(runtimePrograms.size>=16) {
+                val oldest=runtimePrograms.entries.first()
+                GL.glDeleteProgram(oldest.value.id);runtimePrograms.remove(oldest.key)
+            }
+            compileRuntime(count).also{runtimePrograms[count]=it}
+        }
+        GL.glUseProgram(program.id)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D,texture)
+        GL.glUniform1i(program.source,0)
+        if(effect!=null) {
+            val uniforms=FloatArray(count*3)
+            for((i,t) in taps.withIndex()) {
+                uniforms[3*i]=t.x.toFloat()/width
+                uniforms[3*i+1]=-t.y.toFloat()/height
+                uniforms[3*i+2]=t.weight
+            }
+            GL.glUniform3fv(program.taps,count,uniforms,0)
+            GL.glUniform1f(program.strength,effect.strength.toFloat())
+        }
+        vertices.position(0)
+        GL.glEnableVertexAttribArray(program.position)
+        GL.glVertexAttribPointer(program.position,2,GL.GL_FLOAT,false,0,vertices)
+        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP,0,4)
+        GL.glDisableVertexAttribArray(program.position)
+    }
+
+    private fun compileRuntime(count:Int):RuntimeShader {
+        val limit=IntArray(1)
+        GL.glGetIntegerv(GL.GL_MAX_FRAGMENT_UNIFORM_VECTORS,limit,0)
+        require(count+4<=limit[0]) { "GPU uniform budget cannot represent exact blur kernel" }
+        val declaration=if(count>0)"uniform vec3 taps[$count]; uniform float strength;" else ""
+        val body=if(count==0)"gl_FragColor=texture2D(source,uv);" else """
+            vec4 orig=texture2D(source,uv);
+            vec3 sum=vec3(0.0);
+            for(int i=0;i<$count;i++){sum+=texture2D(source,uv+taps[i].xy).rgb*taps[i].z;}
+            vec3 blurred=floor(clamp(sum,0.0,1.0)*255.0+0.5)/255.0;
+            gl_FragColor=vec4(floor(mix(orig.rgb,blurred,strength)*255.0+0.5)/255.0,orig.a);
+        """.trimIndent()
+        fun shader(kind:Int,code:String):Int {
+            val id=GL.glCreateShader(kind);GL.glShaderSource(id,code);GL.glCompileShader(id)
+            val status=IntArray(1);GL.glGetShaderiv(id,GL.GL_COMPILE_STATUS,status,0)
+            if(status[0]==0){val err=GL.glGetShaderInfoLog(id);GL.glDeleteShader(id);error(err)}
+            return id
+        }
+        val vs=shader(GL.GL_VERTEX_SHADER,"attribute vec2 position; varying vec2 uv; void main(){gl_Position=vec4(position,0.0,1.0);uv=(position+1.0)*0.5;}")
+        try {
+            val fs=shader(GL.GL_FRAGMENT_SHADER,"precision highp float; varying vec2 uv; uniform sampler2D source; $declaration void main(){ $body }")
+            try {
+                val id=GL.glCreateProgram();GL.glAttachShader(id,vs);GL.glAttachShader(id,fs);GL.glLinkProgram(id)
+                val status=IntArray(1);GL.glGetProgramiv(id,GL.GL_LINK_STATUS,status,0)
+                if(status[0]==0){val err=GL.glGetProgramInfoLog(id);GL.glDeleteProgram(id);error(err)}
+                return RuntimeShader(id,GL.glGetAttribLocation(id,"position"),GL.glGetUniformLocation(id,"source"),
+                    GL.glGetUniformLocation(id,"strength"),GL.glGetUniformLocation(id,"taps[0]"))
+            } finally {GL.glDeleteShader(fs)}
+        } finally {GL.glDeleteShader(vs)}
+    }
+
     override fun close() {
+        runtimePrograms.values.forEach{GL.glDeleteProgram(it.id)};runtimePrograms.clear()
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER,0)
         programs.values.forEach { GL.glDeleteProgram(it.id) }; programs.clear()
         if(framebuffer!=0) GL.glDeleteFramebuffers(1,intArrayOf(framebuffer),0)
