@@ -1,7 +1,7 @@
 name: GHOST V1 Android Runtime
 on:
   push:
-    branches: [validation/ghost-v1-parity]
+    branches: [validation/ghost-v1-parity, integration/ghost-v1-native]
     paths:
       - 'app/src/androidTest/java/com/vyomyn/ai/ghost/v1/**'
       - 'app/src/main/java/com/vyomyn/ai/ghost/v1/**'
@@ -29,6 +29,11 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Reclaim runner disk for emulator and native test build
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h /
+          test "$(df --output=avail -BM / | tail -1 | tr -dc '0-9')" -ge 14000
       - name: Install fixture tools
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Generate synthetic source and enable KVM

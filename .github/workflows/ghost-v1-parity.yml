@@ -1,7 +1,7 @@
 name: GHOST V1 Parity Evidence
 on:
   push:
-    branches: [validation/ghost-v1-parity]
+    branches: [validation/ghost-v1-parity, integration/ghost-v1-native]
   workflow_dispatch:
 permissions:
   contents: read

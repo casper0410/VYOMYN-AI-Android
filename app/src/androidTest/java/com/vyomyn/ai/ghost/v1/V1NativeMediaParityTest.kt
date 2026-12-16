@@ -88,6 +88,16 @@ class V1NativeMediaParityTest {
         val visual = V1CfrVideoWriter.writeVisualProbe(context, source, schedule, graded, "video/avc", 2_000_000, check) { _, _ -> }
         assertEquals(plan.frames, visual.frames)
         assertTrue(graded.length() > 0)
+        // T13 is qualified on the same independently known synthetic timeline.
+        // This synthetic bracket covers the anchor's source protection with spare margin.
+        val killFrame = plan.groups.single().killFrames.single()
+        val fade = requireNotNull(V1T13.eligible(plan.frames, listOf(killFrame),
+            listOf(maxOf(0L, killFrame - 27)..(killFrame + 27))))
+        val faded = File(directory, "faded.mp4")
+        val fadeWrite = V1CfrVideoWriter.writeFadeProbe(context, source, schedule, faded,
+            "video/avc", 2_000_000, fade, check) { _, _ -> }
+        assertEquals(plan.frames, fadeWrite.frames)
+        assertTrue(faded.length() > 0)
         Log.i("GhostParity", "Native media completed: decoder=${written.decoder}, encoder=${written.encoder}, frames=${written.frames}, PCM=${plan.audioFrames}")
     }
 }

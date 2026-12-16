@@ -57,9 +57,16 @@ internal object V1CfrVideoWriter {
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit): V1VideoWriteResult =
         writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, true)
 
+    // Opt-in T13 qualification only; never enables creative scheduling or shipping render.
+    fun writeFadeProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
+        outputMime: String, bitrate: Int, fade: V1T13, checkpoint: () -> Unit,
+        progress: (Long, Long) -> Unit): V1VideoWriteResult =
+        writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, false, fade)
+
     private fun writeInternal(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit,
-        visualProbe: Boolean): V1VideoWriteResult {
+        visualProbe: Boolean, fade: V1T13? = null): V1VideoWriteResult {
+        require(fade == null || (!visualProbe && fade.totalFrames == V1OutputClock.frameCount(schedule.durationTicks)))
         require(outputMime in setOf("video/avc", "video/hevc") && bitrate > 0 && !output.exists())
         val extractor = openSource(context, source.asset)
         var complete = false
@@ -94,7 +101,7 @@ internal object V1CfrVideoWriter {
             val encoder = startCodec(config, encoder = true, target = null, checkpoint = checkpoint)
             val sink = requireNotNull(encoder.second)
             try {
-                V1EglFrames(sink, rotation, width, height, visualProbe).use { frames ->
+                V1EglFrames(sink, rotation, width, height, visualProbe, fade).use { frames ->
                     extractor.selectTrack(index)
                     val decoder = startCodec(input, encoder = false, target = frames.input, checkpoint = checkpoint).first
                     try {
@@ -249,7 +256,7 @@ internal object V1CfrVideoWriter {
     }
 }
 
-private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean) : AutoCloseable {
+private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean, private val fade: V1T13?) : AutoCloseable {
     private val signal = Semaphore(0)
     private val callback = HandlerThread("ghost-v1-decoder-surface")
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -265,6 +272,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
     private var position = -1
     private var coordinate = -1
     private var matrix = -1
+    private var fadeGain = -1
     private var gradeEnabled = -1
     private var exposure = -1
     private var contrast = -1
@@ -301,6 +309,8 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             position = GL.glGetAttribLocation(program, "position")
             coordinate = GL.glGetAttribLocation(program, "coord")
             matrix = GL.glGetUniformLocation(program, "transform")
+            fadeGain = GL.glGetUniformLocation(program, "fadeGain")
+            if (!visualProbe) check(fadeGain >= 0)
             gradeEnabled = GL.glGetUniformLocation(program, "gradeEnabled")
             exposure = GL.glGetUniformLocation(program, "exposure")
             contrast = GL.glGetUniformLocation(program, "contrast")
@@ -345,6 +355,29 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         vertices.position(2)
         GL.glVertexAttribPointer(coordinate, 2, GL.GL_FLOAT, false, 16, vertices)
         GL.glUniform1i(gradeEnabled, 0)
+        if (!visualProbe) GL.glUniform1f(fadeGain, 1f)
+        if (fade != null && index >= fade.startFrame) {
+            // Read the very same decoded presentation with and without the fade.
+            // Diagnostic only: no per-frame readbacks in the normal writer.
+            val sw = minOf(width, 96)
+            val sh = minOf(height, 54)
+            GL.glViewport(0, 0, sw, sh)
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            val before = readRgb(sw, sh)
+            val gain = fade.gain(index)
+            GL.glUniform1f(fadeGain, gain.toFloat())
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            val after = readRgb(sw, sh)
+            val maxError = before.indices.maxOf {
+                kotlin.math.abs(kotlin.math.round((before[it].toInt() and 255) * gain).toInt() -
+                    (after[it].toInt() and 255))
+            }
+            check(maxError <= 2) { "T13 GPU/CPU mismatch at frame $index: $maxError RGB8 levels" }
+            if (index == fade.startFrame) check(before.contentEquals(after))
+            if (index == fade.totalFrames - 1) check(after.all { it == 0.toByte() })
+            android.util.Log.i("GhostT13", "frame=$index gain=$gain RGB8 maxError=$maxError")
+            GL.glViewport(0, 0, width, height)
+        }
         if (visualProbe) {
             // Sample the actual decoded OES texture in display orientation. This small
             // diagnostic readback is not enabled in the production/clean writer.
@@ -404,7 +437,8 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             shader(GL.GL_FRAGMENT_SHADER, if (!visualProbe) """
                 #extension GL_OES_EGL_image_external : require
                 precision mediump float; varying vec2 uv; uniform samplerExternalOES video;
-                void main() { gl_FragColor=texture2D(video,uv); }
+                uniform float fadeGain;
+                void main() { vec4 sampled=texture2D(video,uv); gl_FragColor=vec4(sampled.rgb*fadeGain,sampled.a); }
             """.trimIndent() else """
                 #extension GL_OES_EGL_image_external : require
                 precision highp float; varying vec2 uv; uniform samplerExternalOES video;
