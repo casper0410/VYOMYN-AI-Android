@@ -142,7 +142,7 @@ internal class ReplayDecoder(
             val transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, -1)
             require(standard in listOf(MediaFormat.COLOR_STANDARD_BT601_PAL, MediaFormat.COLOR_STANDARD_BT601_NTSC) &&
                 range == MediaFormat.COLOR_RANGE_LIMITED && transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
-                "Requires tagged limited-range BT.601 SDR gameplay"
+                "Requires tagged limited-range BT.601 SDR gameplay (standard=$standard range=$range transfer=$transfer)"
             }
             if (checkFixedLayout) {
                 val width = format.getInteger(MediaFormat.KEY_WIDTH)

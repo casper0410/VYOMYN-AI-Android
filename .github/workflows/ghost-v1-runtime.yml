@@ -41,7 +41,13 @@ jobs:
       - name: Generate synthetic source and enable KVM
         run: |
           python3 tools/ghost_v1/device_fixture.py make app/src/androidTest/assets/ghost-parity
-          ffmpeg -nostdin -v error -f lavfi -i color=black:s=1920x1080:r=30:d=1 -c:v libx264 -pix_fmt yuv420p -bf 0 -colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m -color_range tv app/src/androidTest/assets/ghost-parity/blank-hud.mp4
+          ffmpeg -nostdin -v error -f lavfi -i color=black:s=1920x1080:r=30:d=1 -c:v libx264 -pix_fmt yuv420p -bf 0 -colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m -color_range tv -x264-params 'colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=tv' -movflags +write_colr /tmp/ghost-blank-vui.mp4
+          ffmpeg -nostdin -v error -i /tmp/ghost-blank-vui.mp4 -c copy -color_primaries smpte170m -color_trc smpte170m -colorspace smpte170m -color_range tv -movflags +write_colr app/src/androidTest/assets/ghost-parity/blank-hud.mp4
+          python3 - <<'PY'
+          from pathlib import Path
+          data=Path("app/src/androidTest/assets/ghost-parity/blank-hud.mp4").read_bytes()
+          assert bytes.fromhex("636f6c726e636c7800060006000600") in data, "Expected explicit limited-range BT.601 nclx tags"
+          PY
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
