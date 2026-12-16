@@ -6,6 +6,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -39,6 +41,8 @@ internal fun DeviceBenchmarkScreen(container: AppContainer, onBack: () -> Unit) 
     var includeVideos by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var qualifying by remember { mutableStateOf(false) }
+    var v1Open by rememberSaveable { mutableStateOf(false) }
     fun persisted(uri: Uri?): String? {
         if (uri == null) return null
         runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
@@ -57,11 +61,23 @@ internal fun DeviceBenchmarkScreen(container: AppContainer, onBack: () -> Unit) 
             finally { saving = false }
         }
     }
-    val busy = state.running || job?.isActive == true || saving
-    BackHandler(enabled = busy) { message = "Cancel the benchmark before leaving." }
+    val busy = state.running || job?.isActive == true || saving || qualifying
+    if (v1Open) {
+        BackHandler { if (!qualifying) v1Open = false }
+        ObsidianScreenBackground {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 16.dp)) {
+                ObsidianTopBar(title = "GHOST V1 qualification", onBack = { if (!qualifying) v1Open = false })
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 12.dp)) {
+                    V1QualificationPanel(container, hp, snd, music) { qualifying = it }
+                }
+            }
+        }
+        return
+    }
+    BackHandler(enabled = busy) { message = "Cancel the current device check before leaving." }
     ObsidianScreenBackground {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 16.dp)) {
-            ObsidianTopBar(title = "Device benchmarks", onBack = { if (!busy) onBack() else message = "Cancel the benchmark before leaving." })
+            ObsidianTopBar(title = "Device benchmarks", onBack = { if (!busy) onBack() else message = "Cancel the current device check before leaving." })
             player?.let { activePlayer ->
                 AndroidView(factory = { PlayerView(it).apply { useController = false } },
                     update = { it.player = activePlayer }, onRelease = { it.player = null },
@@ -131,6 +147,10 @@ internal fun DeviceBenchmarkScreen(container: AppContainer, onBack: () -> Unit) 
                         Modifier.fillMaxWidth())
                 }
                 message?.let { text -> item { Text(text, color = ObsidianColors.StatusWarning) } }
+                if (!busy) item {
+                    ObsidianSecondaryButton("Open GHOST V1 render qualification", { v1Open = true },
+                        Modifier.fillMaxWidth(), enabled = hp != null || snd != null)
+                }
             }
         }
     }

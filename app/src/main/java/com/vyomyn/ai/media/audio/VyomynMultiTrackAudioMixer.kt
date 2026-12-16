@@ -83,7 +83,8 @@ object VyomynMultiTrackAudioMixer {
 
     internal fun decode(
         context: Context, asset: MediaAssetRef, clip: AudioClip,
-        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null, observer: PcmObserver? = null
+        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null, observer: PcmObserver? = null,
+        outputWindow: StreamingPcm.FrameWindow? = null
     ) {
         val extractor = MediaExtractor()
         try {
@@ -102,7 +103,7 @@ object VyomynMultiTrackAudioMixer {
             try {
                 codec.configure(format, null, null, 0)
                 codec.start()
-                drain(codec, extractor, clip, mixer, checkpoint, meter, observer)
+                drain(codec, extractor, clip, mixer, checkpoint, meter, observer, outputWindow)
             } finally {
                 runCatching { codec.stop() }
                 codec.release()
@@ -114,7 +115,7 @@ object VyomynMultiTrackAudioMixer {
 
     private fun drain(
         codec: MediaCodec, extractor: MediaExtractor, clip: AudioClip,
-        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null, observer: PcmObserver? = null
+        mixer: StreamingPcm?, checkpoint: () -> Unit, meter: Peak? = null, observer: PcmObserver? = null, outputWindow: StreamingPcm.FrameWindow? = null
     ) {
         val info = MediaCodec.BufferInfo()
         var inputDone = false
@@ -164,7 +165,7 @@ object VyomynMultiTrackAudioMixer {
                         else if (observer == null) track = requireNotNull(mixer).Track(
                             rate, channels,
                             clip.sourceStartUs, clip.sourceEndUs - clip.sourceStartUs, clip.timelineStartUs,
-                            clip.volume, clip.fadeInUs, clip.fadeOutUs
+                            clip.volume, clip.fadeInUs, clip.fadeOutUs, outputWindow
                         )
                     }
                     val pcm = checkNotNull(codec.getOutputBuffer(output)).order(ByteOrder.nativeOrder())

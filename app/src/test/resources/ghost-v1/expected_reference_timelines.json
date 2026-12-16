@@ -1,0 +1,534 @@
+{
+  "SND": {
+    "mode": "SND",
+    "groups": [
+      {
+        "start": 16.213166666666663,
+        "end": 22.8121,
+        "kills": [
+          19.213166666666663,
+          19.616,
+          21.6121
+        ],
+        "id": 1,
+        "kill_count": 3,
+        "source_start_tick": 97279002,
+        "source_end_tick": 136872600,
+        "output_start_tick": 0,
+        "output_end_tick": 39593598,
+        "start_frame": 0,
+        "end_frame": 396,
+        "kill_frames": [
+          180,
+          204,
+          324
+        ]
+      },
+      {
+        "start": 27.81191111111111,
+        "end": 32.01191111111111,
+        "kills": [
+          30.81191111111111
+        ],
+        "id": 2,
+        "kill_count": 1,
+        "source_start_tick": 166871466,
+        "source_end_tick": 192071466,
+        "output_start_tick": 39593598,
+        "output_end_tick": 64793598,
+        "start_frame": 396,
+        "end_frame": 648,
+        "kill_frames": [
+          576
+        ]
+      },
+      {
+        "start": 33.4679,
+        "end": 37.6679,
+        "kills": [
+          36.4679
+        ],
+        "id": 3,
+        "kill_count": 1,
+        "source_start_tick": 200807400,
+        "source_end_tick": 226007400,
+        "output_start_tick": 64793598,
+        "output_end_tick": 89993598,
+        "start_frame": 648,
+        "end_frame": 900,
+        "kill_frames": [
+          828
+        ]
+      },
+      {
+        "start": 59.40184444444445,
+        "end": 64.59933333333333,
+        "kills": [
+          62.40184444444445,
+          63.39933333333334
+        ],
+        "id": 4,
+        "kill_count": 2,
+        "source_start_tick": 356411064,
+        "source_end_tick": 387595998,
+        "output_start_tick": 89993598,
+        "output_end_tick": 121178532,
+        "start_frame": 900,
+        "end_frame": 1212,
+        "kill_frames": [
+          1080,
+          1140
+        ]
+      },
+      {
+        "start": 69.0081888888889,
+        "end": 73.2081888888889,
+        "kills": [
+          72.0081888888889
+        ],
+        "id": 5,
+        "kill_count": 1,
+        "source_start_tick": 414049134,
+        "source_end_tick": 439249134,
+        "output_start_tick": 121178532,
+        "output_end_tick": 146378532,
+        "start_frame": 1212,
+        "end_frame": 1464,
+        "kill_frames": [
+          1392
+        ]
+      },
+      {
+        "start": 108.7547888888889,
+        "end": 119.3516888888889,
+        "kills": [
+          111.7547888888889,
+          114.94402222222223,
+          118.1516888888889
+        ],
+        "id": 6,
+        "kill_count": 3,
+        "source_start_tick": 652528734,
+        "source_end_tick": 716110134,
+        "output_start_tick": 146378532,
+        "output_end_tick": 209959932,
+        "start_frame": 1464,
+        "end_frame": 2100,
+        "kill_frames": [
+          1644,
+          1835,
+          2028
+        ]
+      },
+      {
+        "start": 304.3861777777778,
+        "end": 311.38127777777777,
+        "kills": [
+          307.3861777777778,
+          309.38241111111114,
+          310.1812777777778
+        ],
+        "id": 7,
+        "kill_count": 3,
+        "source_start_tick": 1826317068,
+        "source_end_tick": 1868287668,
+        "output_start_tick": 209959932,
+        "output_end_tick": 251930532,
+        "start_frame": 2100,
+        "end_frame": 2520,
+        "kill_frames": [
+          2280,
+          2399,
+          2447
+        ]
+      },
+      {
+        "start": 326.6605666666667,
+        "end": 330.86056666666667,
+        "kills": [
+          329.6605666666667
+        ],
+        "id": 8,
+        "kill_count": 1,
+        "source_start_tick": 1959963402,
+        "source_end_tick": 1985163402,
+        "output_start_tick": 251930532,
+        "output_end_tick": 277130532,
+        "start_frame": 2520,
+        "end_frame": 2772,
+        "kill_frames": [
+          2699
+        ]
+      }
+    ],
+    "planned_kills": 15,
+    "logical_duration_ticks": 277130532,
+    "total_frames": 2772,
+    "total_audio_samples": 2217600,
+    "duration_seconds": 46.2,
+    "fps": 60,
+    "audio_sample_rate": 48000,
+    "playback_speed": 1.0,
+    "source_filename": "Screenrecording_20261216_005723_com.activision.callofduty.shooter.mp4",
+    "timestamp_precision": "dense_verified"
+  },
+  "HP": {
+    "mode": "HP",
+    "groups": [
+      {
+        "start": 21.602655555555557,
+        "end": 24.252655555555556,
+        "kills": [
+          23.502655555555556
+        ],
+        "id": 1,
+        "kill_count": 1,
+        "source_start_tick": 129615936,
+        "source_end_tick": 145515936,
+        "output_start_tick": 0,
+        "output_end_tick": 15900000,
+        "start_frame": 0,
+        "end_frame": 159,
+        "kill_frames": [
+          114
+        ]
+      },
+      {
+        "start": 29.604622222222226,
+        "end": 32.254622222222224,
+        "kills": [
+          31.504622222222224
+        ],
+        "id": 2,
+        "kill_count": 1,
+        "source_start_tick": 177627732,
+        "source_end_tick": 193527732,
+        "output_start_tick": 15900000,
+        "output_end_tick": 31800000,
+        "start_frame": 159,
+        "end_frame": 318,
+        "kill_frames": [
+          273
+        ]
+      },
+      {
+        "start": 35.60525555555556,
+        "end": 38.25525555555556,
+        "kills": [
+          37.50525555555556
+        ],
+        "id": 3,
+        "kill_count": 1,
+        "source_start_tick": 213631536,
+        "source_end_tick": 229531536,
+        "output_start_tick": 31800000,
+        "output_end_tick": 47700000,
+        "start_frame": 318,
+        "end_frame": 477,
+        "kill_frames": [
+          432
+        ]
+      },
+      {
+        "start": 41.605788888888895,
+        "end": 44.255788888888894,
+        "kills": [
+          43.505788888888894
+        ],
+        "id": 4,
+        "kill_count": 1,
+        "source_start_tick": 249634734,
+        "source_end_tick": 265534734,
+        "output_start_tick": 47700000,
+        "output_end_tick": 63600000,
+        "start_frame": 477,
+        "end_frame": 636,
+        "kill_frames": [
+          591
+        ]
+      },
+      {
+        "start": 50.604688888888894,
+        "end": 53.25468888888889,
+        "kills": [
+          52.50468888888889
+        ],
+        "id": 5,
+        "kill_count": 1,
+        "source_start_tick": 303628134,
+        "source_end_tick": 319528134,
+        "output_start_tick": 63600000,
+        "output_end_tick": 79500000,
+        "start_frame": 636,
+        "end_frame": 795,
+        "kill_frames": [
+          750
+        ]
+      },
+      {
+        "start": 62.10445555555555,
+        "end": 64.75445555555555,
+        "kills": [
+          64.00445555555555
+        ],
+        "id": 6,
+        "kill_count": 1,
+        "source_start_tick": 372626736,
+        "source_end_tick": 388526736,
+        "output_start_tick": 79500000,
+        "output_end_tick": 95400000,
+        "start_frame": 795,
+        "end_frame": 954,
+        "kill_frames": [
+          909
+        ]
+      },
+      {
+        "start": 82.60043333333333,
+        "end": 85.25043333333333,
+        "kills": [
+          84.50043333333333
+        ],
+        "id": 7,
+        "kill_count": 1,
+        "source_start_tick": 495602598,
+        "source_end_tick": 511502598,
+        "output_start_tick": 95400000,
+        "output_end_tick": 111300000,
+        "start_frame": 954,
+        "end_frame": 1113,
+        "kill_frames": [
+          1068
+        ]
+      },
+      {
+        "start": 90.1056,
+        "end": 92.7556,
+        "kills": [
+          92.0056
+        ],
+        "id": 8,
+        "kill_count": 1,
+        "source_start_tick": 540633600,
+        "source_end_tick": 556533600,
+        "output_start_tick": 111300000,
+        "output_end_tick": 127200000,
+        "start_frame": 1113,
+        "end_frame": 1272,
+        "kill_frames": [
+          1227
+        ]
+      },
+      {
+        "start": 98.10476666666666,
+        "end": 100.75476666666667,
+        "kills": [
+          100.00476666666667
+        ],
+        "id": 9,
+        "kill_count": 1,
+        "source_start_tick": 588628602,
+        "source_end_tick": 604528602,
+        "output_start_tick": 127200000,
+        "output_end_tick": 143100000,
+        "start_frame": 1272,
+        "end_frame": 1431,
+        "kill_frames": [
+          1386
+        ]
+      },
+      {
+        "start": 112.60458888888888,
+        "end": 115.25458888888889,
+        "kills": [
+          114.50458888888889
+        ],
+        "id": 10,
+        "kill_count": 1,
+        "source_start_tick": 675627534,
+        "source_end_tick": 691527534,
+        "output_start_tick": 143100000,
+        "output_end_tick": 159000000,
+        "start_frame": 1431,
+        "end_frame": 1590,
+        "kill_frames": [
+          1545
+        ]
+      },
+      {
+        "start": 122.10355555555556,
+        "end": 124.75355555555556,
+        "kills": [
+          124.00355555555556
+        ],
+        "id": 11,
+        "kill_count": 1,
+        "source_start_tick": 732621336,
+        "source_end_tick": 748521336,
+        "output_start_tick": 159000000,
+        "output_end_tick": 174900000,
+        "start_frame": 1590,
+        "end_frame": 1749,
+        "kill_frames": [
+          1704
+        ]
+      },
+      {
+        "start": 125.60168888888889,
+        "end": 128.2516888888889,
+        "kills": [
+          127.50168888888889
+        ],
+        "id": 12,
+        "kill_count": 1,
+        "source_start_tick": 753610134,
+        "source_end_tick": 769510134,
+        "output_start_tick": 174900000,
+        "output_end_tick": 190800000,
+        "start_frame": 1749,
+        "end_frame": 1908,
+        "kill_frames": [
+          1863
+        ]
+      },
+      {
+        "start": 144.60042222222222,
+        "end": 147.25042222222223,
+        "kills": [
+          146.50042222222223
+        ],
+        "id": 13,
+        "kill_count": 1,
+        "source_start_tick": 867602532,
+        "source_end_tick": 883502532,
+        "output_start_tick": 190800000,
+        "output_end_tick": 206700000,
+        "start_frame": 1908,
+        "end_frame": 2067,
+        "kill_frames": [
+          2022
+        ]
+      },
+      {
+        "start": 151.1073111111111,
+        "end": 153.7573111111111,
+        "kills": [
+          153.0073111111111
+        ],
+        "id": 14,
+        "kill_count": 1,
+        "source_start_tick": 906643866,
+        "source_end_tick": 922543866,
+        "output_start_tick": 206700000,
+        "output_end_tick": 222600000,
+        "start_frame": 2067,
+        "end_frame": 2226,
+        "kill_frames": [
+          2181
+        ]
+      },
+      {
+        "start": 155.10698888888888,
+        "end": 157.75698888888888,
+        "kills": [
+          157.00698888888888
+        ],
+        "id": 15,
+        "kill_count": 1,
+        "source_start_tick": 930641934,
+        "source_end_tick": 946541934,
+        "output_start_tick": 222600000,
+        "output_end_tick": 238500000,
+        "start_frame": 2226,
+        "end_frame": 2385,
+        "kill_frames": [
+          2340
+        ]
+      },
+      {
+        "start": 161.6065888888889,
+        "end": 166.25147777777778,
+        "kills": [
+          163.5065888888889,
+          165.50147777777778
+        ],
+        "id": 16,
+        "kill_count": 2,
+        "source_start_tick": 969639534,
+        "source_end_tick": 997508868,
+        "output_start_tick": 238500000,
+        "output_end_tick": 266369334,
+        "start_frame": 2385,
+        "end_frame": 2664,
+        "kill_frames": [
+          2499,
+          2619
+        ]
+      },
+      {
+        "start": 171.6031888888889,
+        "end": 174.2531888888889,
+        "kills": [
+          173.5031888888889
+        ],
+        "id": 17,
+        "kill_count": 1,
+        "source_start_tick": 1029619134,
+        "source_end_tick": 1045519134,
+        "output_start_tick": 266369334,
+        "output_end_tick": 282269334,
+        "start_frame": 2664,
+        "end_frame": 2823,
+        "kill_frames": [
+          2778
+        ]
+      },
+      {
+        "start": 175.6002,
+        "end": 178.2502,
+        "kills": [
+          177.5002
+        ],
+        "id": 18,
+        "kill_count": 1,
+        "source_start_tick": 1053601200,
+        "source_end_tick": 1069501200,
+        "output_start_tick": 282269334,
+        "output_end_tick": 298169334,
+        "start_frame": 2823,
+        "end_frame": 2982,
+        "kill_frames": [
+          2937
+        ]
+      },
+      {
+        "start": 197.10212222222222,
+        "end": 199.75212222222223,
+        "kills": [
+          199.00212222222223
+        ],
+        "id": 19,
+        "kill_count": 1,
+        "source_start_tick": 1182612732,
+        "source_end_tick": 1198512732,
+        "output_start_tick": 298169334,
+        "output_end_tick": 314069334,
+        "start_frame": 2982,
+        "end_frame": 3141,
+        "kill_frames": [
+          3096
+        ]
+      }
+    ],
+    "planned_kills": 20,
+    "logical_duration_ticks": 314069334,
+    "total_frames": 3141,
+    "total_audio_samples": 2512800,
+    "duration_seconds": 52.35,
+    "fps": 60,
+    "audio_sample_rate": 48000,
+    "playback_speed": 1.0,
+    "source_filename": "sniper_hp_1.mp4",
+    "timestamp_precision": "supported_coarse"
+  }
+}

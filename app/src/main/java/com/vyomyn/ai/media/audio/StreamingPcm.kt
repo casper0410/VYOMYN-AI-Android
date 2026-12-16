@@ -40,8 +40,11 @@ internal class StreamingPcm private constructor(
             return count
         }
 
-        fun raw(file: File, durationUs: Long, checkpoint: () -> Unit, decode: (StreamingPcm) -> Unit) {
-            val frames = framesFor(durationUs)
+        fun raw(file: File, durationUs: Long, checkpoint: () -> Unit, decode: (StreamingPcm) -> Unit) =
+            rawFrames(file, framesFor(durationUs), checkpoint, decode)
+
+        fun rawFrames(file: File, frames: Long, checkpoint: () -> Unit, decode: (StreamingPcm) -> Unit) {
+            require(frames in 1..(0xffff_ffffL - 36) / 4) { "PCM output frame count is out of range" }
             RandomAccessFile(file, "rw").use { sum ->
                 sum.setLength(0)
                 val mixer = StreamingPcm(sum, frames, checkpoint)
@@ -118,14 +121,19 @@ internal class StreamingPcm private constructor(
         samples.put(i + 1, samples[i + 1] + right)
     }
 
+    internal data class FrameWindow(val start: Long, val length: Long) {
+        init { require(start >= 0 && length > 0) }
+    }
+
     /** Absolute source PTS, half-open trims. Retain just one sample across codec buffers. */
     inner class Track(
         private val rate: Int, private val channels: Int, private val sourceStartUs: Long,
         durationUs: Long, timelineStartUs: Long, volume: Float,
-        private val fadeInUs: Long = 0, private val fadeOutUs: Long = 0
+        private val fadeInUs: Long = 0, private val fadeOutUs: Long = 0,
+        outputWindow: FrameWindow? = null
     ) {
-        private val start = Math.multiplyExact(timelineStartUs.coerceAtLeast(0), RATE.toLong()) / US
-        private val length = Math.multiplyExact(durationUs, RATE.toLong()) / US
+        private val start = outputWindow?.start ?: Math.multiplyExact(timelineStartUs.coerceAtLeast(0), RATE.toLong()) / US
+        private val length = outputWindow?.length ?: Math.multiplyExact(durationUs, RATE.toLong()) / US
         private val end = min(length, frames - start)
         private val gain = volume.coerceIn(0f, 2f)
         private var next = 0L

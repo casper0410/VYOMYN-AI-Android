@@ -102,7 +102,7 @@ internal data class V1PlanInput(val replay: V1ReplayInput, val plan: MontagePlan
     }
 }
 
-internal enum class V1PlanStage { COLORNET_RICH_COLORS, ELT, ADAPTIVE_DIRECTIONAL_MOTION_BLUR, AUDIONET }
+internal enum class V1PlanStage { COLORNET_RICH_COLORS, ELT, ADAPTIVE_DIRECTIONAL_MOTION_BLUR, AUDIONET, NATIVE_RENDER }
 
 /** Each supplied algorithm defines its schema and native adapter. The payload is data only. */
 internal data class V1StagePlan(

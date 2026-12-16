@@ -3,7 +3,7 @@ package com.vyomyn.ai.ghost.v1
 import com.vyomyn.ai.ghost.edit.MontageSpan
 import kotlin.math.abs
 
-/** Shared timeline for a future 60 fps surface writer and its 48 kHz PCM producer. */
+/** Shared timeline for the 60 fps surface writer and its 48 kHz PCM producer. */
 internal object V1OutputClock {
     const val TICKS_PER_SECOND = 6_000_000L
     const val VIDEO_FPS = 60
@@ -32,6 +32,7 @@ internal object V1OutputClock {
 }
 
 internal data class V1ScheduledFrame(val index: Long, val outputTick: Long, val sourcePtsUs: Long, val clipIndex: Int)
+internal data class V1FramePin(val index: Long, val sourcePtsUs: Long, val clipIndex: Int)
 
 /**
  * Selects existing source presentations, with a bounded hold from the preceding frame.
@@ -41,8 +42,10 @@ internal class V1FrameSchedule(
     private val framePtsUs: LongArray,
     private val spans: List<MontageSpan>,
     sourceDurationUs: Long,
-    checkpoint: () -> Unit = {}
+    checkpoint: () -> Unit = {},
+    pins: List<V1FramePin> = emptyList()
 ) {
+    private val pinned = pins.associateBy(V1FramePin::index)
     private val nativeEnd = V1OutputClock.usToTicks(sourceDurationUs)
     val durationTicks: Long
 
@@ -63,6 +66,19 @@ internal class V1FrameSchedule(
             }
             end = span.endExclusive
         }
+        require(pins.size == pinned.size) { "Two protected presentations occupy the same 60 Hz frame" }
+        val clipStarts = LongArray(spans.size)
+        for (i in 1 until spans.size) {
+            clipStarts[i] = Math.addExact(clipStarts[i - 1], spans[i - 1].endExclusive - spans[i - 1].start)
+        }
+        for (pin in pins) {
+            val span = spans.getOrNull(pin.clipIndex) ?: error("Protected presentation has no retained clip")
+            val output = V1OutputClock.videoTick(pin.index)
+            val start = clipStarts[pin.clipIndex]
+            require(output in start until start + span.endExclusive - span.start)
+            require(V1OutputClock.usToTicks(pin.sourcePtsUs) in span.start until span.endExclusive &&
+                framePtsUs.binarySearch(pin.sourcePtsUs) >= 0) { "Protected presentation is absent from its retained clip" }
+        }
         durationTicks = spans.fold(0L) { sum, span ->
             val before = if (sum == 0L) 0L else V1OutputClock.frameCount(sum)
             val after = Math.addExact(sum, span.endExclusive - span.start)
@@ -74,6 +90,7 @@ internal class V1FrameSchedule(
     fun frames(): Sequence<V1ScheduledFrame> = sequence {
         var outputBase = 0L
         var index = 0L
+        var previous = -1L
         for ((clipIndex, span) in spans.withIndex()) {
             val outputEnd = outputBase + (span.endExclusive - span.start)
             var sourceFrame = framePtsUs.binarySearch(span.start / 6)
@@ -81,7 +98,10 @@ internal class V1FrameSchedule(
                 val out = V1OutputClock.videoTick(index)
                 val targetUs = (span.start + (out - outputBase)) / 6L
                 while (sourceFrame < framePtsUs.lastIndex && framePtsUs[sourceFrame + 1] <= targetUs) sourceFrame++
-                yield(V1ScheduledFrame(index, out, framePtsUs[sourceFrame], clipIndex))
+                val selected = pinned[index]?.sourcePtsUs ?: framePtsUs[sourceFrame]
+                require(selected >= previous) { "Pin would reverse source frame order" }
+                yield(V1ScheduledFrame(index, out, selected, clipIndex))
+                previous = selected
                 index++
             }
             outputBase = outputEnd
