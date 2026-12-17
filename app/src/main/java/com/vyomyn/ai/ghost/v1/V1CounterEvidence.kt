@@ -1,8 +1,13 @@
 package com.vyomyn.ai.ghost.v1
 
+import kotlinx.serialization.Serializable
+
+@Serializable
 internal enum class V1HudPlacement { P1, P2 }
+@Serializable
 internal enum class V1ReadStatus { ACCEPTED, POV_REJECTED, HUD_AMBIGUOUS, HUD_ABSENT, LOW_MARGIN }
 
+@Serializable
 internal data class V1CounterRead(val ptsUs: Long, val status: V1ReadStatus, val placement: V1HudPlacement? = null,
                                   val value: Int? = null, val confidence: Double? = null) {
     init {
@@ -14,6 +19,7 @@ internal data class V1CounterRead(val ptsUs: Long, val status: V1ReadStatus, val
     }
 }
 
+@Serializable
 internal data class V1CounterTransition(val before: V1CounterRead, val after: V1CounterRead, val lastSupportUs: Long) {
     val switched get() = before.placement != after.placement
 }

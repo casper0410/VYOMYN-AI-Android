@@ -4,7 +4,7 @@ import com.vyomyn.ai.domain.model.ProjectDocument
 import com.vyomyn.ai.media.audio.StreamingPcm
 
 internal object ExportBudget {
-    const val RESERVE = 64L * 1024 * 1024
+    const val RESERVE = com.vyomyn.ai.core.performance.MEDIA_STORAGE_RESERVE
 
     fun requiredBytes(doc: ProjectDocument): Long {
         val output = doc.exportSettings.estimateOutputBytes(doc.totalDurationUs)

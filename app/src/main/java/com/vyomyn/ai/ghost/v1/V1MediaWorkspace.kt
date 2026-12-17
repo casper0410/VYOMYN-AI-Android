@@ -2,7 +2,7 @@ package com.vyomyn.ai.ghost.v1
 
 import com.vyomyn.ai.core.performance.ResourcePolicyManager
 import com.vyomyn.ai.data.storage.ProjectStorageManager
-import com.vyomyn.ai.processing.jobs.ExportBudget
+import com.vyomyn.ai.core.performance.MEDIA_STORAGE_RESERVE
 import java.io.File
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
@@ -35,7 +35,7 @@ internal class V1MediaWorkspace(
         progress: (V1WorkProgress) -> Unit,
         block: suspend (V1WorkScope) -> T
     ): T = withContext(Dispatchers.IO) {
-        require(temporaryBytes in 0..Long.MAX_VALUE - ExportBudget.RESERVE)
+        require(temporaryBytes in 0..Long.MAX_VALUE - MEDIA_STORAGE_RESERVE)
         val owner = coroutineContext
         check(!policy.exportPending && policy.mediaStage.tryLock()) { "Another media stage owns the codec budget" }
         try {
@@ -50,10 +50,10 @@ internal class V1MediaWorkspace(
                 if (lastPressureCheck?.let { now - it < 1_000_000_000L } == true) return
                 lastPressureCheck = now
                 check(!policy.lowExportMemory()) { "Device memory is too low for media processing" }
-                check(storage.hasEnoughStorage(0, ExportBudget.RESERVE)) { "Free storage fell below the media reserve" }
+                check(storage.hasEnoughStorage(0, MEDIA_STORAGE_RESERVE)) { "Free storage fell below the media reserve" }
             }
             checkpoint()
-            check(storage.hasEnoughStorage(temporaryBytes, ExportBudget.RESERVE)) { "Insufficient temporary space for $stage" }
+            check(storage.hasEnoughStorage(temporaryBytes, MEDIA_STORAGE_RESERVE)) { "Insufficient temporary space for $stage" }
             val work = File(storage.tempExportsDir, "work_ghost-v1-${UUID.randomUUID()}")
             storage.acquireTempLease(work.absolutePath)
             try {

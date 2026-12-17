@@ -109,7 +109,8 @@ internal data class V1NativeCounterResult(val sourceSha256: String,
     val authority="review_only"
 }
 
-internal class V1NativeHudScanner(private val context: Context,private val checkpoint: () -> Unit) {
+internal class V1NativeHudScanner(private val context: Context,private val checkpoint: () -> Unit,
+    private val diagnostics:V1DiagnosticJournal?=null) {
     private fun layout(source: V1Source)=V1HudLayout(source.displayWidth,source.displayHeight)
     private fun requireSource(source: V1Source) {
         layout(source)
@@ -360,26 +361,44 @@ internal class V1NativeHudScanner(private val context: Context,private val check
         val barriers=mutableListOf<V1CounterRead>()
         val coverage=V1OwnedCoverage()
         CounterNet(context.assets).use { model ->
+            diagnostics?.stage("Scanning counter and player name",source.asset.durationUs,"source µs")
             var next=0L
             decoder.decodeV1Hud(0,null) { pts,image,rotation ->
                 val owned=ownership(image,rotation)
                 coverage.observe(pts,owned.isNotEmpty())
                 if(owned.isEmpty()) barriers+=V1CounterRead(pts,V1ReadStatus.POV_REJECTED)
+                var observed:V1CounterRead?=null
                 if(pts>=next) {
                     while(next<=pts) next+=500_000
-                    coarse+=read(pts,image,rotation,owned,model)
+                    val value=read(pts,image,rotation,owned,model)
+                    coarse+=value
+                    observed=value
                 }
+                diagnostics?.frame(pts,source.asset.durationUs,owned.isNotEmpty(),observed)
             }
             val windows=V1CounterEvidence.adaptiveWindows(coarse,decoder.durationUs)
             // One sequential dense pass; avoids repeating decoder startup for each window.
             if(windows.isNotEmpty()) {
+                val start=windows.first().first
+                val total=(windows.last().last-start).coerceAtLeast(1)
+                diagnostics?.stage("Dense kill verification",total,"source µs")
                 var index=0
-                decoder.decodeV1Hud(windows.first().first,windows.last().last) { pts,image,rotation ->
+                decoder.decodeV1Hud(start,windows.last().last) { pts,image,rotation ->
                     while(index<windows.size && pts>windows[index].last) index++
-                    if(index<windows.size && pts in windows[index]) dense+=read(pts,image,rotation,ownership(image,rotation),model)
+                    var observed:V1CounterRead?=null
+                    var owned:Boolean?=null
+                    if(index<windows.size && pts in windows[index]) {
+                        val owners=ownership(image,rotation)
+                        owned=owners.isNotEmpty()
+                        val value=read(pts,image,rotation,owners,model)
+                        dense+=value
+                        observed=value
+                    }
+                    diagnostics?.frame((pts-start).coerceAtLeast(0),total,owned,observed)
                 }
             }
         }
+        diagnostics?.stage("Reconciling candidate events")
         val accepted=V1CounterEvidence.reconcile(dense,coarse+barriers)
         val owned=coverage.finish()
         val transitions=accepted.filter { row ->
@@ -392,6 +411,8 @@ internal class V1NativeHudScanner(private val context: Context,private val check
                 a.ptsUs..b.ptsUs else null
         }
         requireSource(source)
-        return V1NativeCounterResult(source.contentSha256,coarse,dense,owned,transitions,unresolved)
+        return V1NativeCounterResult(source.contentSha256,coarse,dense,owned,transitions,unresolved).also {
+            diagnostics?.scanComplete(it)
+        }
     }
 }

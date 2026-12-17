@@ -55,7 +55,8 @@ internal object V1CombinedQualification {
         operation:V1CreativeRenderScheduler.Operation,history:CreativeHistoryStore,work:File,
         destination:File,check:()->Unit,
         motionProvider:((V1EditPlan,V1FrameSchedule,List<LongRange>)->List<V1MotionEvidence>)?=null,
-        beforePublish:()->Unit={},emulatorEncoderProbe:Boolean=false,progress:(Long,Long)->Unit):Result {
+        beforePublish:()->Unit={},emulatorEncoderProbe:Boolean=false,stageProgress:(String)->Unit={},
+        progress:(Long,Long)->Unit):Result {
         require(work.isDirectory && destination.parentFile?.isDirectory==true && !destination.exists())
         val synthetic=source.displayWidth<=640 && source.displayHeight<=360
         if(!synthetic) {
@@ -96,12 +97,16 @@ internal object V1CombinedQualification {
         var peak=0.0
         var complete=false
         try {
+            stageProgress("Extracting gameplay audio")
             V1AudioWriter.gameplay(context,source.asset,plan,game,check)
             if(musicPcm!=null && fitted!=null) {
+                stageProgress("Analyzing and fitting music")
                 val features=V1MusicFrontend.analyze(musicPcm,check)?.features
                 status=V1AudioNet.fit(musicPcm,plan.audioFrames,fitted,features,check)
             }
+            stageProgress("Mixing audio")
             V1AudioNet.mix(game,fitted,plan.audioFrames,mix,check)
+            stageProgress("Encoding audio")
             V1AudioWriter.encodeQualified(context,mix,audio,check)
             val scheduler=V1CreativeRenderScheduler(history)
             val outcome=scheduler.execute(operation,source.contentSha256,plan,eligibleMotion,true,
@@ -113,11 +118,13 @@ internal object V1CombinedQualification {
                     val video=File(work,"combined-video.mp4")
                     check(!video.exists())
                     try {
+                        stageProgress("Rendering native 60 FPS montage")
                         val result=V1CfrVideoWriter.writeCombinedProbe(context,source,schedule,video,"video/avc",
                             bitrate,base.blur,selected.blur,fade,verifier,check,emulatorEncoderProbe,progress)
                         check(result.frames==plan.frames)
                         val proof=verifier.finish()
                         val muxed=File(work,"combined-staging.mp4")
+                        stageProgress("Muxing and verifying audio/video")
                         V1AudioWriter.mux(video,audio,muxed,plan,check)
                         peak=V1AudioWriter.measure(context,muxed,check)
                         check(peak<=V1TruePeak.LIMIT)

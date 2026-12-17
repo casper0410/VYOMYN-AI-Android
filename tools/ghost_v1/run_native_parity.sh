@@ -1,19 +1,32 @@
 #!/usr/bin/env bash
 # Keep both APKs installed until the exported file is copied and verified.
 set -euo pipefail
-pkg=com.aistudio.vyomynai.vymnkr.diagnostics
+pkg=${GHOST_TEST_PACKAGE:-com.aistudio.vyomynai.vymnkr.diagnostics}
 out=build/ghost-runtime
 remote=cache/ghost-parity-native/result.mp4
 mkdir -p "$out"
-./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
-adb install -t -r app/build/outputs/apk/debug/app-debug.apk
-adb install -t -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+if [[ "${GHOST_LITE:-0}" == 1 ]]; then
+  ./gradlew -PghostLite=true :ghost-lite:assembleDebug :ghost-lite:assembleDebugAndroidTest --stacktrace
+  apk=$(find ghost-lite/build/outputs/apk/debug -name '*x86_64*debug.apk' -print -quit)
+  testapk=$(find ghost-lite/build/outputs/apk/androidTest/debug -name '*androidTest.apk' -print -quit)
+  test -s "$apk"; test -s "$testapk"
+else
+  ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace
+  apk=app/build/outputs/apk/debug/app-debug.apk
+  testapk=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+fi
+adb install -t -r "$apk"
+adb install -t -r "$testapk"
 adb shell pm list instrumentation | tr -d '\r' | tee "$out/instrumentation-list.txt"
 runner=$(awk -v target="(target=$pkg)" '$2 == target {sub(/^instrumentation:/,"",$1); print $1}' "$out/instrumentation-list.txt")
 test -n "$runner"
 test "$(printf '%s\n' "$runner" | wc -l)" -eq 1
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMediaParityTest "$runner" | tr -d '\r' | tee "$out/instrumentation.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/instrumentation.txt"
+if [[ "${GHOST_LITE:-0}" == 1 ]]; then
+  adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1LiteDiagnosticsTest "$runner" | tr -d '\r' | tee "$out/lite-diagnostic-test.txt"
+  grep -Eq '^OK \(2 tests\)[[:space:]]*$' "$out/lite-diagnostic-test.txt"
+fi
 # Preserve all synthetic stages and verify every transfer before host analysis.
 for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4 faded.mp4 paired-blur.mp4 ratio.csv ratio-{1..10}.mp4 combined-qualified.mp4 combined-evidence.csv; do
   remote="cache/ghost-parity-native/$name"

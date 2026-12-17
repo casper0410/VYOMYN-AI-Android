@@ -17,8 +17,7 @@ import com.vyomyn.ai.media.effects.GhostEffect
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal object MontageAudio {
     private const val maxDurationUs = BeatSync.MAX_SECONDS * 1_000_000L
-    fun active(doc: ProjectDocument) = doc.hasPinnedMontage &&
-        (doc.audioClips.isNotEmpty() || doc.assets.any { it.id == doc.montagePlan?.assetId && it.hasAudio })
+    fun active(doc: ProjectDocument) = pinnedMontageAudioActive(doc)
 
     fun workspace(doc: ProjectDocument): Long {
         val music = doc.assets.singleOrNull { it.id == doc.autoConfig.musicAssetId }

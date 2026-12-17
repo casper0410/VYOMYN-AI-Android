@@ -5,7 +5,7 @@ import android.media.MediaFormat
 import com.vyomyn.ai.domain.model.ProjectDocument
 import com.vyomyn.ai.ghost.v1.V1EncodedCadence
 import com.vyomyn.ai.ghost.v1.V1OutputClock
-import com.vyomyn.ai.media.audio.MontageAudio
+import com.vyomyn.ai.media.audio.pinnedMontageAudioActive
 import java.io.File
 import java.util.PriorityQueue
 import kotlin.math.abs
@@ -58,7 +58,7 @@ internal class OutputPacing(private val onPts: (Long) -> Unit = {}) {
 
     companion object {
         fun audit(file: File, doc: ProjectDocument, token: ExportCancellationToken): String =
-            audit(file, doc, token, null, MontageAudio.active(doc))
+            audit(file, doc, token, null, pinnedMontageAudioActive(doc))
 
         /** Future V1 publication gate. The existing frame-drop path is not a CFR writer. */
         fun auditGhostV1(file: File, doc: ProjectDocument, token: ExportCancellationToken, requireAudio: Boolean): String {
@@ -85,7 +85,7 @@ internal class OutputPacing(private val onPts: (Long) -> Unit = {}) {
                         vi = i
                     } else if (mime.startsWith("audio/")) {
                         require(audio == null && mime == "audio/mp4a-latm") { "Unexpected audio codec or track" }
-                        if (MontageAudio.active(doc)) require(fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == 2 &&
+                        if (pinnedMontageAudioActive(doc)) require(fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == 2 &&
                             fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) == 48000) { "Expected 48 kHz stereo AAC." }
                         audio = OutputPacing()
                     } else continue

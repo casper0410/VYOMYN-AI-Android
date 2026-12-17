@@ -28,7 +28,8 @@ internal object V1GameplayQualification {
     }
     suspend fun run(context:Context,workspace:V1MediaWorkspace,source:V1Source,pair:V1CalibratedPair,
         names:Map<V1HudPlacement,V1PovSelection>,truth:V1ScanTruth?,music:Uri?,mode:V1MatchMode,
-        progress:(String)->Unit):Result {
+        diagnostics:V1DiagnosticJournal?=null,
+        onScan:(V1NativeCounterResult)->Unit={},progress:(String)->Unit):Result {
         val started=android.os.SystemClock.elapsedRealtime()
         require(truth==null || truth.mode==mode.name)
         var published:File?=null
@@ -37,13 +38,28 @@ internal object V1GameplayQualification {
             val output=workspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { job->
                 V1HudLayout(source.displayWidth,source.displayHeight)
                 progress("Scanning actual CounterNet and selected-player POV")
-                val scan=V1NativeHudScanner(context,job.checkpoint).scan(source,pair,names)
+                val cache=V1CompletedScanCache(context)
+                // The persisted cache independently binds all calibration inputs;
+                // session results are reused only after this exact key check.
+                val prior=cache.read(source,pair,names)
+                val scan=if(prior!=null) {
+                    diagnostics?.stage("Reusing completed scan")
+                    require(hash(context,source,job.checkpoint)==source.contentSha256) { "Source changed since scan" }
+                    diagnostics?.scanComplete(prior)
+                    prior
+                } else {
+                    val fresh=V1NativeHudScanner(context,job.checkpoint,diagnostics).scan(source,pair,names)
+                    cache.write(source,pair,names,fresh)
+                    fresh
+                }
+                onScan(scan)
                 val score=truth?.let{V1ScanAccuracy.evaluate(it,source.contentSha256,source.asset.durationUs,
                     scan.transitions,scan.owned,scan.unresolved)}
                 val anchors=if(truth!=null) V1QualifiedScanHandoff.anchors(truth,source,scan.transitions,scan.owned,scan.unresolved)
                     else V1QualifiedScanHandoff.reviewAnchors(source,scan.transitions,scan.owned,scan.unresolved)
                 require(anchors.isNotEmpty()) { "No supported candidate events outside unresolved intervals. Use Scan and verify to inspect evidence." }
                 progress("Indexing original presentations")
+                diagnostics?.stage("Indexing video presentations",source.asset.durationUs,"source µs")
                 val ex=openSource(context,source.asset)
                 val pts=try {
                     val track=(0 until ex.trackCount).single{ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/")==true}
@@ -53,7 +69,9 @@ internal object V1GameplayQualification {
                         if(count%4096==0)job.checkpoint()
                         require(count<1_000_000)
                         if(count==times.size)times=times.copyOf(times.size*2)
-                        times[count++]=ex.sampleTime;ex.advance()
+                        times[count++]=ex.sampleTime
+                        if(count%128==0)diagnostics?.work(ex.sampleTime,source.asset.durationUs,"source µs")
+                        ex.advance()
                     }
                     times.copyOf(count).also{it.sort()}
                 } finally {ex.release()}
@@ -75,6 +93,7 @@ internal object V1GameplayQualification {
                 check(job.directory.usableSpace>=required) { "Insufficient temporary storage for native montage" }
                 val pcm=song?.let{
                     progress("Decoding selected music")
+                    diagnostics?.stage("Decoding selected music")
                     File(job.directory,"source-song.f32").also{file->V1AudioWriter.music(context,it,file,job.checkpoint)}
                 }
                 val dir=File(context.filesDir,if(truth==null)"ghost-v1-device-review" else "ghost-v1-qualification")
@@ -88,11 +107,18 @@ internal object V1GameplayQualification {
                     emptyList(),pcm,operation,history,job.directory,destination,job.checkpoint,
                     motionProvider={edit,schedule,protected->
                         progress("Tracking real gameplay motion")
-                        V1NativeMotion.collect(context,source,edit,schedule,protected,job.checkpoint)
+                        diagnostics?.stage("Tracking real gameplay motion")
+                        V1NativeMotion.collect(context,source,edit,schedule,protected,job.checkpoint) { done,total ->
+                            diagnostics?.work(done,total,"motion frames")
+                        }
                     },beforePublish={
                         progress("Rechecking source identity")
+                        diagnostics?.stage("Rechecking source identity")
                         require(hash(context,source,job.checkpoint)==source.contentSha256) { "Source changed during montage" }
-                    }) { done,total -> progress("Rendering native 60 FPS montage · $done/$total") }
+                    },stageProgress={ label -> diagnostics?.stage(label) }) { done,total ->
+                        progress("Rendering native 60 FPS montage · $done/$total")
+                        diagnostics?.work(done,total,"output frames")
+                    }
                 val report=org.json.JSONObject().apply {
                     put("schema","ghost.v1.device-report/1");put("sourceSha256",source.contentSha256)
                     put("build",com.vyomyn.ai.BuildConfig.DIAGNOSTIC_BUILD_SHA)

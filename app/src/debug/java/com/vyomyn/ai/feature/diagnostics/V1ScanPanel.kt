@@ -16,7 +16,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import com.vyomyn.ai.app.di.AppContainer
 import com.vyomyn.ai.domain.model.MediaAssetKind
 import com.vyomyn.ai.domain.model.MediaAssetRef
 import com.vyomyn.ai.feature.autostudio.RegionPreview
@@ -32,10 +31,19 @@ import kotlinx.serialization.json.Json
 import kotlin.math.roundToInt
 
 @Composable
-internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
+internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
     val context=LocalContext.current.applicationContext
     val scope=rememberCoroutineScope()
     val bank=remember { V1FixedHudStore(context) }
+    val journal=remember { V1DiagnosticJournal(context) }
+    val live by journal.live.collectAsState()
+    var clock by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+    LaunchedEffect(live?.state) {
+        while(live?.state=="running") {
+            clock=android.os.SystemClock.elapsedRealtime()
+            delay(1000)
+        }
+    }
     var source by remember { mutableStateOf<V1Source?>(null) }
     var pair by remember { mutableStateOf<V1CalibratedPair?>(null) }
     var counterSamples by remember { mutableStateOf<List<Pair<Long,V1CalibratedHud>>>(emptyList()) }
@@ -68,8 +76,14 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         job=scope.launch {
             onBusy(true)
             try { action() }
-            catch(e:CancellationException) { message="Canceled."; throw e }
-            catch(e:Exception) { message=e.message?:e.javaClass.simpleName }
+            catch(e:CancellationException) {
+                message=e.message?:"Canceled."
+                runCatching { journal.finish("cancelled",message) };throw e
+            }
+            catch(e:Exception) {
+                message=e.message?:e.javaClass.simpleName
+                runCatching { journal.finish("failed",e.stackTraceToString()) }
+            }
             finally { busy=false;onBusy(false) }
         }
     }
@@ -79,7 +93,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
             source=null; pair=null; counterSamples=emptyList();nameSamples=emptyList(); names=emptyMap(); truth=null; result=null; score=null; montage=null
             preview=null; loaded=-1; clearSelection()
             message="Checking local video and compatible HUD calibration…"
-            val prepared=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
+            val prepared=workspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
                 val asset=MediaAssetRef(uriString=uri.toString(),displayName="V1 scanner replay",kind=MediaAssetKind.VIDEO)
                 val ex=openSource(context,asset)
                 val formats=try { (0 until ex.trackCount).map(ex::getTrackFormat) } finally { ex.release() }
@@ -148,12 +162,14 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         }
     }
     val saveReport=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
-        val report=montage?.report
-        if(uri!=null && report!=null)run {
-            withContext(Dispatchers.IO) {
-                requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use{it.write(report.encodeToByteArray())}
-            }
-            message="Device report saved."
+        if(uri!=null)scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val report=requireNotNull(journal.latestReport()?:montage?.report) { "No diagnostic report yet" }
+                    requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use{it.write(report.encodeToByteArray())}
+                }
+                if(!busy)message="Diagnostic report saved."
+            } catch(e:Exception) { if(!busy)message=e.message?:"Report export failed" }
         }
     }
     LaunchedEffect(source,time,step) {
@@ -161,7 +177,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         loaded=-1; preview=null
         if(src!=null && step<6) {
             try {
-                val frame=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) {
+                val frame=workspace.run(V1PlanStage.NATIVE_RENDER,0,{}) {
                     MediaMetadataRetriever().use { reader ->
                         reader.setDataSource(context,Uri.parse(src.asset.uriString))
                         val scale=minOf(1.0,1920.0/src.displayWidth)
@@ -179,6 +195,37 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         Text("GHOST V1 · device acceptance",style=MaterialTheme.typography.titleMedium)
         Text("Offline · landscape 1080p+ · selected-player evidence only. Unlabelled exports are review candidates, not confirmed kills.")
         Button(onClick={picker.launch(arrayOf("video/*"))},enabled=!busy) { Text("Choose replay") }
+        if(live!=null) {
+            val snapshot=requireNotNull(live)
+            val end=if(snapshot.state=="running")maxOf(clock,snapshot.lastWorkMs) else snapshot.lastWorkMs
+            val elapsed=(end-snapshot.startedMs).coerceAtLeast(0)/1000
+            val stageSec=(snapshot.lastWorkMs-snapshot.stageStartedMs).coerceAtLeast(1)/1000.0
+            val rate=snapshot.frames/stageSec
+            Text("${snapshot.stage} · ${snapshot.state}",style=MaterialTheme.typography.titleMedium)
+            val fraction=snapshot.fraction
+            if(fraction!=null) {
+                LinearProgressIndicator(progress={fraction},modifier=Modifier.fillMaxWidth())
+                Text("Stage progress: ${(fraction*100).toInt()}%")
+            } else if(snapshot.state=="running") LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text("Elapsed ${elapsed/60}m ${elapsed%60}s · Last activity ${((end-snapshot.lastWorkMs).coerceAtLeast(0)/1000)}s ago")
+            if(snapshot.frames>0) {
+                Text("Decoded ${snapshot.frames} frames · ${"%.1f".format(java.util.Locale.ROOT,rate)} FPS")
+                Text("Name matched ${snapshot.owned} · Accepted reads ${snapshot.accepted} · Latest raw count ${snapshot.rawCount?:"—"}")
+                Text("Latest accepted margin ${snapshot.lastMargin?.let { "%.2f".format(java.util.Locale.ROOT,it) }?:"—"}")
+                Text(snapshot.reads.entries.joinToString(" · ") { "${it.key}: ${it.value}" })
+            }
+            if(snapshot.unit=="output frames" || snapshot.unit=="motion frames") Text("${snapshot.unit}: ${snapshot.done} / ${snapshot.total}")
+            if(snapshot.unit=="source µs") Text("Source position ${snapshot.done/1_000_000}s / ${(snapshot.total?:0)/1_000_000}s")
+            if(snapshot.state=="running" && fraction!=null && fraction>.02f && fraction<1f) {
+                val remaining=(stageSec*(1.0/fraction-1)).toLong().coerceAtLeast(0)
+                Text("Estimated remaining in this stage: ${remaining/60}m ${remaining%60}s")
+            }
+            Text("Candidate transitions ${snapshot.candidates} · RAM PSS ${snapshot.pssKb/1024} MB · Thermal status ${snapshot.thermalStatus?:"unavailable"}")
+            if(snapshot.state=="running" && end-snapshot.lastWorkMs>15000)
+                Text("No measured work update for 15+ seconds. This stage may be slow; export a diagnostic snapshot before cancelling.",color=MaterialTheme.colorScheme.error)
+        } else if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if(live!=null || journal.hasReport()) OutlinedButton(onClick={saveReport.launch("GHOST-V1-diagnostic.json")}) { Text("Save diagnostic report") }
+        if(busy) TextButton(onClick={job?.cancel()}) { Text("Cancel") }
         val src=source
         if(src!=null) {
             Text("${src.displayWidth} × ${src.displayHeight} · ${src.contentSha256.take(12)}")
@@ -223,7 +270,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                         if(step<3) {
                             require(V1CalibrationRules.newMoment(counterSamples.map { it.first },time)) { "Choose a different moment at least one second away." }
                             message="Automatically aligning the counter and checking nearby frames…"
-                            val calibrated=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
+                            val calibrated=workspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
                                 V1NativeHudScanner(context,work.checkpoint).calibrate(src,region,time,
                                     expectedCount.toIntOrNull(),fixedRegion=counterSamples.firstOrNull()?.second?.counter)
                             }
@@ -238,7 +285,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                         } else {
                             require(V1CalibrationRules.newMoment(nameSamples.map { it.first },time)) { "Choose a different moment at least one second away." }
                             message="Finding the full player name and checking nearby native frames…"
-                            val aligned=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
+                            val aligned=workspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
                                 V1NativeHudScanner(context,work.checkpoint).calibrateName(src,requireNotNull(pair),nameSlot,region,time,nameSamples.firstOrNull()?.second?.region)
                             }
                             selection=aligned.region
@@ -248,6 +295,35 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     }
                 }) { Text(if(step<3) "Find counter automatically" else "Find player name automatically") }
             } else {
+                var inspect by remember { mutableStateOf(false) }
+                TextButton(enabled=!busy,onClick={inspect=!inspect}) { Text(if(inspect)"Hide calibration samples" else "Inspect calibration samples") }
+                if(inspect) {
+                    val activePair=pair
+                    if(activePair!=null) {
+                        Text("Saved counter samples",style=MaterialTheme.typography.titleSmall)
+                        activePair.p1.strips().forEachIndexed { index,strip ->
+                            val image=remember(activePair,index) {
+                                val rgb=V1DualHudProbe.field(strip,390)
+                                Bitmap.createBitmap(IntArray(100*43) { i ->
+                                    (255 shl 24) or ((rgb[i*3].toInt() and 255) shl 16) or
+                                    ((rgb[i*3+1].toInt() and 255) shl 8) or (rgb[i*3+2].toInt() and 255)
+                                },100,43,Bitmap.Config.ARGB_8888).asImageBitmap()
+                            }
+                            Image(image,contentDescription="Counter sample ${index+1}",modifier=Modifier.fillMaxWidth().height(48.dp))
+                        }
+                    }
+                    Text("Saved player-name samples",style=MaterialTheme.typography.titleSmall)
+                    val currentNames=names[V1HudPlacement.P1]?.templates.orEmpty()
+                    currentNames.forEachIndexed { index,rgb ->
+                        val image=remember(currentNames,index) {
+                            Bitmap.createBitmap(IntArray(PovGuard.W*PovGuard.H) { i ->
+                                (255 shl 24) or ((rgb[i*3].toInt() and 255) shl 16) or
+                                ((rgb[i*3+1].toInt() and 255) shl 8) or (rgb[i*3+2].toInt() and 255)
+                            },PovGuard.W,PovGuard.H,Bitmap.Config.ARGB_8888).asImageBitmap()
+                        }
+                        Image(image,contentDescription="Name sample ${index+1}",modifier=Modifier.fillMaxWidth().height(48.dp))
+                    }
+                }
                 Text("Match mode")
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                     V1MatchMode.entries.forEach { m ->
@@ -258,8 +334,12 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                 if(truth!=null)TextButton(enabled=!busy,onClick={truth=null;score=null;montage=null}){Text("Clear labels")}
                 Button(enabled=!busy,onClick={run {
                     result=null;score=null;message="Scanning native frames and checking selected-player coverage…"
-                    val scanned=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
-                        V1NativeHudScanner(context,work.checkpoint).scan(src,requireNotNull(pair),names)
+                    withContext(Dispatchers.IO) { journal.begin(src,requireNotNull(pair),names,"scan") }
+                    val scanned=workspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
+                        val selected=requireNotNull(pair)
+                        V1NativeHudScanner(context,work.checkpoint,journal).scan(src,selected,names).also {
+                            V1CompletedScanCache(context).write(src,selected,names,it)
+                        }
                     }
                     result=scanned
                     val expected=truth
@@ -267,6 +347,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                         scanned.transitions,scanned.owned,scanned.unresolved)
                     message=if(scanned.coarse.none { it.status==V1ReadStatus.ACCEPTED }) "No verified HUD reads. Check your selections or recalibrate."
                         else "Scan complete. Evidence is review-only."
+                    withContext(Dispatchers.IO) { journal.finish("completed",message) }
                 }}) { Text("Scan and verify") }
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                     Button(enabled=!busy,onClick={chooseMusic.launch(arrayOf("audio/*"))}) { Text(if(music==null)"Choose music (optional)" else "Change music") }
@@ -274,10 +355,13 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                 }
                 Button(enabled=!busy,onClick={run {
                     montage=null
-                    val rendered=V1GameplayQualification.run(context,container.ghostV1MediaWorkspace,src,
-                        requireNotNull(pair),names,truth,music,mode){message=it}
+                    withContext(Dispatchers.IO) { journal.begin(src,requireNotNull(pair),names,"montage") }
+                    val rendered=V1GameplayQualification.run(context,workspace,src,
+                        requireNotNull(pair),names,truth,music,mode,diagnostics=journal,
+                        onScan={ result=it }){message=it}
                     montage=rendered
                     score=rendered.score
+                    withContext(Dispatchers.IO) { journal.finish("completed","Montage generated",rendered.report) }
                     message=if(rendered.score?.passes==true) "Labelled gameplay fixture passed; montage created." else "Review-only montage created. Accuracy not independently verified."
                 }}) { Text(if(truth==null)"Generate review montage" else "Verify + generate GHOST V1 montage") }
                 Text("Without labels, unresolved events are excluded and accuracy is not certified. Release stays gated.",style=MaterialTheme.typography.bodySmall)
@@ -378,9 +462,8 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         montage?.let { result ->
             Text("${result.rendered.frames} frames · ${result.rendered.musicStatus} · ${result.rendered.outcome.entry.lane}")
             Button(enabled=!busy,onClick={saveMontage.launch("GHOST-V1-gameplay.mp4")}) { Text("Save generated montage") }
-            OutlinedButton(enabled=!busy,onClick={saveReport.launch("GHOST-V1-device-report.json")}) { Text("Save device report") }
+
         }
-        if(busy) { LinearProgressIndicator(Modifier.fillMaxWidth()); TextButton(onClick={job?.cancel()}) { Text("Cancel") } }
         Text(message)
     }
 }

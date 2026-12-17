@@ -14,7 +14,7 @@ import kotlin.math.abs
  */
 internal object V1NativeMotion {
     fun collect(context:Context,source:V1Source,plan:V1EditPlan,schedule:V1FrameSchedule,
-        protected:List<LongRange>,check:()->Unit):List<V1MotionEvidence> {
+        protected:List<LongRange>,check:()->Unit,progress:(Long,Long)->Unit={_,_->}):List<V1MotionEvidence> {
         check(OpenCVLoader.initLocal()) { "Native OpenCV unavailable" }
         val w=480;val h=216
         val mask=Mat.zeros(h,w,CvType.CV_8UC1)
@@ -65,6 +65,7 @@ internal object V1NativeMotion {
                         pending=if(frames.hasNext())frames.next() else null
                     }
                     last=tail
+                    progress(tail.index+1,plan.frames)
                     val swap=prev;prev=next;next=swap
                     check()
                 }

@@ -1,0 +1,134 @@
+name: GHOST V1 Lite Diagnostics
+on:
+  push:
+    branches: [integration/ghost-v1-lite]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ghost-v1-lite-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  ghost-lite-qualification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GHOST_LITE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Reclaim runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h /
+      - name: Compile only Lite and run all shared GHOST V1 unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ghost-lite
+          start=$(date +%s)
+          ./gradlew -PghostLite=true :ghost-lite:testDebugUnitTest :ghost-lite:assembleDebug --stacktrace
+          echo "lite_host_build_seconds=$(($(date +%s)-start))" | tee build/ghost-lite/build-metrics.txt
+          test ! -d app/build/intermediates/javac
+      - name: Verify ARM64 phone APK, frozen model and isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=$(find ghost-lite/build/outputs/apk/debug -name '*arm64-v8a*debug.apk' -print -quit)
+          test -s "$apk"
+          aapt="$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt | sort -V | tail -1)"
+          signer="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)"
+          "$aapt" dump badging "$apk" | grep -F "package: name='com.aistudio.vyomynai.vymnkr.diagnostics'"
+          "$aapt" dump badging "$apk" | grep -F 'GhostLiteActivity'
+          if "$aapt" dump permissions "$apk" | grep -Fq 'android.permission.INTERNET'; then exit 1; fi
+          "$signer" verify --print-certs "$apk" | tee build/ghost-lite/signing.txt
+          python3 - "$apk" <<'PY' | tee -a build/ghost-lite/build-metrics.txt
+          import hashlib,sys,zipfile,os
+          apk=sys.argv[1]
+          with zipfile.ZipFile(apk) as z:
+              assert hashlib.sha256(z.read("assets/counternet_v03_fp32.tflite")).hexdigest()=="bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
+              entries=z.namelist()
+              libs=[n for n in entries if n.startswith("lib/") and n.lower().endswith(".so")]
+              assert libs and all(n.startswith("lib/arm64-v8a/") for n in libs), libs
+              assert not any("litertlm" in n.lower() or "onnxruntime" in n.lower() for n in libs)
+              byname={n.lower():n for n in libs}
+              for lib in ("liblitert.so","liblitert_jni.so","libopencv_java4.so"):
+                  name=byname["lib/arm64-v8a/"+lib]
+                  with z.open(name) as f: header=f.read(20)
+                  assert header[:6]==b'\x7fELF\x02\x01' and int.from_bytes(header[18:20],'little')==183, name
+              for name in entries:
+                  if name.startswith("classes") and name.endswith(".dex"):
+                      dex=z.read(name)
+                      for forbidden in (b"Lcom/vyomyn/ai/feature/prostudio/",b"Lcom/vyomyn/ai/app/di/AppContainer;",b"Lcom/vyomyn/ai/ghost/creative/GemmaDirector;"):
+                          assert forbidden not in dex, forbidden
+          size=os.path.getsize(apk)
+          baseline=275822837
+          assert size<baseline, (size,baseline)
+          print(f"lite_arm64_apk_bytes={size}")
+          print(f"baseline_full_apk_bytes={baseline}")
+          print(f"apk_reduction_pct={100*(1-size/baseline):.2f}")
+          PY
+          mkdir -p build/ghost-lite-apk
+          cp "$apk" build/ghost-lite-apk/GHOST-V1-Lite.apk
+          (cd build/ghost-lite-apk && sha256sum GHOST-V1-Lite.apk > GHOST-V1-Lite.apk.sha256)
+      - name: Install fixture tools
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Generate synthetic source and enable KVM
+        run: |
+          python3 tools/ghost_v1/device_fixture.py make app/src/androidTest/assets/ghost-parity
+          python3 tools/ghost_v1/full_resolution_fixture.py app/src/androidTest/assets/ghost-parity
+          ffmpeg -nostdin -v error -f lavfi -i color=black:s=1920x1080:r=30:d=1 -c:v libx264 -pix_fmt yuv420p -bf 0 -colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m -color_range tv -x264-params 'colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=tv' -movflags +write_colr /tmp/ghost-blank-vui.mp4
+          ffmpeg -nostdin -v error -i /tmp/ghost-blank-vui.mp4 -c copy -color_primaries smpte170m -color_trc smpte170m -colorspace smpte170m -color_range tv -movflags +write_colr app/src/androidTest/assets/ghost-parity/blank-hud.mp4
+          python3 - <<'PY'
+          from pathlib import Path
+          data=Path("app/src/androidTest/assets/ghost-parity/blank-hud.mp4").read_bytes()
+          assert bytes.fromhex("636f6c726e636c7800060006000600") in data, "Expected explicit limited-range BT.601 nclx tags"
+          PY
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          mkdir -p build/ghost-runtime
+      - name: Run native Android writer and independent host synchronization checker
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            bash tools/ghost_v1/run_native_parity.sh
+      - name: Bind phone APK to same-source emulator evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=$(find ghost-lite/build/outputs/apk/debug -name '*arm64-v8a*debug.apk' -print -quit)
+          cmp "$apk" build/ghost-lite-apk/GHOST-V1-Lite.apk
+          (cd build/ghost-lite-apk && sha256sum -c GHOST-V1-Lite.apk.sha256)
+          cp build/ghost-lite/build-metrics.txt build/ghost-lite-apk/
+          cp build/ghost-lite/signing.txt build/ghost-lite-apk/
+          printf 'Source: %s\nNative qualification: x86_64 APK built from identical shared sources. ARM64 package and model verified; physical ARM64 gameplay remains pending.\n' "$GITHUB_SHA" > build/ghost-lite-apk/qualification.txt
+      - name: Upload single ARM64 Lite APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GHOST-V1-Lite-${{ github.sha }}
+          path: build/ghost-lite-apk/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload diagnostic and qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghost-lite-evidence-${{ github.sha }}
+          path: |
+            build/ghost-lite/
+            build/ghost-runtime/
+            ghost-lite/build/test-results/
+            ghost-lite/build/reports/tests/
+            ghost-lite/build/outputs/androidTest-results/
+          if-no-files-found: warn
+          retention-days: 7

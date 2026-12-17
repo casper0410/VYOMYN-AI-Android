@@ -20,4 +20,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "VYOMYN AI"
-include(":app")
+// Lite CI does not configure or compile the full Studio module.
+if (providers.gradleProperty("ghostLite").orNull == "true") include(":ghost-lite")
+else include(":app")
