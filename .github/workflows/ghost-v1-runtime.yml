@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -51,7 +51,7 @@ jobs:
           tested=f32a2dae5660887f89be413d4cfd618a164acb98
           reuse=false
           if [[ "$GITHUB_REF" == refs/heads/integration/ghost-v1-native ]] &&
-             [[ "$(git rev-parse HEAD^)" == "$tested" ]] &&
+             git merge-base --is-ancestor "$tested" HEAD &&
              [[ "$(git diff --name-only "$tested" HEAD)" == ".github/workflows/ghost-v1-runtime.yml" ]]; then
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/49954533307" > /tmp/ghost-tested-run.json
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/49954533307/jobs" > /tmp/ghost-tested-jobs.json
@@ -81,18 +81,24 @@ jobs:
           import hashlib,sys,zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:
               assert hashlib.sha256(z.read("assets/counternet_v03_fp32.tflite")).hexdigest()=="bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
-              assert "lib/arm64-v8a/libopencv_java4.so" in z.namelist()
-              # Exact filenames observed in the tested APK's ARM64 listing
-              # from run 49954533307, not inferred from the Java API name.
-              arm64={n.lower():n for n in z.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")}
-              print("ARM64 native libraries:",sorted(arm64))
-              required=("liblitert.so","liblitert_jni.so","libopencv_java4.so")
-              for libname in required:
-                  name="lib/arm64-v8a/"+libname
-                  assert name in arm64, f"Missing {name}"
-                  with z.open(name) as lib:
+              arm64={}
+              for info in z.infolist():
+                  name=info.filename
+                  if name.startswith('lib/arm64-v8a/') and name.lower().endswith('.so'):
+                      key=name.lower()
+                      if key in arm64:
+                          raise ValueError(f'Ambiguous native library: {name!r}')
+                      arm64[key]=info
+              print('ARM64 native libraries:',sorted(info.filename for info in arm64.values()))
+              for libname in ('liblitert.so','liblitert_jni.so','libopencv_java4.so'):
+                  name='lib/arm64-v8a/'+libname
+                  if name not in arm64:
+                      raise ValueError(f'Missing {name}')
+                  info=arm64[name]
+                  with z.open(info) as lib:
                       header=lib.read(20)
-                  assert header[:6]==b"\x7fELF\x02\x01" and int.from_bytes(header[18:20],"little")==183, name
+                  if header[:6]!=b'\x7fELF\x02\x01' or int.from_bytes(header[18:20],'little')!=183:
+                      raise ValueError(f'Not ARM64 ELF: {info.filename!r}, header={header.hex()}')
           PY
           mkdir -p build/ghost-device-apk
           cp "$apk" build/ghost-device-apk/GHOST-V1-device-test.apk
