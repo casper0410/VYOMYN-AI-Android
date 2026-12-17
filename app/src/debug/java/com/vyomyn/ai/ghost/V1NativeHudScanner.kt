@@ -34,10 +34,11 @@ internal data class V1CalibratedHud(val layout: V1HudLayout, val counter: HudReg
 internal data class V1CalibratedPair(val version: Int=1,
     val p1: V1CalibratedHud, val p2: V1CalibratedHud,
     val nameP1: HudRegion?=null, val nameP2: HudRegion?=null,
-    val singlePlacement:Boolean=false) {
+    val singlePlacement:Boolean=false,
+    val singleSlot:V1HudPlacement=V1HudPlacement.P1) {
     fun nameRegion(slot:V1HudPlacement)=if(slot==V1HudPlacement.P1) nameP1 else nameP2
     init { require(version==1 && p1.layout.compatible(p2.layout) && (singlePlacement || p1.counter!=p2.counter)) }
-    fun placements()=if(singlePlacement) mapOf(V1HudPlacement.P1 to p1)
+    fun placements()=if(singlePlacement) mapOf(singleSlot to if(singleSlot==V1HudPlacement.P1)p1 else p2)
         else mapOf(V1HudPlacement.P1 to p1,V1HudPlacement.P2 to p2)
     fun validate(): V1DualHudProbe {
         val banks=placements().mapValues { (_,slot) -> slot.region(); slot.strips() }

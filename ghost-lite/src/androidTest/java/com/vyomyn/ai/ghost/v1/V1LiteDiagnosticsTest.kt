@@ -21,6 +21,28 @@ class V1LiteDiagnosticsTest {
             scenario.onActivity { assertFalse(it.isFinishing) }
         }
     }
+    @Test fun explicitPlacementsStayIsolatedAndScaleOnlyAtSameAspect() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val p1=V1FixedHudStore(context,V1HudPlacement.P1)
+        val p2=V1FixedHudStore(context,V1HudPlacement.P2)
+        // Fresh emulator app; no implicit legacy assignment.
+        val layout=V1HudLayout(1920,1080)
+        assertNull(p1.selected(layout).counter)
+        assertNull(p2.selected(layout).counter)
+        val nameRegion=HudRegion(.3,.2,.45,.24)
+        // A data-only identity template with nonzero blue-channel contrast.
+        val rgb=ByteArray(PovGuard.W*PovGuard.H*3) { i ->
+            if(i%3==2 && (i/3)%PovGuard.W in 20..140 && (i/3/PovGuard.W)%4==0) 255.toByte() else 0
+        }
+        val refs=List(3){java.util.Base64.getEncoder().encodeToString(rgb)}
+        val name=V1NameProfile(layout=layout,region=nameRegion,references=refs,times=listOf(0L,2_000_000L,4_000_000L))
+        p1.add(name)
+        assertEquals(name.id,p1.selected(V1HudLayout(3840,2160)).name?.id)
+        assertNull(p2.selected(layout).name)
+        assertNull(p1.selected(V1HudLayout(2400,1080)).name)
+        val hud=V1CalibratedHud(layout,HudRegion(.88,.9,.935,.9399),emptyList())
+        assertEquals(setOf(V1HudPlacement.P2),V1CalibratedPair(p1=hud,p2=hud,singlePlacement=true,singleSlot=V1HudPlacement.P2).placements().keys)
+    }
     @Test fun failedRunPreservesActualReadAndProgressEvidence() {
         val context=InstrumentationRegistry.getInstrumentation().targetContext
         val journal=V1DiagnosticJournal(context)

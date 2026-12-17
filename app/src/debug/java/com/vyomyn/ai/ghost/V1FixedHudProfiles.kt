@@ -16,7 +16,7 @@ import kotlinx.serialization.json.Json
 internal data class V1CounterProfile(val id:String=UUID.randomUUID().toString(),
     val hud:V1CalibratedHud,val counts:List<Int>,val times:List<Long>) {
     init { require(V1CalibrationRules.complete(times,counts) && hud.references.size==3) }
-    fun pair()=V1CalibratedPair(p1=hud,p2=hud,singlePlacement=true)
+    fun pair(slot:V1HudPlacement=V1HudPlacement.P1)=V1CalibratedPair(p1=hud,p2=hud,singlePlacement=true,singleSlot=slot)
 }
 
 @Serializable
@@ -33,8 +33,22 @@ internal data class V1NameProfile(val id:String=UUID.randomUUID().toString(),
 internal data class V1FixedProfiles(val counters:List<V1CounterProfile> = emptyList(),
     val names:List<V1NameProfile> = emptyList())
 
-internal class V1FixedHudStore(context:Context) {
-    private val file=AtomicFile(File(context.filesDir,"ghost-v1-fixed-profiles-v2.json"))
+/** Old unassigned profiles remain untouched. Explicit placement banks never fall
+ * back to one another or to the old automatically matched bank. */
+internal class V1FixedHudStore(context:Context,private val slot:V1HudPlacement?=null) {
+    private val file=AtomicFile(File(context.filesDir,if(slot==null)"ghost-v1-fixed-profiles-v2.json"
+        else "ghost-v1-fixed-${slot.name.lowercase(java.util.Locale.ROOT)}-v3.json"))
+    fun selected(layout:V1HudLayout):V1ProfileMatch {
+        val selectedSlot=requireNotNull(slot) { "Select Immersive mode first" }
+        val saved=read()
+        val counter=saved.counters.lastOrNull { it.hud.layout.compatible(layout) }?.let {
+            runCatching { it.pair(selectedSlot).validate();it }.getOrNull()
+        }
+        val name=saved.names.lastOrNull { it.layout.compatible(layout) }?.let {
+            runCatching { V1NameConsensus(it.templates());it }.getOrNull()
+        }
+        return V1ProfileMatch(counter,name)
+    }
     @Synchronized fun read():V1FixedProfiles {
         if(!file.baseFile.exists() && !File(file.baseFile.path+".bak").exists()) return V1FixedProfiles()
         val bytes=file.openRead().use { it.readNBytes(32_000_001) }
@@ -49,8 +63,9 @@ internal class V1FixedHudStore(context:Context) {
         catch(t:Throwable) { file.failWrite(stream);throw t }
     }
     @Synchronized fun add(counter:V1CounterProfile) {
-        counter.pair().validate()
+        counter.pair(slot?:V1HudPlacement.P1).validate()
         val old=read()
+        // Keep a history but resolve only the latest confirmed compatible geometry.
         save(old.copy(counters=old.counters+counter))
     }
     @Synchronized fun add(name:V1NameProfile) {

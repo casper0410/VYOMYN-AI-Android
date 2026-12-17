@@ -13,3 +13,7 @@ Diagnostics:
 - Calibration crop inspection, full completed scan evidence and bounded recent reads on failure. Local reports are saved atomically and can be exported before or after a processing failure.
 - A completed scan is persisted and bound to the exact source hash, dimensions, build, counter profile and name templates. A changed or corrupted cache is ignored. Retry export without rescanning the same validated input; rendering intermediates are not resumed.
 - No new kill authority, no kill-to-beat, no broad automatic HUD discovery.
+
+## Explicit Immersive workflow
+
+Auto Edit → HP / Control / SnD → Immersive ON or OFF → choose gameplay → generate. The selected setting alone determines the saved fixed-coordinate bank. A new setting/aspect ratio requires its own three counter and three name confirmations. Old unassigned calibration remains on disk; no automatic cross-placement inference or silent migration. Same-aspect 4K can reuse normalized geometry, but actual 4K recordings and accuracy must still be verified. Match mode and placement are included in the diagnostic report. Thermal protection remains enabled.

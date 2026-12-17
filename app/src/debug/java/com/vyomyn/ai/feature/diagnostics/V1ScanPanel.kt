@@ -34,7 +34,9 @@ import kotlin.math.roundToInt
 internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
     val context=LocalContext.current.applicationContext
     val scope=rememberCoroutineScope()
-    val bank=remember { V1FixedHudStore(context) }
+    var immersive by remember { mutableStateOf<Boolean?>(null) }
+    val selectedSlot=if(immersive==true)V1HudPlacement.P1 else V1HudPlacement.P2
+    val bank=remember(selectedSlot) { V1FixedHudStore(context,selectedSlot) }
     val journal=remember { V1DiagnosticJournal(context) }
     val live by journal.live.collectAsState()
     var clock by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
@@ -64,7 +66,8 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
     var job by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf("Choose a local replay to begin.") }
     var truth by remember { mutableStateOf<V1ScanTruth?>(null) }
-    var mode by remember { mutableStateOf(V1MatchMode.HP) }
+    var chosenMode by remember { mutableStateOf<V1MatchMode?>(null) }
+    val mode=chosenMode?:V1MatchMode.HP
     var result by remember { mutableStateOf<V1NativeCounterResult?>(null) }
     var score by remember { mutableStateOf<V1ScanScore?>(null) }
     var music by remember { mutableStateOf<Uri?>(null) }
@@ -92,7 +95,9 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
         if(uri!=null) run {
             source=null; pair=null; counterSamples=emptyList();nameSamples=emptyList(); names=emptyMap(); truth=null; result=null; score=null; montage=null
             preview=null; loaded=-1; clearSelection()
-            message="Checking local video and compatible HUD calibration…"
+            require(immersive!=null && chosenMode!=null) { "Select match mode and Immersive ON/OFF before choosing a replay." }
+            val slot=selectedSlot
+            message="Loading the selected Immersive profile…"
             val prepared=workspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
                 val asset=MediaAssetRef(uriString=uri.toString(),displayName="V1 scanner replay",kind=MediaAssetKind.VIDEO)
                 val ex=openSource(context,asset)
@@ -111,17 +116,17 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                     while(true) { work.checkpoint(); val n=input.read(buf); if(n<0) break; digest.update(buf,0,n) }
                 }
                 val src=V1Source(asset.copy(durationUs=duration,hasAudio=hasAudio),digest.digest().hex(),layout.width,layout.height)
-                src to V1NativeHudScanner(context,work.checkpoint).matchProfiles(src,bank.read())
+                src to bank.selected(layout)
             }
             source=prepared.first
-            pair=prepared.second.counter?.pair()
-            names=prepared.second.name?.let { mapOf(V1HudPlacement.P1 to it.selection()) } ?: emptyMap()
+            pair=prepared.second.counter?.pair(slot)
+            names=prepared.second.name?.let { mapOf(slot to it.selection()) } ?: emptyMap()
             step=if(pair==null) 0 else if(names.isEmpty()) 3 else 6
             time=0; scrub=0f; scrubbing=false
             message=when(step) {
-                0 -> "Select three different visible kill counts. Saved name calibration is reused if matched."
-                3 -> "Counter calibration matched. Select your player name in three different moments."
-                else -> "Saved counter and player name matched. Ready to generate."
+                0 -> "First use of this Immersive setting or aspect ratio: confirm three distinct kill counts."
+                3 -> "Counter profile loaded. Confirm your player name at three different moments."
+                else -> "Selected Immersive profile loaded. Ready to generate."
             }
         }
     }
@@ -133,11 +138,11 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                 require(bytes.size<=2_000_000)
                 Json.decodeFromString<V1ScanTruth>(bytes.decodeToString()).also {
                     require(it.sourceSha256==src.contentSha256) { "Labels belong to another recording." }
+                    require(it.mode==mode.name) { "Labels do not match the selected match mode." }
                     // Validate format and tolerance now, before any predictions.
                     V1ScanAccuracy.evaluate(it,src.contentSha256,src.asset.durationUs,emptyList(),emptyList(),emptyList())
                 }
             }
-            mode=V1MatchMode.valueOf(requireNotNull(truth).mode)
             score=null; result=null; montage=null
             message="Independent labels loaded. Tolerance: ${truth!!.toleranceUs} µs."
         }
@@ -192,9 +197,36 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
         }
     }
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
-        Text("GHOST V1 · device acceptance",style=MaterialTheme.typography.titleMedium)
-        Text("Offline · landscape 1080p+ · selected-player evidence only. Unlabelled exports are review candidates, not confirmed kills.")
-        Button(onClick={picker.launch(arrayOf("video/*"))},enabled=!busy) { Text("Choose replay") }
+        Text("Auto Edit",style=MaterialTheme.typography.titleMedium)
+        Text("Select match mode")
+        Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+            V1MatchMode.entries.forEach { m ->
+                val label=when(m) { V1MatchMode.HP->"HP"; V1MatchMode.SND->"SnD"; else->"Control" }
+                FilterChip(selected=chosenMode==m,onClick={
+                    chosenMode=m;truth=null;score=null;montage=null
+                },enabled=!busy,label={Text(label)})
+            }
+        }
+        Text("Immersive mode")
+        Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+            listOf(true,false).forEach { option ->
+                FilterChip(selected=immersive==option,onClick={
+                    if(immersive!=option) {
+                        immersive=option;source=null;pair=null;names=emptyMap()
+                        counterSamples=emptyList();nameSamples=emptyList()
+                        truth=null;result=null;score=null;montage=null
+                        step=0;preview=null;loaded=-1;clearSelection()
+                        message="Immersive ${if(option)"ON" else "OFF"} selected. Choose gameplay."
+                    }
+                },enabled=!busy,label={Text(if(option)"ON" else "OFF")})
+            }
+        }
+        Text("Offline · landscape 1080p+ · selected-player evidence only")
+        Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+            Button(enabled=!busy,onClick={chooseMusic.launch(arrayOf("audio/*"))}) { Text(if(music==null)"Choose music (optional)" else "Change music") }
+            if(music!=null)TextButton(enabled=!busy,onClick={music=null}){Text("Clear")}
+        }
+        Button(onClick={picker.launch(arrayOf("video/*"))},enabled=!busy && immersive!=null && chosenMode!=null) { Text("Choose gameplay") }
         if(live!=null) {
             val snapshot=requireNotNull(live)
             val end=if(snapshot.state=="running")maxOf(clock,snapshot.lastWorkMs) else snapshot.lastWorkMs
@@ -225,7 +257,7 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                 Text("No measured work update for 15+ seconds. This stage may be slow; export a diagnostic snapshot before cancelling.",color=MaterialTheme.colorScheme.error)
         } else if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if(live!=null || journal.hasReport()) OutlinedButton(onClick={saveReport.launch("GHOST-V1-diagnostic.json")}) { Text("Save diagnostic report") }
-        if(busy) TextButton(onClick={job?.cancel()}) { Text("Cancel") }
+        if(busy) TextButton(onClick={job?.cancel(CancellationException("Cancelled by user"))}) { Text("Cancel") }
         val src=source
         if(src!=null) {
             Text("${src.displayWidth} × ${src.displayHeight} · ${src.contentSha256.take(12)}")
@@ -234,8 +266,8 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                 Text(title,style=MaterialTheme.typography.titleSmall)
                 Text(if(step<3) "Choose a different kill count at a different moment. Tap the number; GHOST aligns the crop."
                     else "Choose a different moment showing your full player name. Tap the name or use the suggested region.")
-                val nameSlot=V1HudPlacement.P1
-                val nameCounter=if(step>=3) pair?.p1?.counter else null
+                val nameSlot=selectedSlot
+                val nameCounter=if(step>=3) pair?.placements()?.get(nameSlot)?.counter else null
                 val layout=V1HudLayout(src.displayWidth,src.displayHeight)
                 val suggested=if(step<3) counterSamples.firstOrNull()?.second?.counter
                     else nameSamples.firstOrNull()?.second?.region ?: nameCounter?.let { V1NameAlignment.zone(layout,it) }
@@ -301,7 +333,7 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                     val activePair=pair
                     if(activePair!=null) {
                         Text("Saved counter samples",style=MaterialTheme.typography.titleSmall)
-                        activePair.p1.strips().forEachIndexed { index,strip ->
+                        activePair.placements().getValue(selectedSlot).strips().forEachIndexed { index,strip ->
                             val image=remember(activePair,index) {
                                 val rgb=V1DualHudProbe.field(strip,390)
                                 Bitmap.createBitmap(IntArray(100*43) { i ->
@@ -313,7 +345,7 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                         }
                     }
                     Text("Saved player-name samples",style=MaterialTheme.typography.titleSmall)
-                    val currentNames=names[V1HudPlacement.P1]?.templates.orEmpty()
+                    val currentNames=names[selectedSlot]?.templates.orEmpty()
                     currentNames.forEachIndexed { index,rgb ->
                         val image=remember(currentNames,index) {
                             Bitmap.createBitmap(IntArray(PovGuard.W*PovGuard.H) { i ->
@@ -324,17 +356,11 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                         Image(image,contentDescription="Name sample ${index+1}",modifier=Modifier.fillMaxWidth().height(48.dp))
                     }
                 }
-                Text("Match mode")
-                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                    V1MatchMode.entries.forEach { m ->
-                        FilterChip(selected=mode==m,onClick={mode=m;montage=null},enabled=!busy && truth==null,label={Text(m.name)})
-                    }
-                }
                 Button(enabled=!busy,onClick={labels.launch(arrayOf("application/json","text/plain","application/octet-stream"))}) { Text(if(truth==null) "Select independent labels (optional)" else "Change independent labels") }
                 if(truth!=null)TextButton(enabled=!busy,onClick={truth=null;score=null;montage=null}){Text("Clear labels")}
                 Button(enabled=!busy,onClick={run {
                     result=null;score=null;message="Scanning native frames and checking selected-player coverage…"
-                    withContext(Dispatchers.IO) { journal.begin(src,requireNotNull(pair),names,"scan") }
+                    withContext(Dispatchers.IO) { journal.begin(src,requireNotNull(pair),names,"scan",mode) }
                     val scanned=workspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
                         val selected=requireNotNull(pair)
                         V1NativeHudScanner(context,work.checkpoint,journal).scan(src,selected,names).also {
@@ -349,13 +375,9 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                         else "Scan complete. Evidence is review-only."
                     withContext(Dispatchers.IO) { journal.finish("completed",message) }
                 }}) { Text("Scan and verify") }
-                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                    Button(enabled=!busy,onClick={chooseMusic.launch(arrayOf("audio/*"))}) { Text(if(music==null)"Choose music (optional)" else "Change music") }
-                    if(music!=null)TextButton(enabled=!busy,onClick={music=null}){Text("Clear")}
-                }
                 Button(enabled=!busy,onClick={run {
                     montage=null
-                    withContext(Dispatchers.IO) { journal.begin(src,requireNotNull(pair),names,"montage") }
+                    withContext(Dispatchers.IO) { journal.begin(src,requireNotNull(pair),names,"montage",mode) }
                     val rendered=V1GameplayQualification.run(context,workspace,src,
                         requireNotNull(pair),names,truth,music,mode,diagnostics=journal,
                         onScan={ result=it }){message=it}
@@ -370,11 +392,11 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                 TextButton(enabled=!busy,onClick={
                     pair=null;counterSamples=emptyList();result=null;score=null;montage=null;step=0;clearSelection()
                     message="Calibrate the new counter position. Existing saved profiles are preserved."
-                }) { Text("Calibrate a different counter") }
+                }) { Text("Recalibrate selected counter") }
                 TextButton(enabled=!busy,onClick={
                     names=emptyMap();nameSamples=emptyList();result=null;score=null;montage=null;step=3;clearSelection()
                     message="Calibrate the new player name. Existing saved profiles are preserved."
-                }) { Text("Calibrate a different player name") }
+                }) { Text("Recalibrate selected player name") }
             }
         }
         pendingName?.let { calibrated ->
@@ -405,7 +427,7 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                             references=updated.map { java.util.Base64.getEncoder().encodeToString(requireNotNull(it.second.confirmedRgb)) },
                             times=updated.map { it.first })
                         withContext(Dispatchers.IO) { bank.add(profile) }
-                        names=mapOf(V1HudPlacement.P1 to profile.selection())
+                        names=mapOf(selectedSlot to profile.selection())
                     }
                     nameSamples=updated;step++;clearSelection()
                     message=if(step==6) "Calibration saved. Ready to generate a review montage." else "Name sample saved. Choose a different gameplay moment."
@@ -441,7 +463,7 @@ internal fun V1ScanPanel(workspace: V1MediaWorkspace,onBusy:(Boolean)->Unit) {
                         val profile=V1CounterProfile(hud=hud,counts=updated.map { requireNotNull(it.second.detectedCount) },
                             times=updated.map { it.first })
                         withContext(Dispatchers.IO) { bank.add(profile) }
-                        pair=profile.pair()
+                        pair=profile.pair(selectedSlot)
                     }
                     counterSamples=updated;step++;if(step==3 && names.isNotEmpty()) step=6
                     clearSelection()

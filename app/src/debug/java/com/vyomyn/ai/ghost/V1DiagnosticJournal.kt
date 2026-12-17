@@ -38,15 +38,16 @@ internal class V1DiagnosticJournal(context:Context) {
     private var lastPublish=0L
     private fun now()=SystemClock.elapsedRealtime()
     val active:Boolean get()=state.value?.state=="running"
-    @Synchronized fun begin(source:V1Source,pair:V1CalibratedPair,names:Map<V1HudPlacement,V1PovSelection>,operation:String) {
+    @Synchronized fun begin(source:V1Source,pair:V1CalibratedPair,names:Map<V1HudPlacement,V1PovSelection>,operation:String,mode:V1MatchMode?=null) {
         val stamp=now()
         file=File(dir,"${System.currentTimeMillis()}-${UUID.randomUUID()}.report.json")
         metadata=JSONObject().put("schema","ghost.v1.diagnostic/2").put("build",BuildConfig.DIAGNOSTIC_BUILD_SHA)
             .put("device",Build.MODEL).put("sdk",Build.VERSION.SDK_INT).put("operation",operation)
             .put("sourceSha256",source.contentSha256).put("width",source.displayWidth).put("height",source.displayHeight)
-            .put("durationUs",source.asset.durationUs)
-            .put("counterRegions",JSONArray().apply { pair.placements().forEach { (_,hud) ->
-                put(region(hud.counter).put("samples",hud.references.size))
+            .put("durationUs",source.asset.durationUs).put("matchMode",mode?.name?:JSONObject.NULL)
+            .put("immersive",if(pair.singlePlacement)pair.singleSlot==V1HudPlacement.P1 else JSONObject.NULL)
+            .put("counterRegions",JSONArray().apply { pair.placements().forEach { (slot,hud) ->
+                put(region(hud.counter).put("placement",slot.name).put("samples",hud.references.size))
             } })
             .put("nameRegions",JSONArray().apply { names.values.forEach { name ->
                 put(region(name.region).put("samples",name.templates.size.coerceAtLeast(1)))

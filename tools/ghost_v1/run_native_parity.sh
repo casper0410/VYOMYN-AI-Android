@@ -25,7 +25,7 @@ adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1NativeMediaParityTe
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/instrumentation.txt"
 if [[ "${GHOST_LITE:-0}" == 1 ]]; then
   adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1LiteDiagnosticsTest "$runner" | tr -d '\r' | tee "$out/lite-diagnostic-test.txt"
-  grep -Eq '^OK \(2 tests\)[[:space:]]*$' "$out/lite-diagnostic-test.txt"
+  grep -Eq '^OK \(3 tests\)[[:space:]]*$' "$out/lite-diagnostic-test.txt"
 fi
 # Preserve all synthetic stages and verify every transfer before host analysis.
 for name in source.mp4 game.f32 mixed.f32 audio.m4a video.mp4 result.mp4 graded.mp4 faded.mp4 paired-blur.mp4 ratio.csv ratio-{1..10}.mp4 combined-qualified.mp4 combined-evidence.csv; do
