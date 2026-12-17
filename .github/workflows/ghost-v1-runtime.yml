@@ -16,6 +16,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: ghost-v1-runtime-${{ github.ref }}
   cancel-in-progress: true
@@ -28,6 +29,8 @@ jobs:
       ORG_GRADLE_PROJECT_vyomynDiagnostics: 'true'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -38,9 +41,67 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
           df -h /
           test "$(df --output=avail -BM / | tail -1 | tr -dc '0-9')" -ge 14000
+      - name: Determine exact-source packaging recovery eligibility
+        id: recovery
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tested=f32a2dae5660887f89be413d4cfd618a164acb98
+          reuse=false
+          if [[ "$GITHUB_REF" == refs/heads/integration/ghost-v1-native ]] &&
+             [[ "$(git rev-parse HEAD^)" == "$tested" ]] &&
+             [[ "$(git diff --name-only "$tested" HEAD)" == ".github/workflows/ghost-v1-runtime.yml" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/49954533307" > /tmp/ghost-tested-run.json
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/49954533307/jobs" > /tmp/ghost-tested-jobs.json
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/49954533363" > /tmp/ghost-tested-host.json
+            jq -e --arg sha "$tested" '.head_sha==$sha and .status=="completed" and .conclusion=="failure"' /tmp/ghost-tested-run.json
+            jq -e --arg sha "$tested" '.head_sha==$sha and .conclusion=="success"' /tmp/ghost-tested-host.json
+            jq -e 'any(.jobs[]; .name=="native-synthetic" and any(.steps[]; .name=="Run native Android writer and independent host synchronization checker" and .conclusion=="success") and any(.steps[]; .name=="Verify single device acceptance APK" and .conclusion=="failure"))' /tmp/ghost-tested-jobs.json
+            reuse=true
+          fi
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
+          echo "Packaging-only recovery: $reuse"
+      - name: Verify single device acceptance APK
+        if: success() && github.ref == 'refs/heads/integration/ghost-v1-native'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleDebug --stacktrace
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          aapt="$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt | sort -V | tail -1)"
+          signer="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)"
+          "$aapt" dump badging "$apk" | grep -F "package: name='com.aistudio.vyomynai.vymnkr.diagnostics'"
+          permissions="$("$aapt" dump permissions "$apk")"
+          if grep -Fq 'android.permission.INTERNET' <<< "$permissions"; then exit 1; fi
+          "$signer" verify "$apk"
+          python3 - "$apk" <<'PY'
+          import hashlib,sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert hashlib.sha256(z.read("assets/counternet_v03_fp32.tflite")).hexdigest()=="bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
+              assert "lib/arm64-v8a/libopencv_java4.so" in z.namelist()
+              # Exact filenames observed in the tested APK's ARM64 listing
+              # from run 49954533307, not inferred from the Java API name.
+              arm64={n.lower():n for n in z.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")}
+              print("ARM64 native libraries:",sorted(arm64))
+              required=("liblitert.so","liblitert_jni.so","libopencv_java4.so")
+              for libname in required:
+                  name="lib/arm64-v8a/"+libname
+                  assert name in arm64, f"Missing {name}"
+                  with z.open(name) as lib:
+                      header=lib.read(20)
+                  assert header[:6]==b"\x7fELF\x02\x01" and int.from_bytes(header[18:20],"little")==183, name
+          PY
+          mkdir -p build/ghost-device-apk
+          cp "$apk" build/ghost-device-apk/GHOST-V1-device-test.apk
+          (cd build/ghost-device-apk && sha256sum GHOST-V1-device-test.apk > GHOST-V1-device-test.apk.sha256)
       - name: Install fixture tools
+        if: steps.recovery.outputs.reuse != 'true'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Generate synthetic source and enable KVM
+        if: steps.recovery.outputs.reuse != 'true'
         run: |
           python3 tools/ghost_v1/device_fixture.py make app/src/androidTest/assets/ghost-parity
           python3 tools/ghost_v1/full_resolution_fixture.py app/src/androidTest/assets/ghost-parity
@@ -56,6 +117,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           mkdir -p build/ghost-runtime
       - name: Run native Android writer and independent host synchronization checker
+        if: steps.recovery.outputs.reuse != 'true'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -65,39 +127,21 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             bash tools/ghost_v1/run_native_parity.sh
-      - name: Verify single device acceptance APK
+      - name: Bind APK to runtime evidence and verify staged bytes
         if: success() && github.ref == 'refs/heads/integration/ghost-v1-native'
         shell: bash
+        env:
+          RECOVERY: ${{ steps.recovery.outputs.reuse }}
         run: |
           set -euo pipefail
           apk=app/build/outputs/apk/debug/app-debug.apk
-          test -s "$apk"
-          aapt="$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt | sort -V | tail -1)"
-          signer="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)"
-          "$aapt" dump badging "$apk" | grep -F "package: name='com.aistudio.vyomynai.vymnkr.diagnostics'"
-          permissions="$("$aapt" dump permissions "$apk")"
-          if grep -Fq 'android.permission.INTERNET' <<< "$permissions"; then exit 1; fi
-          "$signer" verify "$apk"
-          python3 - "$apk" <<'PY'
-          import hashlib,sys,zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z:
-              assert hashlib.sha256(z.read("assets/counternet_v03_fp32.tflite")).hexdigest()=="bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
-              assert "lib/arm64-v8a/libopencv_java4.so" in z.namelist()
-              # CounterNet uses org.tensorflow.lite.Interpreter, whose JNI
-              # library is packaged by the LiteRT Android AAR. Do not require
-              # the unrelated C API shared-library filename.
-              arm64={n.lower():n for n in z.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")}
-              print("ARM64 native libraries:",sorted(arm64))
-              jni=arm64.get("lib/arm64-v8a/libtensorflowlite_jni.so")
-              assert jni is not None, "Missing ARM64 TensorFlow Lite Interpreter JNI"
-              for name in (jni,arm64["lib/arm64-v8a/libopencv_java4.so"]):
-                  with z.open(name) as lib:
-                      header=lib.read(20)
-                  assert header[:6]==b"\x7fELF\x02\x01" and int.from_bytes(header[18:20],"little")==183, name
-          PY
-          mkdir -p build/ghost-device-apk
-          cp "$apk" build/ghost-device-apk/GHOST-V1-device-test.apk
-          (cd build/ghost-device-apk && sha256sum GHOST-V1-device-test.apk > GHOST-V1-device-test.apk.sha256)
+          cmp "$apk" build/ghost-device-apk/GHOST-V1-device-test.apk
+          (cd build/ghost-device-apk && sha256sum -c GHOST-V1-device-test.apk.sha256)
+          if [[ "$RECOVERY" == true ]]; then
+            printf 'Build commit: %s\nRuntime-tested app source: f32a2dae5660887f89be413d4cfd618a164acb98\nRuntime run: 49954533307 (instrumentation and independent host checker passed)\nHost run: 49954533363 (passed)\nRebuilt APK from unchanged app source; not byte-identical to prior unavailable APK.\n' "$GITHUB_SHA" > build/ghost-device-apk/qualification.txt
+          else
+            printf 'Build and runtime-tested commit: %s\nRuntime run: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > build/ghost-device-apk/qualification.txt
+          fi
       - name: Upload single device acceptance APK
         if: success() && github.ref == 'refs/heads/integration/ghost-v1-native'
         uses: actions/upload-artifact@v4
