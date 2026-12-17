@@ -227,7 +227,15 @@ internal fun ReplayCalibrationDialog(asset: MediaAssetRef, state: AutoStudioUiSt
 @Composable
 internal fun RegionPreview(bitmap: Bitmap, viewport: HudRegion, region: HudRegion?, enabled: Boolean,
     navigating: Boolean, modifier: Modifier, onViewport: (HudRegion) -> Unit,
-    onMagnify: (HudRegion) -> Unit, onSelect: (HudRegion) -> Unit) {
+    onMagnify: (HudRegion) -> Unit, onSelect: (HudRegion) -> Unit) =
+    RegionPreview(bitmap,viewport,region,enabled,navigating,modifier,onViewport,onMagnify,null,onSelect)
+
+/** The original overload remains unchanged for legacy callers. */
+@Composable
+internal fun RegionPreview(bitmap: Bitmap, viewport: HudRegion, region: HudRegion?, enabled: Boolean,
+    navigating: Boolean, modifier: Modifier, onViewport: (HudRegion) -> Unit,
+    onMagnify: (HudRegion) -> Unit, onTapPoint: ((Double, Double) -> Unit)?,
+    onSelect: (HudRegion) -> Unit) {
     val image = remember(bitmap) { bitmap.asImageBitmap() }
     val crop = viewport.pixels(bitmap.width, bitmap.height)
     val x = crop.left.coerceIn(0, bitmap.width - 1)
@@ -242,6 +250,7 @@ internal fun RegionPreview(bitmap: Bitmap, viewport: HudRegion, region: HudRegio
     val changeViewport by rememberUpdatedState(onViewport)
     val magnify by rememberUpdatedState(onMagnify)
     val select by rememberUpdatedState(onSelect)
+    val tapPoint by rememberUpdatedState(onTapPoint)
     val gestures = if (navigating) Modifier
         .pointerInput(enabled) {
             if (!enabled) return@pointerInput
@@ -250,6 +259,7 @@ internal fun RegionPreview(bitmap: Bitmap, viewport: HudRegion, region: HudRegio
                 val span = v.right - v.left
                 val x = v.left + (pos.x / size.width).coerceIn(0f, 1f) * span
                 val y = v.top + (pos.y / size.height).coerceIn(0f, 1f) * span
+                tapPoint?.invoke(x,y)
                 magnify(calibrationViewport(x, y, maxOf(4.0, 1.0 / span)))
             }
         }
@@ -285,7 +295,10 @@ internal fun RegionPreview(bitmap: Bitmap, viewport: HudRegion, region: HudRegio
                         pointer = end
                         change.consume()
                         if (!change.pressed) {
-                            calibrationRegion(actual, start, end)?.let { select(it) }
+                            val box=calibrationRegion(actual, start, end)
+                            if(box!=null) select(box)
+                            else tapPoint?.invoke(actual.left+end.x*(actual.right-actual.left),
+                                actual.top+end.y*(actual.bottom-actual.top))
                             break
                         }
                     }

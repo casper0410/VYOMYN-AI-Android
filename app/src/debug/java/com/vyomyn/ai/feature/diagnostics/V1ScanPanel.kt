@@ -7,6 +7,10 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -35,6 +39,8 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
     var source by remember { mutableStateOf<V1Source?>(null) }
     var pair by remember { mutableStateOf<V1CalibratedPair?>(null) }
     var p1 by remember { mutableStateOf<V1CalibratedHud?>(null) }
+    var pendingCounter by remember { mutableStateOf<V1CalibratedHud?>(null) }
+    var expectedCount by remember { mutableStateOf("") }
     var names by remember { mutableStateOf<Map<V1HudPlacement,V1PovSelection>>(emptyMap()) }
     var step by remember { mutableIntStateOf(0) }
     var time by remember { mutableLongStateOf(0) }
@@ -64,7 +70,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
             finally { onBusy(false) }
         }
     }
-    fun clearSelection() { selection=null; viewport=calibrationViewport(.5,.5,1.0); navigating=true }
+    fun clearSelection() { selection=null; pendingCounter=null; expectedCount=""; viewport=calibrationViewport(.5,.5,1.0); navigating=true }
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri!=null) run {
             source=null; pair=null; p1=null; names=emptyMap(); truth=null; result=null; score=null; montage=null
@@ -92,7 +98,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
             }
             source=prepared.first; pair=prepared.second; step=if(pair!=null) 2 else 0
             time=0; scrub=0f; scrubbing=false
-            message=if(pair!=null) "Compatible counter calibration loaded. Select your player name for this replay." else "Select P1 and P2 on clear frames."
+            message=if(pair!=null) "Compatible counter calibration loaded. Select your player name for this replay." else "Tap your visible kill count. GHOST will align the counter automatically."
         }
     }
     val labels=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -169,42 +175,53 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
             if(step<4) {
                 val title=listOf("1 / 4 · P1 counter","2 / 4 · P2 counter","3 / 4 · P1 player name","4 / 4 · P2 player name")[step]
                 Text(title,style=MaterialTheme.typography.titleSmall)
-                Text(if(step<2) "Find this HUD placement in your own POV. Box the entire kill-counter field, including its surrounding background (100:43 shape)."
+                Text(if(step<2) "Find your player in this HUD placement. Tap the kill number, or draw a rough box around it. GHOST adjusts the crop for you."
                     else "Find the matching placement showing YOUR player name. Box the full name, excluding the kill icon and count.")
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                     FilterChip(selected=navigating,onClick={navigating=true},label={Text("Zoom / pan")},enabled=!busy)
-                    FilterChip(selected=!navigating,onClick={navigating=false},label={Text("Draw box")},enabled=!busy)
+                    FilterChip(selected=!navigating,onClick={navigating=false},label={Text(if(step<2) "Tap counter" else "Draw name box")},enabled=!busy)
                     TextButton(onClick={clearSelection()},enabled=!busy){Text("Fit / clear")}
                 }
                 val bitmap=preview
                 val ready=bitmap!=null && loaded==time && !scrubbing
                 if(ready && bitmap!=null) RegionPreview(bitmap,viewport,selection,!busy,navigating,
                     Modifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat()/bitmap.height),
-                    {viewport=it},{viewport=it;navigating=false},{selection=it})
+                    onViewport={viewport=it},onMagnify={viewport=it;navigating=false},
+                    onTapPoint=if(step<2) ({ x:Double,y:Double ->
+                        selection=V1HudAlignment.hint(V1HudLayout(src.displayWidth,src.displayHeight),x,y)
+                        pendingCounter=null
+                    }) else null,
+                    onSelect={selection=it;pendingCounter=null})
                 else Text("Choose a clear preview frame.")
-                Slider(value=scrub,enabled=!busy,onValueChange={scrub=it;scrubbing=true;selection=null},
+                Slider(value=scrub,enabled=!busy,onValueChange={scrub=it;scrubbing=true;selection=null;pendingCounter=null;expectedCount=""},
                     onValueChangeFinished={time=(scrub*(src.asset.durationUs-1).toDouble()).toLong();scrubbing=false})
                 Text("%.3f s".format(java.util.Locale.ROOT,time/1_000_000.0))
-                Button(enabled=ready && selection!=null && !busy,onClick={
+                if(step<2) OutlinedTextField(value=expectedCount,
+                    onValueChange={ value -> if(value.length<=2 && value.all { it in '0'..'9' }) expectedCount=value },
+                    label={Text("Visible count (optional)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),
+                    singleLine=true,enabled=!busy,modifier=Modifier.fillMaxWidth())
+                Button(enabled=ready && selection!=null && !busy && pendingCounter==null,onClick={
                     val region=requireNotNull(selection)
                     run {
                         if(step<2) {
-                            message="Validating native counter reads…"
+                            message="Automatically aligning the counter and checking nearby frames…"
                             val calibrated=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
-                                V1NativeHudScanner(context,work.checkpoint).calibrate(src,region,time)
+                                V1NativeHudScanner(context,work.checkpoint).calibrate(src,region,time,
+                                    expectedCount.toIntOrNull(),if(step==1) p1?.counter else null)
                             }
-                            if(step==0) p1=calibrated else {
-                                val candidate=V1CalibratedPair(p1=requireNotNull(p1),p2=calibrated)
-                                withContext(Dispatchers.IO) { bank.save(candidate) }
-                                pair=candidate
-                            }
+                            selection=calibrated.counter
+                            val c=calibrated.counter
+                            viewport=calibrationViewport((c.left+c.right)/2,(c.top+c.bottom)/2,10.0)
+                            navigating=false
+                            pendingCounter=calibrated
+                            message="Found count ${calibrated.detectedCount}. Confirm the number before saving."
                         } else {
                             names=names+((if(step==2) V1HudPlacement.P1 else V1HudPlacement.P2) to V1PovSelection(region,time))
+                            step++; clearSelection()
+                            message=if(step==4) "Ready to generate a review montage." else "Selection saved. Find the next placement."
                         }
-                        step++; clearSelection()
-                        message=if(step==4) "Ready to scan; independent truth is required for an accuracy score." else "Selection saved. Find the next placement."
                     }
-                }) { Text(if(step<2) "Validate counter" else "Confirm player name") }
+                }) { Text(if(step<2) "Find counter automatically" else "Confirm player name") }
             } else {
                 Text("Match mode")
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
@@ -242,6 +259,38 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
             }
             TextButton(enabled=!busy,onClick={run { withContext(Dispatchers.IO) { bank.clear() }
                 pair=null;p1=null;names=emptyMap();result=null;score=null;step=0;clearSelection();message="Calibration reset." }}) { Text("Reset both HUD placements") }
+        }
+        pendingCounter?.let { calibrated ->
+            val counterImage=remember(calibrated) {
+                val rgb=V1DualHudProbe.field(calibrated.strips().first(),390)
+                Bitmap.createBitmap(IntArray(100*43) { i ->
+                    (255 shl 24) or ((rgb[i*3].toInt() and 255) shl 16) or
+                        ((rgb[i*3+1].toInt() and 255) shl 8) or (rgb[i*3+2].toInt() and 255)
+                },100,43,Bitmap.Config.ARGB_8888).asImageBitmap()
+            }
+            AlertDialog(onDismissRequest={ if(!busy) pendingCounter=null },
+                title={Text("Detected count: ${calibrated.detectedCount}")},
+                text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                    Image(counterImage,contentDescription="Aligned native counter crop",modifier=Modifier.fillMaxWidth().height(100.dp))
+                    Text("Confirm only if the detected number matches this image and your player's kill count.")
+                }},
+                confirmButton={TextButton(enabled=!busy,onClick={run {
+                    if(step==0) p1=calibrated else {
+                        val first=requireNotNull(p1)
+                        require(V1HudAlignment.distinct(first.counter,calibrated.counter)) {
+                            "This is the same HUD position. Find your other replay HUD placement."
+                        }
+                        val candidate=V1CalibratedPair(p1=first,p2=calibrated)
+                        withContext(Dispatchers.IO) { bank.save(candidate) }
+                        pair=candidate
+                    }
+                    step++; clearSelection()
+                    message=if(step==2) "Counter calibration saved. Select your player name." else "First counter saved. Find the other HUD placement."
+                }}){Text("Correct, continue")}},
+                dismissButton={TextButton(enabled=!busy,onClick={
+                    pendingCounter=null
+                    message="Enter the visible count if needed, then find counter again."
+                }){Text("Wrong count")}})
         }
         result?.let { r -> Text("${r.transitions.size} supported transitions · ${r.unresolved.size} unresolved intervals · ${r.owned.size} owned ranges") }
         score?.let { s -> Text("Matched ${s.matched}/${s.expected} · false positives ${s.falsePositives} · missed ${s.missed} · foreign ticks ${s.foreignCoverageTicks} · missing protection ${s.missingKillCoverage} · unresolved labelled kills ${s.unresolved}")

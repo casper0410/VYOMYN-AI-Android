@@ -18,7 +18,7 @@ import kotlinx.serialization.json.Json
  */
 @Serializable
 internal data class V1CalibratedHud(val layout: V1HudLayout, val counter: HudRegion,
-    val references: List<String>) {
+    val references: List<String>, val detectedCount: Int? = null) {
     fun strips(): List<ByteArray> {
         require(references.size in 3..8)
         return references.map {
@@ -107,37 +107,95 @@ internal class V1NativeHudScanner(private val context: Context,private val check
     /** Capture one placement from a user-selected clear moment. Two slots must both
      * pass before saving the bank. Independent gameplay samples still gate acceptance.
      */
-    fun calibrate(source: V1Source, counter: HudRegion, timeUs: Long): V1CalibratedHud {
+    fun calibrate(source: V1Source, counter: HudRegion, timeUs: Long,
+        expectedCount: Int? = null, excludedPlacement: HudRegion? = null): V1CalibratedHud {
         requireSource(source)
         val layout=layout(source)
-        val strip=layout.strip(counter)
         require(timeUs in 0 until source.asset.durationUs)
-        val start=(timeUs-450_000).coerceAtLeast(0)
-        val end=minOf(source.asset.durationUs-1,start+900_000)
-        val rows=mutableListOf<ByteArray>()
-        val reads=mutableListOf<Int?>()
-        val decoder=ReplayDecoder(context,source.asset,checkpoint)
+        require(expectedCount==null || expectedCount in 0..99)
+        val candidates=V1HudAlignment.candidates(layout,counter).filter {
+            excludedPlacement==null || V1HudAlignment.distinct(excludedPlacement,it)
+        }
+        require(candidates.isNotEmpty()) { "Tap the kill number in the other HUD placement, away from the screen edge." }
+        val start=(timeUs-600_000).coerceAtLeast(0)
+        val end=minOf(source.asset.durationUs-1,start+1_200_000)
         val pixels=CounterPixels()
-        CounterNet(context.assets).use { model ->
+        data class Sample(val count:Int,val margin:Double,val rgb:ByteArray?)
+        class Trial(val region:HudRegion) {
+            var sampler:ReplayCrop?=null
+            val samples=mutableListOf<Sample?>()
+        }
+        data class Qualified(val region:HudRegion,val count:Int,val rows:List<ByteArray>,
+                             val support:Int,val quality:Double)
+        val order=compareBy<Qualified> { it.support }.thenBy { it.quality }
+        fun qualify(trial:Trial,retain:Boolean): Qualified? {
+            // Never accept a single confident misread. Demand consecutive equal reads.
+            val runs=mutableListOf<MutableList<Sample>>()
+            var current:MutableList<Sample>?=null
+            for(sample in trial.samples) {
+                if(sample==null) { current=null; continue }
+                val prior=current
+                if(prior!=null && prior.last().count==sample.count) prior.add(sample)
+                else { val next=mutableListOf(sample); runs.add(next); current=next }
+            }
+            return runs.filter { it.size>=3 }.mapNotNull { run ->
+                if(!retain) Qualified(trial.region,run.first().count,emptyList(),run.size,run.map { it.margin }.average())
+                else {
+                    val rows=run.map { requireNotNull(it.rgb) }
+                    val guard=V1DualHudProbe(V1HudPlacement.entries.associateWith { rows })
+                    val valid=run.filter { guard.probe(V1HudPlacement.P1,requireNotNull(it.rgb))!=null }
+                    if(valid.size<3) null else Qualified(trial.region,run.first().count,
+                        valid.map { requireNotNull(it.rgb) },valid.size,valid.map { it.margin }.average())
+                }
+            }.maxWithOrNull(order)
+        }
+        fun search(regions:List<HudRegion>,model:CounterNet,retain:Boolean): List<Qualified> {
+            if(regions.isEmpty()) return emptyList()
+            val trials=regions.map { Trial(it) }
             var next=start
-            var sampler: ReplayCrop?=null
-            decoder.decodeV1Hud(start,end) { pts,image,rotation ->
-                if(pts>=next && reads.size<8) {
-                    next+=150_000
-                    val c=sampler?:crop(source,image,rotation,strip,500,43).also { sampler=it }
-                    val rgb=c.extract(image)
-                    val field=V1DualHudProbe.field(rgb,390)
-                    val value=if(pixels.ratio(field)>HUD_THRESHOLD) model.read(field).takeIf { it.reliable }?.value else null
-                    reads+=value
-                    if(value!=null) rows+=rgb.copyOf()
+            var sampled=0
+            ReplayDecoder(context,source.asset,checkpoint).decodeV1Hud(start,end) { pts,image,rotation ->
+                if(pts>=next && sampled<8) {
+                    next=pts+150_000
+                    sampled++
+                    for(trial in trials) {
+                        checkpoint()
+                        val sampler=trial.sampler?:crop(source,image,rotation,layout.strip(trial.region),500,43)
+                            .also { trial.sampler=it }
+                        val rgb=sampler.extract(image)
+                        val field=V1DualHudProbe.field(rgb,390)
+                        val sample=if(pixels.ratio(field)>HUD_THRESHOLD &&
+                            V1DualHudProbe.counterCenter(field) in 49.0..55.0) {
+                            val (value,length)=model.infer(field)
+                            val margin=model.margin(length)
+                            if(margin>=1.0 && (expectedCount==null || value==expectedCount))
+                                Sample(value,margin,if(retain) rgb.copyOf() else null) else null
+                        } else null
+                        trial.samples.add(sample)
+                    }
                 }
             }
+            return trials.mapNotNull { qualify(it,retain) }.sortedWith(order.reversed())
         }
-        require(support(reads)>=3 && rows.size>=3) { "Select a clear, stable kill counter and try again" }
-        val guard=V1DualHudProbe(V1HudPlacement.entries.associateWith { rows })
-        require(rows.count { guard.probe(V1HudPlacement.P1,it)!=null }>=3) { "Counter is not centered or lacks context" }
+        // The common trained layout needs only the quick pass. Broad search stores
+        // no RGB history, then verifies a bounded shortlist with the existing guard.
+        val best=CounterNet(context.assets).use { model ->
+            search(candidates.take(3),model,true).firstOrNull() ?: run {
+                val shortlist=search(candidates.drop(3),model,false).map { it.region }
+                var selected:Qualified?=null
+                for(batch in shortlist.chunked(24)) {
+                    checkpoint()
+                    val found=search(batch,model,true).firstOrNull()
+                    if(found!=null) { selected=found; break }
+                }
+                selected
+            }
+        }
+        val found=requireNotNull(best) {
+            "Could not find a clear, stable kill counter near your tap. Choose a visible count, or enter the number shown and retry."
+        }
         requireSource(source)
-        return V1CalibratedHud(layout,counter,rows.map { Base64.getEncoder().encodeToString(it) })
+        return V1CalibratedHud(layout,found.region,found.rows.map { Base64.getEncoder().encodeToString(it) },found.count)
     }
 
     fun scan(source: V1Source, pair: V1CalibratedPair,

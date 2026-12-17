@@ -24,15 +24,7 @@ internal class V1DualHudProbe(references: Map<V1HudPlacement, List<ByteArray>>) 
         val counter = field(strip, 390)
         val ratio = pixels.ratio(counter)
         if (ratio <= HUD_THRESHOLD) return null
-        val gradient = gradients(counter)
-        var total = 0.0
-        var weighted = 0.0
-        for (y in 6 until 37) for (x in 20 until 80) {
-            val g = gradient[y*100+x]
-            total += g
-            weighted += g*x
-        }
-        val center = weighted / total
+        val center = counterCenter(counter)
         if (center !in 49.0..55.0) return null
         val feature = context(strip)
         val score = banks.getValue(placement).maxOf { ref ->
@@ -53,6 +45,19 @@ internal class V1DualHudProbe(references: Map<V1HudPlacement, List<ByteArray>>) 
                 strip.copyInto(output, y * 300, at, at + 300)
             }
             return output
+        }
+
+        fun counterCenter(counter: ByteArray): Double {
+            require(counter.size == RGB_SIZE)
+            val gradient = gradients(counter)
+            var total = 0.0
+            var weighted = 0.0
+            for (y in 6 until 37) for (x in 20 until 80) {
+                val g = gradient[y*100+x]
+                total += g
+                weighted += g*x
+            }
+            return weighted / total
         }
 
         private fun context(strip: ByteArray): FloatArray {
