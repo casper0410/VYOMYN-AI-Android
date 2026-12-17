@@ -105,6 +105,7 @@ adb shell cmd connectivity airplane-mode enable
 trap 'adb shell cmd connectivity airplane-mode disable || true' EXIT
 test "$(adb shell settings get global airplane_mode_on | tr -d '\r')" = 1
 adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1FullResolutionIntegrationTest "$runner" | tr -d '\r' | tee "$out/full-resolution-instrumentation.txt"
+adb logcat -d -s GhostCodec:I '*:S' > "$out/full-resolution-codec.txt"
 grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/full-resolution-instrumentation.txt"
 adb shell cmd connectivity airplane-mode disable
 trap - EXIT
@@ -134,5 +135,9 @@ assert a["codec_name"]=="aac" and a["sample_rate"]=="48000" and a["channels"]==2
 pts=[Fraction(x["pts_time"]) for x in probe["packets"] if x["stream_index"]==v["index"]]
 assert len(pts)==frames and all(abs(t-Fraction(i,60))<=Fraction(2,1000000) for i,t in enumerate(pts))
 assert abs(Fraction(a["duration_ts"])*Fraction(a["time_base"])-Fraction(frames,60))<=Fraction(1,48000)
-print("Offline full-resolution native LK and final mux:",row)
+decoded=json.loads(subprocess.check_output(["ffprobe","-v","error","-count_frames","-select_streams","v:0","-show_entries","stream=nb_read_frames,level,avg_frame_rate","-of","json",str(root/"full-resolution.mp4")]))["streams"][0]
+assert int(decoded["nb_read_frames"])==frames
+assert Fraction(decoded["avg_frame_rate"])==60
+print("Offline full-resolution native LK and final mux (emulator encoder configuration only):",row,decoded)
+print("Production 1080p60 encoder capability still requires device qualification.")
 PY

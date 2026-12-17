@@ -80,7 +80,7 @@ class V1FullResolutionIntegrationTest {
                 assertTrue("Known horizontal motion must dominate",
                     rows.count{abs(it.dx)>=1.5 && abs(it.dy)<1.0} >= tracks*3/4)
                 rows
-            }){_,_->}
+            },emulatorEncoderProbe=true){_,_->}
         assertEquals(result.frames*800,result.audioFrames)
         assertTrue(result.fadeApplied)
         assertEquals(CreativeLane.VARIATION,result.outcome.entry.lane)

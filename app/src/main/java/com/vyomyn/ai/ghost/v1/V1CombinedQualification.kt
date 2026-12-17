@@ -36,7 +36,7 @@ internal object V1CombinedQualification {
         operation:V1CreativeRenderScheduler.Operation,history:CreativeHistoryStore,work:File,
         destination:File,check:()->Unit,
         motionProvider:((V1EditPlan,V1FrameSchedule,List<LongRange>)->List<V1MotionEvidence>)?=null,
-        beforePublish:()->Unit={},progress:(Long,Long)->Unit):Result {
+        beforePublish:()->Unit={},emulatorEncoderProbe:Boolean=false,progress:(Long,Long)->Unit):Result {
         require(work.isDirectory && destination.parentFile?.isDirectory==true && !destination.exists())
         val synthetic=source.displayWidth<=640 && source.displayHeight<=360
         if(!synthetic) {
@@ -95,7 +95,7 @@ internal object V1CombinedQualification {
                     check(!video.exists())
                     try {
                         val result=V1CfrVideoWriter.writeCombinedProbe(context,source,schedule,video,"video/avc",
-                            bitrate,base.blur,selected.blur,fade,verifier,check,progress)
+                            bitrate,base.blur,selected.blur,fade,verifier,check,emulatorEncoderProbe,progress)
                         check(result.frames==plan.frames)
                         val proof=verifier.finish()
                         val muxed=File(work,"combined-staging.mp4")

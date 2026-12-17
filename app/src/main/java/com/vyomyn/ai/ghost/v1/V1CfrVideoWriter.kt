@@ -81,18 +81,19 @@ internal object V1CfrVideoWriter {
     fun writeCombinedProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, established: List<V1MotionEvidence>, candidate: List<V1MotionEvidence>,
         fade: V1T13?, comparison: V1RenderedVariationVerifier, checkpoint: () -> Unit,
-        progress: (Long, Long) -> Unit): V1VideoWriteResult {
+        emulatorEncoderProbe: Boolean = false, progress: (Long, Long) -> Unit): V1VideoWriteResult {
         require((established + candidate).all { fade == null || it.frame < fade.startFrame })
         comparison.validateBlurPair(established,candidate)
         return writeInternal(context,source,schedule,output,outputMime,bitrate,checkpoint,progress,
-            true,fade,comparison,established.associateBy { it.frame } to candidate.associateBy { it.frame })
+            true,fade,comparison,established.associateBy { it.frame } to candidate.associateBy { it.frame },emulatorEncoderProbe)
     }
 
     private fun writeInternal(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit,
         visualProbe: Boolean, fade: V1T13? = null,
         comparison: V1RenderedVariationVerifier? = null,
-        blurPair: Pair<Map<Long,V1MotionEvidence>,Map<Long,V1MotionEvidence>>? = null): V1VideoWriteResult {
+        blurPair: Pair<Map<Long,V1MotionEvidence>,Map<Long,V1MotionEvidence>>? = null,
+        emulatorEncoderProbe: Boolean = false): V1VideoWriteResult {
         require(comparison == null || fade != null || blurPair != null)
         require(blurPair == null || (comparison != null && (visualProbe || fade == null)))
         comparison?.requireBoundTo(source, schedule)
@@ -118,10 +119,18 @@ internal object V1CfrVideoWriter {
             require(transfer == 0 || transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) { "HDR requires a qualified render path" }
             require(width == source.displayWidth && height == source.displayHeight && width % 2 == 0 && height % 2 == 0)
             input.setInteger(MediaFormat.KEY_ROTATION, 0)
+            // Emulator-only offline diagnostic: AOSP's AVC software encoder can
+            // be limited to Level 4.1, 1080p30 and 12 Mbps. This config hint does
+            // NOT change the 60 Hz presentation schedule. It does not certify
+            // a Level 4.2 / hardware 60 fps production encoder.
+            if (emulatorEncoderProbe) {
+                require(android.os.Build.HARDWARE in setOf("ranchu","goldfish") &&
+                    width == 1920 && height == 1080 && outputMime == "video/avc")
+            }
             val config = MediaFormat.createVideoFormat(outputMime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, if(emulatorEncoderProbe) 30 else 60)
+                setInteger(MediaFormat.KEY_BIT_RATE, if(emulatorEncoderProbe) minOf(bitrate,10_000_000) else bitrate)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 for (key in listOf(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.KEY_COLOR_RANGE)) {
@@ -164,11 +173,17 @@ internal object V1CfrVideoWriter {
             var codec: MediaCodec? = null
             var surface: Surface? = null
             try {
-                if (encoder && !info.getCapabilitiesForType(mime).isFormatSupported(format)) continue
+                if (encoder && !info.getCapabilitiesForType(mime).isFormatSupported(format)) {
+                    val caps=info.getCapabilitiesForType(mime)
+                    val video=caps.videoCapabilities
+                    android.util.Log.w("GhostCodec","Rejected ${info.name}: $format; sizes=${video.supportedWidths}x${video.supportedHeights}, bitrate=${video.bitrateRange}, rates=${video.supportedFrameRates}")
+                    continue
+                }
                 codec = MediaCodec.createByCodecName(info.name)
                 codec.configure(format, target, null, if (encoder) MediaCodec.CONFIGURE_FLAG_ENCODE else 0)
                 surface = if (encoder) codec.createInputSurface() else null
                 codec.start()
+                if(encoder) android.util.Log.i("GhostCodec","Opened ${info.name}: $format")
                 return codec to surface
             } catch (failure: Exception) {
                 runCatching { surface?.release() }
