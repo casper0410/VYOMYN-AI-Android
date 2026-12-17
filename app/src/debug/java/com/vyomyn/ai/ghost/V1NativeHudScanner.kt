@@ -13,8 +13,8 @@ import java.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-/** Debug-only calibration bank; does not persist a player's name or identity.
- * Banks are stored for one explicit layout at a time and never silently stretched.
+/** Debug-only calibration bank. Saves geometry, never a player's identity.
+ * Each aspect ratio has its own profile; compatible resolution changes may reuse it.
  */
 @Serializable
 internal data class V1CalibratedHud(val layout: V1HudLayout, val counter: HudRegion,
@@ -32,7 +32,9 @@ internal data class V1CalibratedHud(val layout: V1HudLayout, val counter: HudReg
 }
 @Serializable
 internal data class V1CalibratedPair(val version: Int=1,
-    val p1: V1CalibratedHud, val p2: V1CalibratedHud) {
+    val p1: V1CalibratedHud, val p2: V1CalibratedHud,
+    val nameP1: HudRegion?=null, val nameP2: HudRegion?=null) {
+    fun nameRegion(slot:V1HudPlacement)=if(slot==V1HudPlacement.P1) nameP1 else nameP2
     init { require(version==1 && p1.layout.compatible(p2.layout) && p1.counter!=p2.counter) }
     fun placements()=mapOf(V1HudPlacement.P1 to p1,V1HudPlacement.P2 to p2)
     fun validate(): V1DualHudProbe {
@@ -47,9 +49,18 @@ internal data class V1CalibratedPair(val version: Int=1,
 }
 
 internal class V1HudBankStore(context: Context) {
-    private val atomic=AtomicFile(File(context.filesDir,"ghost-v1-hud-pair.json"))
+    private val dir=context.filesDir
+    private val legacy=AtomicFile(File(dir,"ghost-v1-hud-pair.json"))
+    private fun profile(layout:V1HudLayout):AtomicFile {
+        fun gcd(a:Int,b:Int):Int=if(b==0) a else gcd(b,a%b)
+        val d=gcd(layout.width,layout.height)
+        return AtomicFile(File(dir,"ghost-v1-hud-${layout.width/d}x${layout.height/d}.json"))
+    }
+    private fun exists(file:AtomicFile)=file.baseFile.exists() || File(file.baseFile.path+".bak").exists()
     fun read(layout: V1HudLayout): V1CalibratedPair? {
-        if(!atomic.baseFile.exists() && !File(atomic.baseFile.path+".bak").exists()) return null
+        val preferred=profile(layout)
+        val atomic=if(exists(preferred)) preferred else legacy
+        if(!exists(atomic)) return null
         val bytes=atomic.openRead().use { it.readNBytes(2_000_001) }
         require(bytes.size<=2_000_000) { "Invalid calibration size" }
         val pair=Json.decodeFromString<V1CalibratedPair>(bytes.decodeToString())
@@ -61,18 +72,31 @@ internal class V1HudBankStore(context: Context) {
         pair.validate()
         val bytes=Json.encodeToString(V1CalibratedPair.serializer(),pair).encodeToByteArray()
         require(bytes.size<=2_000_000)
+        val atomic=profile(pair.p1.layout)
         val stream=atomic.startWrite()
         try { stream.write(bytes); atomic.finishWrite(stream) }
         catch(failure: Throwable) { atomic.failWrite(stream); throw failure }
     }
-    fun clear()=atomic.delete()
+    fun clear(layout:V1HudLayout) {
+        profile(layout).delete()
+        // Remove a matching legacy profile so resetting cannot resurrect it.
+        if(exists(legacy)) {
+            val old=runCatching {
+                val bytes=legacy.openRead().use { it.readNBytes(2_000_001) }
+                require(bytes.size<=2_000_000)
+                Json.decodeFromString<V1CalibratedPair>(bytes.decodeToString())
+            }.getOrNull()
+            if(old==null || old.p1.layout.compatible(layout)) legacy.delete()
+        }
+    }
 }
 
 /** Explicit name sample for this source and HUD placement, never learned from the counter.
  * The user must select the actual player name, not an arbitrary HUD graphic.
  */
-internal data class V1PovSelection(val region: HudRegion,val timeUs: Long) {
-    init { require(timeUs>=0) }
+internal data class V1PovSelection(val region: HudRegion,val timeUs: Long,
+    val confirmedRgb:ByteArray?=null) {
+    init { require(timeUs>=0 && (confirmedRgb==null || confirmedRgb.size==PovGuard.W*PovGuard.H*3)) }
 }
 
 internal data class V1NativeCounterResult(val sourceSha256: String,
@@ -198,6 +222,49 @@ internal class V1NativeHudScanner(private val context: Context,private val check
         return V1CalibratedHud(layout,found.region,found.rows.map { Base64.getEncoder().encodeToString(it) },found.count)
     }
 
+    /** Locate the full name using native samples in the calibrated HUD strip.
+     * Require three stable matching samples and an explicit user confirmation. */
+    fun calibrateName(source:V1Source,pair:V1CalibratedPair,slot:V1HudPlacement,
+        rough:HudRegion,timeUs:Long):V1PovSelection {
+        requireSource(source)
+        val layout=layout(source)
+        require(pair.p1.layout.compatible(layout) && timeUs in 0 until source.asset.durationUs)
+        val counter=pair.placements().getValue(slot).counter
+        val strip=layout.strip(counter)
+        val guard=pair.validate()
+        val start=(timeUs-450_000).coerceAtLeast(0)
+        val end=minOf(source.asset.durationUs-1,start+900_000)
+        val rows=mutableListOf<ByteArray>()
+        var next=start
+        ReplayDecoder(context,source.asset,checkpoint).decodeV1Hud(start,end) { pts,image,rotation ->
+            if(pts>=next && rows.size<6) {
+                next=pts+150_000
+                val rgb=crop(source,image,rotation,strip,V1NameAlignment.W,V1NameAlignment.H).extract(image)
+                if(guard.probe(slot,rgb)!=null) rows.add(rgb.copyOf())
+            }
+        }
+        val region=requireNotNull(V1NameAlignment.locate(layout,counter,rough,rows)) {
+            "Could not locate a stable player name in this HUD. Tap your name while the matching HUD is visible."
+        }
+        data class NameFrame(val pts:Long,val rgb:ByteArray)
+        val samples=mutableListOf<NameFrame>()
+        next=start
+        ReplayDecoder(context,source.asset,checkpoint).decodeV1Hud(start,end) { pts,image,rotation ->
+            if(pts>=next && samples.size<6) {
+                next=pts+150_000
+                val rgb=crop(source,image,rotation,strip,V1NameAlignment.W,V1NameAlignment.H).extract(image)
+                if(guard.probe(slot,rgb)!=null) samples.add(NameFrame(pts,
+                    crop(source,image,rotation,region,PovGuard.W,PovGuard.H).extract(image).copyOf()))
+            }
+        }
+        val confirmed=samples.sortedBy { kotlin.math.abs(it.pts-timeUs) }.firstOrNull { candidate ->
+            val template=runCatching { PovGuard(candidate.rgb) }.getOrNull()
+            template!=null && samples.count { template.matches(it.rgb) }>=3
+        } ?: throw IllegalArgumentException("Player name is not stable across nearby frames. Choose a clearer moment.")
+        requireSource(source)
+        return V1PovSelection(region,confirmed.pts,confirmed.rgb)
+    }
+
     fun scan(source: V1Source, pair: V1CalibratedPair,
         selections: Map<V1HudPlacement,V1PovSelection>): V1NativeCounterResult {
         requireSource(source)
@@ -208,11 +275,14 @@ internal class V1NativeHudScanner(private val context: Context,private val check
         val decoder=ReplayDecoder(context,source.asset,checkpoint)
         val guards=selections.mapValues { (_,selection) ->
             require(selection.timeUs<source.asset.durationUs)
-            var guard: PovGuard?=null
-            decoder.decodeV1Hud(selection.timeUs,minOf(selection.timeUs+250_000,source.asset.durationUs-1)) { _,image,rotation ->
-                if(guard==null) guard=PovGuard(crop(source,image,rotation,selection.region,PovGuard.W,PovGuard.H).extract(image))
+            val confirmed=selection.confirmedRgb
+            if(confirmed!=null) PovGuard(confirmed) else {
+                var guard: PovGuard?=null
+                decoder.decodeV1Hud(selection.timeUs,minOf(selection.timeUs+250_000,source.asset.durationUs-1)) { _,image,rotation ->
+                    if(guard==null) guard=PovGuard(crop(source,image,rotation,selection.region,PovGuard.W,PovGuard.H).extract(image))
+                }
+                requireNotNull(guard) { "Select a readable player name for both placements" }
             }
-            requireNotNull(guard) { "Select a readable player name for both placements" }
         }
         val stripCrops=mutableMapOf<V1HudPlacement,ReplayCrop>()
         val nameCrops=mutableMapOf<V1HudPlacement,ReplayCrop>()
