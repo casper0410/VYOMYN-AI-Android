@@ -61,6 +61,25 @@ class V1HudLayoutTest {
         assertTrue(V1HudLayout(2400,1080).compatible(V1HudLayout(4800,2160)))
         assertFalse(V1HudLayout(2400,1080).compatible(V1HudLayout(3840,2160)))
     }
+    @Test fun independentNamePositionRemainsLocalAndScales() {
+        for(layout in listOf(V1HudLayout(2400,1080),V1HudLayout(4800,2160),V1HudLayout(3840,2160))) {
+            val counter=V1HudAlignment.candidates(layout,V1HudAlignment.hint(layout,.966,.931)).first()
+            val hint=V1NameAlignment.hint(layout,counter,.3,.2)
+            val search=V1NameAlignment.search(layout,counter,hint)
+            assertEquals(.3,(search.strip.left+search.strip.right)/2,1e-8)
+            assertEquals(.2,(search.strip.top+search.strip.bottom)/2,1e-8)
+            assertTrue(search.strip.right-search.strip.left<=.40)
+            assertEquals(V1NameAlignment.W,search.end)
+            val frames=List(4) {
+                ByteArray(500*43*3).also { rgb ->
+                    for(y in 13..29) for(x in 185..315) if((x-185)%11 in 0..3)
+                        rgb[(y*500+x)*3+2]=230.toByte()
+                }
+            }
+            val found=requireNotNull(V1NameAlignment.locate(search,hint,frames))
+            assertTrue(found.left<.3 && found.right>.3 && found.right<counter.left)
+        }
+    }
     @Test fun coverageNeverBridgesUnknownOrMissingFrames() {
         val coverage=V1OwnedCoverage()
         listOf(0L to true,10_000L to true,20_000L to false,30_000L to true,

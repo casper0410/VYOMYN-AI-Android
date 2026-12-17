@@ -35,10 +35,11 @@ import kotlin.math.roundToInt
 internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
     val context=LocalContext.current.applicationContext
     val scope=rememberCoroutineScope()
-    val bank=remember { V1HudBankStore(context) }
+    val bank=remember { V1FixedHudStore(context) }
     var source by remember { mutableStateOf<V1Source?>(null) }
     var pair by remember { mutableStateOf<V1CalibratedPair?>(null) }
-    var p1 by remember { mutableStateOf<V1CalibratedHud?>(null) }
+    var counterSamples by remember { mutableStateOf<List<Pair<Long,V1CalibratedHud>>>(emptyList()) }
+    var nameSamples by remember { mutableStateOf<List<Pair<Long,V1PovSelection>>>(emptyList()) }
     var pendingCounter by remember { mutableStateOf<V1CalibratedHud?>(null) }
     var pendingName by remember { mutableStateOf<V1PovSelection?>(null) }
     var expectedCount by remember { mutableStateOf("") }
@@ -60,21 +61,22 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
     var score by remember { mutableStateOf<V1ScanScore?>(null) }
     var music by remember { mutableStateOf<Uri?>(null) }
     var montage by remember { mutableStateOf<V1GameplayQualification.Result?>(null) }
-    val busy=job?.isActive==true
+    var busy by remember { mutableStateOf(false) }
     fun run(action:suspend ()->Unit) {
-        if(job?.isActive==true) return
+        if(busy) return
+        busy=true
         job=scope.launch {
             onBusy(true)
             try { action() }
             catch(e:CancellationException) { message="Canceled."; throw e }
             catch(e:Exception) { message=e.message?:e.javaClass.simpleName }
-            finally { onBusy(false) }
+            finally { busy=false;onBusy(false) }
         }
     }
     fun clearSelection() { selection=null; pendingCounter=null; pendingName=null; expectedCount=""; viewport=calibrationViewport(.5,.5,1.0); navigating=true }
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri!=null) run {
-            source=null; pair=null; p1=null; names=emptyMap(); truth=null; result=null; score=null; montage=null
+            source=null; pair=null; counterSamples=emptyList();nameSamples=emptyList(); names=emptyMap(); truth=null; result=null; score=null; montage=null
             preview=null; loaded=-1; clearSelection()
             message="Checking local video and compatible HUD calibration…"
             val prepared=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
@@ -95,11 +97,18 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     while(true) { work.checkpoint(); val n=input.read(buf); if(n<0) break; digest.update(buf,0,n) }
                 }
                 val src=V1Source(asset.copy(durationUs=duration,hasAudio=hasAudio),digest.digest().hex(),layout.width,layout.height)
-                src to bank.read(layout)
+                src to V1NativeHudScanner(context,work.checkpoint).matchProfiles(src,bank.read())
             }
-            source=prepared.first; pair=prepared.second; step=if(pair!=null) 2 else 0
+            source=prepared.first
+            pair=prepared.second.counter?.pair()
+            names=prepared.second.name?.let { mapOf(V1HudPlacement.P1 to it.selection()) } ?: emptyMap()
+            step=if(pair==null) 0 else if(names.isEmpty()) 3 else 6
             time=0; scrub=0f; scrubbing=false
-            message=if(pair!=null) "Compatible counter calibration loaded. Select your player name for this replay." else "Tap your visible kill count. GHOST will align the counter automatically."
+            message=when(step) {
+                0 -> "Select three different visible kill counts. Saved name calibration is reused if matched."
+                3 -> "Counter calibration matched. Select your player name in three different moments."
+                else -> "Saved counter and player name matched. Ready to generate."
+            }
         }
     }
     val labels=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -150,7 +159,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
     LaunchedEffect(source,time,step) {
         val src=source
         loaded=-1; preview=null
-        if(src!=null && step<4) {
+        if(src!=null && step<6) {
             try {
                 val frame=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) {
                     MediaMetadataRetriever().use { reader ->
@@ -173,19 +182,20 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         val src=source
         if(src!=null) {
             Text("${src.displayWidth} × ${src.displayHeight} · ${src.contentSha256.take(12)}")
-            if(step<4) {
-                val title=listOf("1 / 4 · P1 counter","2 / 4 · P2 counter","3 / 4 · P1 player name","4 / 4 · P2 player name")[step]
+            if(step<6) {
+                val title=if(step<3) "Kill counter · sample ${step+1} of 3" else "Player name · sample ${step-2} of 3"
                 Text(title,style=MaterialTheme.typography.titleSmall)
-                Text(if(step<2) "Find your player in this HUD placement. Tap the kill number, or draw a rough box around it. GHOST adjusts the crop for you."
-                    else "Find YOUR player name in this HUD placement. Tap the name or use the suggested region; GHOST finds the full name automatically.")
-                val nameSlot=if(step==2) V1HudPlacement.P1 else V1HudPlacement.P2
-                val nameCounter=if(step>=2) pair?.placements()?.get(nameSlot)?.counter else null
+                Text(if(step<3) "Choose a different kill count at a different moment. Tap the number; GHOST aligns the crop."
+                    else "Choose a different moment showing your full player name. Tap the name or use the suggested region.")
+                val nameSlot=V1HudPlacement.P1
+                val nameCounter=if(step>=3) pair?.p1?.counter else null
                 val layout=V1HudLayout(src.displayWidth,src.displayHeight)
-                val suggestedName=nameCounter?.let { pair?.nameRegion(nameSlot) ?: V1NameAlignment.zone(layout,it) }
-                val activeSelection=selection ?: suggestedName
+                val suggested=if(step<3) counterSamples.firstOrNull()?.second?.counter
+                    else nameSamples.firstOrNull()?.second?.region ?: nameCounter?.let { V1NameAlignment.zone(layout,it) }
+                val activeSelection=selection ?: suggested
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                     FilterChip(selected=navigating,onClick={navigating=true},label={Text("Zoom / pan")},enabled=!busy)
-                    FilterChip(selected=!navigating,onClick={navigating=false},label={Text(if(step<2) "Tap counter" else "Tap name")},enabled=!busy)
+                    FilterChip(selected=!navigating,onClick={navigating=false},label={Text(if(step<3) "Tap counter" else "Tap name")},enabled=!busy)
                     TextButton(onClick={clearSelection()},enabled=!busy){Text("Fit / clear")}
                 }
                 val bitmap=preview
@@ -194,7 +204,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     Modifier.fillMaxWidth().aspectRatio(bitmap.width.toFloat()/bitmap.height),
                     onViewport={viewport=it},onMagnify={viewport=it;navigating=false},
                     onTapPoint={ x:Double,y:Double ->
-                        selection=if(step<2) V1HudAlignment.hint(layout,x,y)
+                        selection=if(step<3) V1HudAlignment.hint(layout,x,y)
                             else nameCounter?.let { V1NameAlignment.hint(layout,it,x,y) }
                         pendingCounter=null;pendingName=null
                     },
@@ -203,19 +213,22 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                 Slider(value=scrub,enabled=!busy,onValueChange={scrub=it;scrubbing=true;selection=null;pendingCounter=null;pendingName=null;expectedCount=""},
                     onValueChangeFinished={time=(scrub*(src.asset.durationUs-1).toDouble()).toLong();scrubbing=false})
                 Text("%.3f s".format(java.util.Locale.ROOT,time/1_000_000.0))
-                if(step<2) OutlinedTextField(value=expectedCount,
+                if(step<3) OutlinedTextField(value=expectedCount,
                     onValueChange={ value -> if(value.length<=2 && value.all { it in '0'..'9' }) expectedCount=value },
                     label={Text("Visible count (optional)")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),
                     singleLine=true,enabled=!busy,modifier=Modifier.fillMaxWidth())
                 Button(enabled=ready && activeSelection!=null && !busy && pendingCounter==null && pendingName==null,onClick={
                     val region=requireNotNull(activeSelection)
                     run {
-                        if(step<2) {
+                        if(step<3) {
+                            require(V1CalibrationRules.newMoment(counterSamples.map { it.first },time)) { "Choose a different moment at least one second away." }
                             message="Automatically aligning the counter and checking nearby frames…"
                             val calibrated=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
                                 V1NativeHudScanner(context,work.checkpoint).calibrate(src,region,time,
-                                    expectedCount.toIntOrNull(),if(step==1) p1?.counter else null)
+                                    expectedCount.toIntOrNull(),fixedRegion=counterSamples.firstOrNull()?.second?.counter)
                             }
+                            require(V1CalibrationRules.newCount(counterSamples.map { requireNotNull(it.second.detectedCount) },
+                                requireNotNull(calibrated.detectedCount))) { "This kill count is already saved. Choose a different number." }
                             selection=calibrated.counter
                             val c=calibrated.counter
                             viewport=calibrationViewport((c.left+c.right)/2,(c.top+c.bottom)/2,10.0)
@@ -223,16 +236,17 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                             pendingCounter=calibrated
                             message="Found count ${calibrated.detectedCount}. Confirm the number before saving."
                         } else {
+                            require(V1CalibrationRules.newMoment(nameSamples.map { it.first },time)) { "Choose a different moment at least one second away." }
                             message="Finding the full player name and checking nearby native frames…"
                             val aligned=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
-                                V1NativeHudScanner(context,work.checkpoint).calibrateName(src,requireNotNull(pair),nameSlot,region,time)
+                                V1NativeHudScanner(context,work.checkpoint).calibrateName(src,requireNotNull(pair),nameSlot,region,time,nameSamples.firstOrNull()?.second?.region)
                             }
                             selection=aligned.region
                             pendingName=aligned
                             message="Check the enlarged player name before confirming."
                         }
                     }
-                }) { Text(if(step<2) "Find counter automatically" else "Find player name automatically") }
+                }) { Text(if(step<3) "Find counter automatically" else "Find player name automatically") }
             } else {
                 Text("Match mode")
                 Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
@@ -268,8 +282,16 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                 }}) { Text(if(truth==null)"Generate review montage" else "Verify + generate GHOST V1 montage") }
                 Text("Without labels, unresolved events are excluded and accuracy is not certified. Release stays gated.",style=MaterialTheme.typography.bodySmall)
             }
-            TextButton(enabled=!busy,onClick={run { withContext(Dispatchers.IO) { bank.clear(V1HudLayout(src.displayWidth,src.displayHeight)) }
-                pair=null;p1=null;names=emptyMap();result=null;score=null;step=0;clearSelection();message="Calibration reset." }}) { Text("Reset both HUD placements") }
+            if(step==6) {
+                TextButton(enabled=!busy,onClick={
+                    pair=null;counterSamples=emptyList();result=null;score=null;montage=null;step=0;clearSelection()
+                    message="Calibrate the new counter position. Existing saved profiles are preserved."
+                }) { Text("Calibrate a different counter") }
+                TextButton(enabled=!busy,onClick={
+                    names=emptyMap();nameSamples=emptyList();result=null;score=null;montage=null;step=3;clearSelection()
+                    message="Calibrate the new player name. Existing saved profiles are preserved."
+                }) { Text("Calibrate a different player name") }
+            }
         }
         pendingName?.let { calibrated ->
             val image=remember(calibrated) {
@@ -286,17 +308,23 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     Text("Confirm only if the full name is readable, belongs to you and contains no kill icon or count.")
                 }},
                 confirmButton={TextButton(enabled=!busy,onClick={run {
-                    val slot=if(step==2) V1HudPlacement.P1 else V1HudPlacement.P2
-                    val updated=names+(slot to calibrated)
-                    if(step==3) {
-                        val candidate=requireNotNull(pair).copy(
-                            nameP1=updated.getValue(V1HudPlacement.P1).region,
-                            nameP2=updated.getValue(V1HudPlacement.P2).region)
-                        withContext(Dispatchers.IO) { bank.save(candidate) }
-                        pair=candidate
+                    val rgb=requireNotNull(calibrated.confirmedRgb)
+                    require(V1CalibrationRules.newMoment(nameSamples.map { it.first },time)) { "Choose a different moment." }
+                    require(nameSamples.all { (_,prior) ->
+                        val other=requireNotNull(prior.confirmedRgb)
+                        PovGuard(other).matches(rgb) && PovGuard(rgb).matches(other)
+                    }) { "This name does not match your earlier sample. Choose your own name again." }
+                    val updated=nameSamples+(time to calibrated)
+                    if(updated.size==3) {
+                        val profile=V1NameProfile(layout=V1HudLayout(requireNotNull(source).displayWidth,requireNotNull(source).displayHeight),
+                            region=calibrated.region,
+                            references=updated.map { java.util.Base64.getEncoder().encodeToString(requireNotNull(it.second.confirmedRgb)) },
+                            times=updated.map { it.first })
+                        withContext(Dispatchers.IO) { bank.add(profile) }
+                        names=mapOf(V1HudPlacement.P1 to profile.selection())
                     }
-                    names=updated;step++;clearSelection()
-                    message=if(step==4) "Calibration saved. Ready to generate a review montage." else "Name confirmed. Find the other HUD placement."
+                    nameSamples=updated;step++;clearSelection()
+                    message=if(step==6) "Calibration saved. Ready to generate a review montage." else "Name sample saved. Choose a different gameplay moment."
                 }}){Text("Yes, continue")}},
                 dismissButton={TextButton(enabled=!busy,onClick={
                     pendingName=null;selection=null
@@ -318,17 +346,26 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     Text("Confirm only if the detected number matches this image and your player's kill count.")
                 }},
                 confirmButton={TextButton(enabled=!busy,onClick={run {
-                    if(step==0) p1=calibrated else {
-                        val first=requireNotNull(p1)
-                        require(V1HudAlignment.distinct(first.counter,calibrated.counter)) {
-                            "This is the same HUD position. Find your other replay HUD placement."
-                        }
-                        val candidate=V1CalibratedPair(p1=first,p2=calibrated)
-                        withContext(Dispatchers.IO) { bank.save(candidate) }
-                        pair=candidate
+                    val count=requireNotNull(calibrated.detectedCount)
+                    require(V1CalibrationRules.newMoment(counterSamples.map { it.first },time)) { "Choose a different moment." }
+                    require(V1CalibrationRules.newCount(counterSamples.map { requireNotNull(it.second.detectedCount) },count)) {
+                        "You already confirmed this count. Choose another kill count."
                     }
-                    step++; clearSelection()
-                    message=if(step==2) "Counter calibration saved. Select your player name." else "First counter saved. Find the other HUD placement."
+                    val updated=counterSamples+(time to calibrated)
+                    if(updated.size==3) {
+                        val hud=updated.first().second.copy(references=updated.map { it.second.references.first() },detectedCount=null)
+                        val profile=V1CounterProfile(hud=hud,counts=updated.map { requireNotNull(it.second.detectedCount) },
+                            times=updated.map { it.first })
+                        withContext(Dispatchers.IO) { bank.add(profile) }
+                        pair=profile.pair()
+                    }
+                    counterSamples=updated;step++;if(step==3 && names.isNotEmpty()) step=6
+                    clearSelection()
+                    message=when(step) {
+                        3 -> "Counter calibration saved. Select three moments showing your player name."
+                        6 -> "Calibration saved. Ready to generate."
+                        else -> "Counter sample saved. Choose a different kill count."
+                    }
                 }}){Text("Correct, continue")}},
                 dismissButton={TextButton(enabled=!busy,onClick={
                     pendingCounter=null

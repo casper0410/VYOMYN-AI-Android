@@ -8,7 +8,7 @@ internal class V1DualHudProbe(references: Map<V1HudPlacement, List<ByteArray>>) 
     private val banks = references.mapValues { (_, rows) -> rows.map { context(it) } }
     private val pixels = CounterPixels()
 
-    init { require(banks.keys == V1HudPlacement.entries.toSet() && banks.values.all(List<FloatArray>::isNotEmpty)) }
+    init { require(banks.isNotEmpty() && banks.keys.all { it in V1HudPlacement.entries } && banks.values.all(List<FloatArray>::isNotEmpty)) }
 
     data class Read(val placement: V1HudPlacement, val ratio: Float, val center: Double, val context: Double)
     data class Decision(val valid: List<Read>) {
@@ -17,7 +17,8 @@ internal class V1DualHudProbe(references: Map<V1HudPlacement, List<ByteArray>>) 
     }
 
     fun classify(p1: ByteArray, p2: ByteArray): Decision = Decision(
-        listOfNotNull(probe(V1HudPlacement.P1, p1), probe(V1HudPlacement.P2, p2))
+        listOfNotNull(if(V1HudPlacement.P1 in banks) probe(V1HudPlacement.P1, p1) else null,
+            if(V1HudPlacement.P2 in banks) probe(V1HudPlacement.P2, p2) else null)
     )
 
     fun probe(placement: V1HudPlacement, strip: ByteArray): Read? {

@@ -33,10 +33,12 @@ internal data class V1CalibratedHud(val layout: V1HudLayout, val counter: HudReg
 @Serializable
 internal data class V1CalibratedPair(val version: Int=1,
     val p1: V1CalibratedHud, val p2: V1CalibratedHud,
-    val nameP1: HudRegion?=null, val nameP2: HudRegion?=null) {
+    val nameP1: HudRegion?=null, val nameP2: HudRegion?=null,
+    val singlePlacement:Boolean=false) {
     fun nameRegion(slot:V1HudPlacement)=if(slot==V1HudPlacement.P1) nameP1 else nameP2
-    init { require(version==1 && p1.layout.compatible(p2.layout) && p1.counter!=p2.counter) }
-    fun placements()=mapOf(V1HudPlacement.P1 to p1,V1HudPlacement.P2 to p2)
+    init { require(version==1 && p1.layout.compatible(p2.layout) && (singlePlacement || p1.counter!=p2.counter)) }
+    fun placements()=if(singlePlacement) mapOf(V1HudPlacement.P1 to p1)
+        else mapOf(V1HudPlacement.P1 to p1,V1HudPlacement.P2 to p2)
     fun validate(): V1DualHudProbe {
         val banks=placements().mapValues { (_,slot) -> slot.region(); slot.strips() }
         val probe=V1DualHudProbe(banks)
@@ -95,7 +97,7 @@ internal class V1HudBankStore(context: Context) {
  * The user must select the actual player name, not an arbitrary HUD graphic.
  */
 internal data class V1PovSelection(val region: HudRegion,val timeUs: Long,
-    val confirmedRgb:ByteArray?=null) {
+    val confirmedRgb:ByteArray?=null,val templates:List<ByteArray> = emptyList()) {
     init { require(timeUs>=0 && (confirmedRgb==null || confirmedRgb.size==PovGuard.W*PovGuard.H*3)) }
 }
 
@@ -128,19 +130,18 @@ internal class V1NativeHudScanner(private val context: Context,private val check
         return ReplayCrop(rect.width(),rect.height(),rotation,region,w,h)
     }
 
-    /** Capture one placement from a user-selected clear moment. Two slots must both
-     * pass before saving the bank. Independent gameplay samples still gate acceptance.
-     */
+    /** Capture a counter at a selected moment; later samples reuse fixed geometry. */
     fun calibrate(source: V1Source, counter: HudRegion, timeUs: Long,
-        expectedCount: Int? = null, excludedPlacement: HudRegion? = null): V1CalibratedHud {
+        expectedCount: Int? = null, excludedPlacement: HudRegion? = null,
+        fixedRegion:HudRegion?=null): V1CalibratedHud {
         requireSource(source)
         val layout=layout(source)
         require(timeUs in 0 until source.asset.durationUs)
         require(expectedCount==null || expectedCount in 0..99)
-        val candidates=V1HudAlignment.candidates(layout,counter).filter {
+        val candidates=(fixedRegion?.let { listOf(it) } ?: V1HudAlignment.candidates(layout,counter)).filter {
             excludedPlacement==null || V1HudAlignment.distinct(excludedPlacement,it)
         }
-        require(candidates.isNotEmpty()) { "Tap the kill number in the other HUD placement, away from the screen edge." }
+        require(candidates.isNotEmpty()) { "Tap the visible kill number, away from the screen edge." }
         val start=(timeUs-600_000).coerceAtLeast(0)
         val end=minOf(source.asset.durationUs-1,start+1_200_000)
         val pixels=CounterPixels()
@@ -225,26 +226,26 @@ internal class V1NativeHudScanner(private val context: Context,private val check
     /** Locate the full name using native samples in the calibrated HUD strip.
      * Require three stable matching samples and an explicit user confirmation. */
     fun calibrateName(source:V1Source,pair:V1CalibratedPair,slot:V1HudPlacement,
-        rough:HudRegion,timeUs:Long):V1PovSelection {
+        rough:HudRegion,timeUs:Long,fixedRegion:HudRegion?=null):V1PovSelection {
         requireSource(source)
         val layout=layout(source)
         require(pair.p1.layout.compatible(layout) && timeUs in 0 until source.asset.durationUs)
         val counter=pair.placements().getValue(slot).counter
-        val strip=layout.strip(counter)
-        val guard=pair.validate()
+        val search=V1NameAlignment.search(layout,counter,rough)
         val start=(timeUs-450_000).coerceAtLeast(0)
         val end=minOf(source.asset.durationUs-1,start+900_000)
-        val rows=mutableListOf<ByteArray>()
         var next=start
-        ReplayDecoder(context,source.asset,checkpoint).decodeV1Hud(start,end) { pts,image,rotation ->
-            if(pts>=next && rows.size<6) {
-                next=pts+150_000
-                val rgb=crop(source,image,rotation,strip,V1NameAlignment.W,V1NameAlignment.H).extract(image)
-                if(guard.probe(slot,rgb)!=null) rows.add(rgb.copyOf())
+        val region=fixedRegion ?: run {
+            val rows=mutableListOf<ByteArray>()
+            ReplayDecoder(context,source.asset,checkpoint).decodeV1Hud(start,end) { pts,image,rotation ->
+                if(pts>=next && rows.size<6) {
+                    next=pts+150_000
+                    rows.add(crop(source,image,rotation,search.strip,V1NameAlignment.W,V1NameAlignment.H).extract(image).copyOf())
+                }
             }
-        }
-        val region=requireNotNull(V1NameAlignment.locate(layout,counter,rough,rows)) {
-            "Could not locate a stable player name in this HUD. Tap your name while the matching HUD is visible."
+            requireNotNull(V1NameAlignment.locate(search,rough,rows)) {
+                "Could not locate a stable player name near your tap. Choose a clear frame and tap or roughly box your full name."
+            }
         }
         data class NameFrame(val pts:Long,val rgb:ByteArray)
         val samples=mutableListOf<NameFrame>()
@@ -252,8 +253,7 @@ internal class V1NativeHudScanner(private val context: Context,private val check
         ReplayDecoder(context,source.asset,checkpoint).decodeV1Hud(start,end) { pts,image,rotation ->
             if(pts>=next && samples.size<6) {
                 next=pts+150_000
-                val rgb=crop(source,image,rotation,strip,V1NameAlignment.W,V1NameAlignment.H).extract(image)
-                if(guard.probe(slot,rgb)!=null) samples.add(NameFrame(pts,
+                samples.add(NameFrame(pts,
                     crop(source,image,rotation,region,PovGuard.W,PovGuard.H).extract(image).copyOf()))
             }
         }
@@ -265,21 +265,70 @@ internal class V1NativeHudScanner(private val context: Context,private val check
         return V1PovSelection(region,confirmed.pts,confirmed.rgb)
     }
 
+    /** Check only explicitly saved, fixed regions at separated points. No screen-wide
+     * HUD search, no auto-training. Ambiguous or unsupported profiles are not reused. */
+    fun matchProfiles(source:V1Source,profiles:V1FixedProfiles):V1ProfileMatch {
+        val layout=layout(source)
+        val counters=profiles.counters.filter { it.hud.layout.compatible(layout) }
+        val names=profiles.names.filter { it.layout.compatible(layout) }
+        if(counters.isEmpty() && names.isEmpty()) return V1ProfileMatch(null,null)
+        requireSource(source)
+        val probes=counters.map { it.pair().validate() }
+        val guards=names.map { V1NameConsensus(it.templates()) }
+        val counterHits=IntArray(counters.size)
+        val nameHits=IntArray(names.size)
+        // Eight separated moments across the replay; misses prompt manual calibration.
+        val duration=source.asset.durationUs
+        val moments=(1..8).map { duration*it/9 }.distinct()
+        CounterNet(context.assets).use { model ->
+            val decoder=ReplayDecoder(context,source.asset,checkpoint)
+            for(moment in moments) {
+                checkpoint()
+                val cHits=IntArray(counters.size)
+                val nHits=IntArray(names.size)
+                var next=moment
+                var frames=0
+                decoder.decodeV1Hud(moment,minOf(duration-1,moment+500_000)) { pts,image,rotation ->
+                    if(pts>=next && frames<3) {
+                        next=pts+150_000;frames++
+                        for(i in counters.indices) {
+                            val rgb=crop(source,image,rotation,layout.strip(counters[i].hud.counter),500,43).extract(image)
+                            if(probes[i].probe(V1HudPlacement.P1,rgb)!=null) {
+                                val (_,length)=model.infer(V1DualHudProbe.field(rgb,390))
+                                if(model.margin(length)>=1.0) cHits[i]++
+                            }
+                        }
+                        for(i in names.indices) {
+                            val rgb=crop(source,image,rotation,names[i].region,PovGuard.W,PovGuard.H).extract(image)
+                            if(guards[i].matches(rgb)) nHits[i]++
+                        }
+                    }
+                }
+                for(i in counters.indices) if(cHits[i]>=2) counterHits[i]++
+                for(i in names.indices) if(nHits[i]>=2) nameHits[i]++
+            }
+        }
+        requireSource(source)
+        return V1ProfileMatch(V1CalibrationRules.uniqueMatch(counterHits)?.let { counters[it] },
+            V1CalibrationRules.uniqueMatch(nameHits)?.let { names[it] })
+    }
+
     fun scan(source: V1Source, pair: V1CalibratedPair,
         selections: Map<V1HudPlacement,V1PovSelection>): V1NativeCounterResult {
         requireSource(source)
         val layout=layout(source)
         require(pair.p1.layout.compatible(layout) && pair.p2.layout.compatible(layout))
-        require(selections.keys==V1HudPlacement.entries.toSet())
+        require(selections.keys==pair.placements().keys)
         val probe=pair.validate()
         val decoder=ReplayDecoder(context,source.asset,checkpoint)
         val guards=selections.mapValues { (_,selection) ->
             require(selection.timeUs<source.asset.durationUs)
             val confirmed=selection.confirmedRgb
-            if(confirmed!=null) PovGuard(confirmed) else {
-                var guard: PovGuard?=null
+            if(selection.templates.isNotEmpty()) V1NameConsensus(selection.templates)
+            else if(confirmed!=null) V1NameConsensus(listOf(confirmed)) else {
+                var guard: V1NameConsensus?=null
                 decoder.decodeV1Hud(selection.timeUs,minOf(selection.timeUs+250_000,source.asset.durationUs-1)) { _,image,rotation ->
-                    if(guard==null) guard=PovGuard(crop(source,image,rotation,selection.region,PovGuard.W,PovGuard.H).extract(image))
+                    if(guard==null) guard=V1NameConsensus(listOf(crop(source,image,rotation,selection.region,PovGuard.W,PovGuard.H).extract(image)))
                 }
                 requireNotNull(guard) { "Select a readable player name for both placements" }
             }
@@ -297,7 +346,7 @@ internal class V1NativeHudScanner(private val context: Context,private val check
             val strips=placements.mapValues { (slot,calibration) ->
                 stripCrops.getOrPut(slot) { crop(source,image,rotation,calibration.region(),500,43) }.extract(image)
             }
-            val decision=probe.classify(strips.getValue(V1HudPlacement.P1),strips.getValue(V1HudPlacement.P2))
+            val decision=V1DualHudProbe.Decision(strips.mapNotNull { (slot,rgb) -> probe.probe(slot,rgb) })
             if(decision.ambiguous) return V1CounterRead(pts,V1ReadStatus.HUD_AMBIGUOUS)
             val slot=decision.placement?:return V1CounterRead(pts,V1ReadStatus.HUD_ABSENT)
             if(slot !in owned) return V1CounterRead(pts,V1ReadStatus.POV_REJECTED)
