@@ -57,9 +57,47 @@ internal object V1CfrVideoWriter {
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit): V1VideoWriteResult =
         writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, true)
 
+    // Opt-in T13 qualification only; never enables creative scheduling or shipping render.
+    fun writeFadeProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
+        outputMime: String, bitrate: Int, fade: V1T13, checkpoint: () -> Unit,
+        comparison: V1RenderedVariationVerifier? = null,
+        progress: (Long, Long) -> Unit): V1VideoWriteResult =
+        writeInternal(context, source, schedule, output, outputMime, bitrate, checkpoint, progress, false, fade, comparison)
+
+    // Diagnostic pair only. Keep production and T13 paths unchanged.
+    fun writeBlurPairProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
+        outputMime: String, bitrate: Int, established: List<V1MotionEvidence>, candidate: List<V1MotionEvidence>,
+        comparison: V1RenderedVariationVerifier, checkpoint: () -> Unit,
+        progress: (Long, Long) -> Unit): V1VideoWriteResult {
+        comparison.validateBlurPair(established,candidate)
+        return writeInternal(context,source,schedule,output,outputMime,bitrate,checkpoint,progress,
+            false,null,comparison,established.associateBy { it.frame } to candidate.associateBy { it.frame })
+    }
+
+    /** Combined qualification: common grade/fade, paired blur differences.
+     * The fade is deliberately identical in both lanes; it earns no variation credit.
+     * Full-raster pair readback remains a small-fixture diagnostic, not a shipping path.
+     */
+    fun writeCombinedProbe(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
+        outputMime: String, bitrate: Int, established: List<V1MotionEvidence>, candidate: List<V1MotionEvidence>,
+        fade: V1T13?, comparison: V1RenderedVariationVerifier, checkpoint: () -> Unit,
+        emulatorEncoderProbe: Boolean = false, progress: (Long, Long) -> Unit): V1VideoWriteResult {
+        require((established + candidate).all { fade == null || it.frame < fade.startFrame })
+        comparison.validateBlurPair(established,candidate)
+        return writeInternal(context,source,schedule,output,outputMime,bitrate,checkpoint,progress,
+            true,fade,comparison,established.associateBy { it.frame } to candidate.associateBy { it.frame },emulatorEncoderProbe)
+    }
+
     private fun writeInternal(context: Context, source: V1Source, schedule: V1FrameSchedule, output: File,
         outputMime: String, bitrate: Int, checkpoint: () -> Unit, progress: (Long, Long) -> Unit,
-        visualProbe: Boolean): V1VideoWriteResult {
+        visualProbe: Boolean, fade: V1T13? = null,
+        comparison: V1RenderedVariationVerifier? = null,
+        blurPair: Pair<Map<Long,V1MotionEvidence>,Map<Long,V1MotionEvidence>>? = null,
+        emulatorEncoderProbe: Boolean = false): V1VideoWriteResult {
+        require(comparison == null || fade != null || blurPair != null)
+        require(blurPair == null || (comparison != null && (visualProbe || fade == null)))
+        comparison?.requireBoundTo(source, schedule)
+        require(fade == null || ((!visualProbe || blurPair != null) && fade.totalFrames == V1OutputClock.frameCount(schedule.durationTicks)))
         require(outputMime in setOf("video/avc", "video/hevc") && bitrate > 0 && !output.exists())
         val extractor = openSource(context, source.asset)
         var complete = false
@@ -81,10 +119,18 @@ internal object V1CfrVideoWriter {
             require(transfer == 0 || transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) { "HDR requires a qualified render path" }
             require(width == source.displayWidth && height == source.displayHeight && width % 2 == 0 && height % 2 == 0)
             input.setInteger(MediaFormat.KEY_ROTATION, 0)
+            // Emulator-only offline diagnostic: AOSP's AVC software encoder can
+            // be limited to Level 4.1, 1080p30 and 12 Mbps. This config hint does
+            // NOT change the 60 Hz presentation schedule. It does not certify
+            // a Level 4.2 / hardware 60 fps production encoder.
+            if (emulatorEncoderProbe) {
+                require(android.os.Build.HARDWARE in setOf("ranchu","goldfish") &&
+                    width == 1920 && height == 1080 && outputMime == "video/avc")
+            }
             val config = MediaFormat.createVideoFormat(outputMime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_FRAME_RATE, 60)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, if(emulatorEncoderProbe) 30 else 60)
+                setInteger(MediaFormat.KEY_BIT_RATE, if(emulatorEncoderProbe) minOf(bitrate,10_000_000) else bitrate)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 for (key in listOf(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.KEY_COLOR_RANGE)) {
@@ -94,7 +140,7 @@ internal object V1CfrVideoWriter {
             val encoder = startCodec(config, encoder = true, target = null, checkpoint = checkpoint)
             val sink = requireNotNull(encoder.second)
             try {
-                V1EglFrames(sink, rotation, width, height, visualProbe).use { frames ->
+                V1EglFrames(sink, rotation, width, height, visualProbe, fade, comparison, blurPair).use { frames ->
                     extractor.selectTrack(index)
                     val decoder = startCodec(input, encoder = false, target = frames.input, checkpoint = checkpoint).first
                     try {
@@ -127,11 +173,17 @@ internal object V1CfrVideoWriter {
             var codec: MediaCodec? = null
             var surface: Surface? = null
             try {
-                if (encoder && !info.getCapabilitiesForType(mime).isFormatSupported(format)) continue
+                if (encoder && !info.getCapabilitiesForType(mime).isFormatSupported(format)) {
+                    val caps=info.getCapabilitiesForType(mime)
+                    val video=caps.videoCapabilities
+                    android.util.Log.w("GhostCodec","Rejected ${info.name}: $format; sizes=${video.supportedWidths}x${video.supportedHeights}, bitrate=${video.bitrateRange}, rates=${video.supportedFrameRates}")
+                    continue
+                }
                 codec = MediaCodec.createByCodecName(info.name)
                 codec.configure(format, target, null, if (encoder) MediaCodec.CONFIGURE_FLAG_ENCODE else 0)
                 surface = if (encoder) codec.createInputSurface() else null
                 codec.start()
+                if(encoder) android.util.Log.i("GhostCodec","Opened ${info.name}: $format")
                 return codec to surface
             } catch (failure: Exception) {
                 runCatching { surface?.release() }
@@ -220,7 +272,7 @@ internal object V1CfrVideoWriter {
                         released = true
                         frames.await(checkpoint)
                         do {
-                            frames.draw(target.index)
+                            frames.draw(target)
                             submitted++
                             drainEncoder(false)
                             if (submitted % 60L == 0L || submitted == count) progress(submitted, count)
@@ -249,7 +301,7 @@ internal object V1CfrVideoWriter {
     }
 }
 
-private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean) : AutoCloseable {
+private class V1EglFrames(encoder: Surface, rotation: Int, private val width: Int, private val height: Int, private val visualProbe: Boolean, private val fade: V1T13?, private val comparison: V1RenderedVariationVerifier?, private val blurPair: Pair<Map<Long,V1MotionEvidence>,Map<Long,V1MotionEvidence>>?) : AutoCloseable {
     private val signal = Semaphore(0)
     private val callback = HandlerThread("ghost-v1-decoder-surface")
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -265,10 +317,12 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
     private var position = -1
     private var coordinate = -1
     private var matrix = -1
+    private var fadeGain = -1
     private var gradeEnabled = -1
     private var exposure = -1
     private var contrast = -1
     private var checkedFrames = 0
+    private var pairedBlur: V1PairedGpuBlur? = null
 
     init {
         try {
@@ -301,6 +355,8 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             position = GL.glGetAttribLocation(program, "position")
             coordinate = GL.glGetAttribLocation(program, "coord")
             matrix = GL.glGetUniformLocation(program, "transform")
+            fadeGain = GL.glGetUniformLocation(program, "fadeGain")
+            check(fadeGain >= 0)
             gradeEnabled = GL.glGetUniformLocation(program, "gradeEnabled")
             exposure = GL.glGetUniformLocation(program, "exposure")
             contrast = GL.glGetUniformLocation(program, "contrast")
@@ -316,6 +372,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             }
             vertices.position(0)
             GL.glViewport(0, 0, width, height)
+            if (blurPair != null) pairedBlur = V1PairedGpuBlur(width,height)
         } catch (failure: Throwable) {
             close()
             throw failure
@@ -333,7 +390,8 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         ready.getTransformMatrix(transform)
     }
 
-    fun draw(index: Long) {
+    fun draw(target: V1ScheduledFrame) {
+        val index = target.index
         GL.glUseProgram(program)
         GL.glActiveTexture(GL.GL_TEXTURE0)
         GL.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texture)
@@ -345,6 +403,30 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         vertices.position(2)
         GL.glVertexAttribPointer(coordinate, 2, GL.GL_FLOAT, false, 16, vertices)
         GL.glUniform1i(gradeEnabled, 0)
+        GL.glUniform1f(fadeGain, 1f)
+        if (!visualProbe && fade != null && (index >= fade.startFrame || comparison != null)) {
+            // Read the very same decoded presentation with and without the fade.
+            // Diagnostic only: no per-frame readbacks in the normal writer.
+            val sw = minOf(width, 96)
+            val sh = minOf(height, 54)
+            GL.glViewport(0, 0, sw, sh)
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            val before = readRgb(sw, sh)
+            val gain = fade.gain(index)
+            GL.glUniform1f(fadeGain, gain.toFloat())
+            GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+            val after = readRgb(sw, sh)
+            val maxError = before.indices.maxOf {
+                kotlin.math.abs(kotlin.math.round((before[it].toInt() and 255) * gain).toInt() -
+                    (after[it].toInt() and 255))
+            }
+            check(maxError <= 2) { "T13 GPU/CPU mismatch at frame $index: $maxError RGB8 levels" }
+            if (index == fade.startFrame) check(before.contentEquals(after))
+            if (index == fade.totalFrames - 1) check(after.all { it == 0.toByte() })
+            comparison?.observe(target, target, before, after)
+            if (index >= fade.startFrame) android.util.Log.i("GhostT13", "frame=$index gain=$gain RGB8 maxError=$maxError")
+            GL.glViewport(0, 0, width, height)
+        }
         if (visualProbe) {
             // Sample the actual decoded OES texture in display orientation. This small
             // diagnostic readback is not enabled in the production/clean writer.
@@ -368,8 +450,15 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
                 android.util.Log.i("GhostVisual", "frame=$index RGB8 maxError=$maxError checks=$checkedFrames")
             }
             GL.glViewport(0, 0, width, height)
+            if (fade != null) GL.glUniform1f(fadeGain, fade.gain(index).toFloat())
         }
-        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+        if (blurPair != null) {
+            val (a,b) = requireNotNull(pairedBlur).drawPair(blurPair.first[index],blurPair.second[index]) {
+                GL.glDrawArrays(GL.GL_TRIANGLE_STRIP,0,4)
+            }
+            if (visualProbe && fade != null && index == fade.totalFrames-1) check(b.all { it == 0.toByte() }) { "Combined fade final frame is not black" }
+            requireNotNull(comparison).observe(target,target,a,b)
+        } else GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
         check(GL.glGetError() == GL.GL_NO_ERROR) { "GPU frame draw failed" }
         check(EGLExt.eglPresentationTimeANDROID(display, window, Math.multiplyExact(index, 1_000_000_000L) / 60))
         check(EGL14.eglSwapBuffers(display, window)) { "Encoder surface swap failed" }
@@ -404,11 +493,12 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
             shader(GL.GL_FRAGMENT_SHADER, if (!visualProbe) """
                 #extension GL_OES_EGL_image_external : require
                 precision mediump float; varying vec2 uv; uniform samplerExternalOES video;
-                void main() { gl_FragColor=texture2D(video,uv); }
+                uniform float fadeGain;
+                void main() { vec4 sampled=texture2D(video,uv); gl_FragColor=vec4(sampled.rgb*fadeGain,sampled.a); }
             """.trimIndent() else """
                 #extension GL_OES_EGL_image_external : require
                 precision highp float; varying vec2 uv; uniform samplerExternalOES video;
-                uniform int gradeEnabled; uniform float exposure; uniform float contrast;
+                uniform int gradeEnabled; uniform float exposure; uniform float contrast; uniform float fadeGain;
                 float luma(vec3 c) { return dot(c,vec3(.2126,.7152,.0722)); }
                 float decodeS(float x) { return x<=.04045 ? x/12.92 : pow((x+.055)/1.055,2.4); }
                 float encodeS(float x) { x=clamp(x,0.,1.); return x<=.0031308 ? x*12.92 : 1.055*pow(x,1./2.4)-.055; }
@@ -430,7 +520,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
                     float anchor=clamp(luma(c),0.,1.), maximum=max(c.r,max(c.g,c.b));
                     float ratio=maximum>1. ? (1.-anchor)/max(maximum-anchor,1e-6) : 1.;
                     c=vec3(anchor)+(c-vec3(anchor))*ratio;
-                    gl_FragColor=vec4(mix(orig,vec3(encodeS(c.r),encodeS(c.g),encodeS(c.b)),.65),sampled.a);
+                    gl_FragColor=vec4(mix(orig,vec3(encodeS(c.r),encodeS(c.g),encodeS(c.b)),.65)*fadeGain,sampled.a);
                 }
             """.trimIndent())
         } catch (failure: Throwable) {
@@ -459,6 +549,7 @@ private class V1EglFrames(encoder: Surface, rotation: Int, private val width: In
         decoded?.release()
         callback.quitSafely()
         if (eglContext != EGL14.EGL_NO_CONTEXT && EGL14.eglGetCurrentContext() == eglContext) {
+            pairedBlur?.close()
             if (program != 0) GL.glDeleteProgram(program)
             if (texture != 0) GL.glDeleteTextures(1, intArrayOf(texture), 0)
         }

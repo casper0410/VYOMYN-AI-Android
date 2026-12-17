@@ -6,6 +6,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.Checkbox
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.LinearProgressIndicator
@@ -53,6 +55,7 @@ internal fun V1QualificationPanel(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var evidence by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var candidateMusic by rememberSaveable { mutableStateOf(false) }
     var job by remember { mutableStateOf<Job?>(null) }
     var stage by remember { mutableStateOf<String?>(null) }
     var fraction by remember { mutableStateOf<Float?>(null) }
@@ -109,7 +112,7 @@ internal fun V1QualificationPanel(
             fraction = null
             try {
                 result = V1RenderQualification(context.applicationContext, container.ghostV1MediaWorkspace)
-                    .render(Uri.parse(source), input, music?.let(Uri::parse)) { name, progress ->
+                    .render(Uri.parse(source), input, music?.let(Uri::parse), candidateMusic) { name, progress ->
                         stage = name
                         fraction = progress
                     }
@@ -129,6 +132,10 @@ internal fun V1QualificationPanel(
         Text("Use independently verified anchors and player coverage. This check exercises native pacing, video and AudioNet fallback. Automatic detection and creative effects require separate qualification.",
             style = MaterialTheme.typography.bodySmall)
         val running = job?.isActive == true
+        Row {
+            Checkbox(checked = candidateMusic, onCheckedChange = { candidateMusic = it }, enabled = !running && music != null)
+            Text("Test offline candidate music analysis (short songs). Original V5 parity pending.", style = MaterialTheme.typography.bodySmall)
+        }
         ObsidianSecondaryButton(
             if (evidence == null) "Select V1 qualification JSON" else "Qualification JSON selected · change",
             { select.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },

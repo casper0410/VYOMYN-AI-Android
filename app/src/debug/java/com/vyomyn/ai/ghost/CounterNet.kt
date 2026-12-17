@@ -67,6 +67,16 @@ internal class CounterNet(assets: AssetManager) : CounterNetV3Port {
         return decode(logits)
     }
 
+    fun margin(layout: Int): Double {
+        fun head(name: String): Double {
+            val values=logits.getValue(name).single()
+            require(values.all { it.isFinite() })
+            val best=values.indices.maxBy { values[it] }
+            return (values[best]-values.indices.filter { it!=best }.maxOf { values[it] }).toDouble()
+        }
+        return minOf(head("length"),if(layout==0) head("centre") else minOf(head("left"),head("right")))
+    }
+
     fun hasReliableRead(layout: Int): Boolean {
         fun confident(name: String): Boolean {
             val values = logits.getValue(name).single()

@@ -36,6 +36,22 @@ internal object V1CounterEvidence {
         return result
     }
 
+    /** Recover possible rapid consecutive changes without changing pinned reference windows.
+     * A jump requests dense inspection, never synthetic intervening kills. */
+    fun adaptiveWindows(coarse: List<V1CounterRead>,durationUs: Long): List<LongRange> {
+        require(coarse.zipWithNext().all { (a,b) -> a.ptsUs<b.ptsUs })
+        val ranges=mutableListOf<LongRange>()
+        for((a,b) in coarse.filter { it.status==V1ReadStatus.ACCEPTED }.zipWithNext()) {
+            if(b.value==a.value) continue
+            val from=(a.ptsUs-350_000).coerceAtLeast(0)
+            val to=(b.ptsUs+350_000).coerceAtMost(durationUs)
+            val prior=ranges.lastOrNull()
+            if(prior!=null && from<=prior.last) ranges[ranges.lastIndex]=prior.first..maxOf(prior.last,to)
+            else ranges+=from..to
+        }
+        return ranges
+    }
+
     fun reconcile(dense: List<V1CounterRead>, barriers: List<V1CounterRead> = emptyList()): List<V1CounterTransition> {
         require(dense.zipWithNext().all { (a, b) -> a.ptsUs < b.ptsUs })
         val blocked = (dense.asSequence() + barriers.asSequence()).filter {

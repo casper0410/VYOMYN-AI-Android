@@ -113,6 +113,21 @@ fun AutoStudioLandingScreen(
     onStartMontage: () -> Unit,
     onOpenGhostManagement: () -> Unit
 ) {
+    var v1Open by remember { mutableStateOf(false) }
+    if(v1Open && com.vyomyn.ai.BuildConfig.DEBUG && com.vyomyn.ai.BuildConfig.DEVICE_DIAGNOSTICS) {
+        val application=LocalContext.current.applicationContext as com.vyomyn.ai.VyomynApplication
+        var busy by remember { mutableStateOf(false) }
+        BackHandler { if(!busy)v1Open=false }
+        ObsidianScreenBackground {
+            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal=16.dp)) {
+                ObsidianTopBar(title="GHOST V1",onBack={if(!busy)v1Open=false})
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical=12.dp)) {
+                    com.vyomyn.ai.feature.diagnostics.V1ScanPanel(application.container){busy=it}
+                }
+            }
+        }
+        return
+    }
     ObsidianScreenBackground {
         Column(
             modifier = Modifier
@@ -193,6 +208,10 @@ fun AutoStudioLandingScreen(
                 }
             }
 
+            if(com.vyomyn.ai.BuildConfig.DEBUG && com.vyomyn.ai.BuildConfig.DEVICE_DIAGNOSTICS) {
+                ObsidianPrimaryButton(text="GHOST V1 · Device test",onClick={v1Open=true},
+                    modifier=Modifier.fillMaxWidth().padding(bottom=8.dp))
+            }
             ObsidianPrimaryButton(
                 text = "Create Montage",
                 onClick = onStartMontage,

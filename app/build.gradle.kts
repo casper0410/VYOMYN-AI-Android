@@ -141,6 +141,7 @@ dependencies {
 
     androidTestImplementation(libs.androidx.junit)
     // Native optical-flow qualification only; not packaged into the Studio application.
+    debugImplementation("org.opencv:opencv:4.12.0")
     androidTestImplementation("org.opencv:opencv:4.12.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
     debugImplementation("com.google.ai.edge.litert:litert:2.4.1")

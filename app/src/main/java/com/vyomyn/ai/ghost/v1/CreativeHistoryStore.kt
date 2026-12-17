@@ -56,6 +56,21 @@ internal class CreativeHistoryStore(
         true
     }
 
+    /** Call only after the matching edited revision is committed. Reuses the existing atomic
+     * store and stable operation ID; requested or incomplete effects never earn variation.
+     */
+    suspend fun appendRenderedVariation(entry: CreativeHistoryEntry,
+        evidence: V1RenderedVariationVerifier.Evidence): Boolean {
+        require(entry.lane == CreativeLane.VARIATION && evidence.qualifies &&
+            entry.operationId == evidence.operationId)
+        return append(entry)
+    }
+
+    suspend fun findOperation(operationId: String): CreativeHistoryEntry? = locked {
+        require(operationId.matches(historyId))
+        read(File(directory(),fileName)).firstOrNull { it.operationId == operationId }
+    }
+
     suspend fun recent(policyVersion: String, limit: Int): List<CreativeHistoryEntry> = locked {
         require(policyVersion.matches(historyId) && limit in 1..capacity)
         read(File(directory(), fileName)).asReversed().filter { it.policyVersion == policyVersion }.take(limit)

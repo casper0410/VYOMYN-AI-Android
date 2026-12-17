@@ -142,7 +142,7 @@ internal class ReplayDecoder(
             val transfer = format.getInteger(MediaFormat.KEY_COLOR_TRANSFER, -1)
             require(standard in listOf(MediaFormat.COLOR_STANDARD_BT601_PAL, MediaFormat.COLOR_STANDARD_BT601_NTSC) &&
                 range == MediaFormat.COLOR_RANGE_LIMITED && transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
-                "Requires tagged limited-range BT.601 SDR gameplay"
+                "Requires tagged limited-range BT.601 SDR gameplay (standard=$standard range=$range transfer=$transfer)"
             }
             if (checkFixedLayout) {
                 val width = format.getInteger(MediaFormat.KEY_WIDTH)
@@ -232,6 +232,15 @@ internal class ReplayDecoder(
         }
     }
 
+    /** V1 dual-HUD scan: native unrotated YUV, same strict color policy as CounterNet,
+     * exact presentation timestamps, no implicit default counter crop or sampled seeks.
+     */
+    fun decodeV1Hud(fromUs: Long, throughUs: Long?, onFrame: (Long, Image, Int) -> Unit) {
+        decodeFrames(fromUs,throughUs,counterLayout=true,boundedSeek=false,checkFixedLayout=false) { time,read,rotation ->
+            if(time>=fromUs) read.read { onFrame(time,it,rotation) }
+        }
+    }
+
     private interface ImageReader {
         fun <T> read(consume: (Image) -> T): T
     }
@@ -244,6 +253,7 @@ internal class ReplayDecoder(
     }
 
     private fun decodeFrames(fromUs: Long, throughUs: Long?, counterLayout: Boolean, boundedSeek: Boolean = false,
+                             checkFixedLayout: Boolean = !boundedSeek,
                              onFrame: (Long, ImageReader, Int) -> Unit) {
         val extractor = MediaExtractor()
         try {
@@ -261,7 +271,7 @@ internal class ReplayDecoder(
             }
             if (boundedSeek && fromUs > 0 &&
                 (extractor.sampleTime < 0 || fromUs - extractor.sampleTime > 5_000_000)) return
-            val codec = open(extractor.getTrackFormat(track), counterLayout, !boundedSeek)
+            val codec = open(extractor.getTrackFormat(track), counterLayout, checkFixedLayout)
             try {
                 pump(codec, extractor, throughUs, onFrame)
             } finally {

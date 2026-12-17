@@ -38,7 +38,7 @@ internal class V1RenderQualification(private val context: Context, private val w
     private data class SourceFormat(val width: Int, val height: Int, val durationUs: Long, val hasAudio: Boolean)
 
     suspend fun render(
-        replay: Uri, evidence: Uri, music: Uri?, progress: (String, Float?) -> Unit
+        replay: Uri, evidence: Uri, music: Uri?, candidateMusicFrontend: Boolean = false, progress: (String, Float?) -> Unit
     ): V1QualificationResult {
         var resultFile: File? = null
         var completed = false
@@ -85,7 +85,11 @@ internal class V1RenderQualification(private val context: Context, private val w
                     val raw = File(job.directory, "source-song.f32")
                     V1AudioWriter.music(context, it.copy(durationUs = songLength), raw, job.checkpoint)
                     val output = File(job.directory, "fitted.f32")
-                    status = V1AudioNet.fit(raw, plan.audioFrames, output, features = null, checkpoint = job.checkpoint)
+                    val features = if (candidateMusicFrontend && V1FloatPcm(raw).use { it.frames < plan.audioFrames }) {
+                        progress("Analyzing music offline (candidate frontend)", null)
+                        V1MusicFrontend.analyze(raw, job.checkpoint)?.features
+                    } else null
+                    status = V1AudioNet.fit(raw, plan.audioFrames, output, features = features, checkpoint = job.checkpoint)
                     raw.delete()
                     output
                 }
