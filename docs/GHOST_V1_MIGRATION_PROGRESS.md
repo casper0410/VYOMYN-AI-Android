@@ -80,3 +80,8 @@ Branch: integration/ghost-v1-native.
 
 ## Remaining
 Real positive independent HP/SnD/Control scan and full gameplay render, source/reference parity, production Studio wiring and durable recovery, physical device qualification. No kill-to-beat synchronization or mandatory processing deadline. No model replacement. No merge or APK release until mandatory combined qualification.
+
+## Consolidated device acceptance integration
+- 51508cc host 49947101834 and runtime 49947101614 passed, 263 decoded 1080p frames at 60 Hz, 210400 samples, 113 tracks, 95 changed frames. No new standalone parity stage.
+- Private diagnostics APK now exposes the native montage workflow from Auto Studio. Optional independent truth still uses the unchanged strict accuracy gate. Without truth it exports only review candidates with owned coverage and supported observed timestamps, excludes unresolved candidates, explicitly does not confirm kills or certify accuracy. Select HP/SND/CONTROL manually; no kill-to-beat sync. The device report includes source identity, actual transitions/ownership/unresolved intervals, render outcome and elapsed time. Release path stays gated and existing Studio behavior stays available.
+- The same runtime-tested APK is packaged only after the combined emulator workflow passes, with offline permission, ARM64 model/runtime and signature checks. This is a private physical-device acceptance build, not a production release or proof of independent real gameplay accuracy. Actual hardware 60 fps export, complete independent HP/SnD/Control truth, performance, thermal and release project lifecycle remain pending.

@@ -9,6 +9,25 @@ import java.io.File
  * This is a qualification adapter, not authority for unlabelled production footage.
  */
 internal object V1QualifiedScanHandoff {
+    /** Review-only candidate montage for private device acceptance. No inferred or
+     * label-supplied kill, no accuracy assertion, no unresolved candidate promotion. */
+    fun reviewAnchors(source: V1Source,transitions: List<V1CounterTransition>,
+        owned: List<PovRange>,unresolved: List<LongRange>): List<V1KillAnchor> {
+        val end=V1OutputClock.usToTicks(source.asset.durationUs)
+        val rows=transitions.sortedBy { it.after.ptsUs }
+        require(rows.distinctBy { it.after.ptsUs }.size==rows.size)
+        return rows.mapNotNull { row ->
+            require(row.before.status==V1ReadStatus.ACCEPTED && row.after.status==V1ReadStatus.ACCEPTED &&
+                row.after.value==row.before.value!!+1 && row.before.ptsUs<row.after.ptsUs &&
+                row.lastSupportUs>=row.after.ptsUs)
+            val tick=V1OutputClock.usToTicks(row.after.ptsUs)
+            val start=V1OutputClock.usToTicks(row.before.ptsUs)
+            val stop=V1OutputClock.usToTicks(row.lastSupportUs)+1
+            require(stop<=end && owned.any { start>=it.start && stop<=it.endExclusive })
+            if(unresolved.any { row.after.ptsUs in it }) null
+            else V1KillAnchor("candidate-${row.after.ptsUs}",tick,start,stop)
+        }
+    }
     fun anchors(truth: V1ScanTruth, source: V1Source, transitions: List<V1CounterTransition>,
         owned: List<PovRange>, unresolved: List<LongRange>): List<V1KillAnchor> {
         val score=V1ScanAccuracy.evaluate(truth,source.contentSha256,source.asset.durationUs,

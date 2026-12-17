@@ -48,6 +48,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
     var job by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf("Choose a local replay to begin.") }
     var truth by remember { mutableStateOf<V1ScanTruth?>(null) }
+    var mode by remember { mutableStateOf(V1MatchMode.HP) }
     var result by remember { mutableStateOf<V1NativeCounterResult?>(null) }
     var score by remember { mutableStateOf<V1ScanScore?>(null) }
     var music by remember { mutableStateOf<Uri?>(null) }
@@ -106,7 +107,8 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     V1ScanAccuracy.evaluate(it,src.contentSha256,src.asset.durationUs,emptyList(),emptyList(),emptyList())
                 }
             }
-            score=null; result=null
+            mode=V1MatchMode.valueOf(requireNotNull(truth).mode)
+            score=null; result=null; montage=null
             message="Independent labels loaded. Tolerance: ${truth!!.toleranceUs} µs."
         }
     }
@@ -129,6 +131,15 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
             message="Montage saved."
         }
     }
+    val saveReport=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")){uri->
+        val report=montage?.report
+        if(uri!=null && report!=null)run {
+            withContext(Dispatchers.IO) {
+                requireNotNull(context.contentResolver.openOutputStream(uri,"wt")).use{it.write(report.encodeToByteArray())}
+            }
+            message="Device report saved."
+        }
+    }
     LaunchedEffect(source,time,step) {
         val src=source
         loaded=-1; preview=null
@@ -149,8 +160,8 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         }
     }
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
-        Text("GHOST V1 scanner qualification",style=MaterialTheme.typography.titleMedium)
-        Text("Offline · landscape 1080p+ · selected-player evidence only. No automatic montage authority.")
+        Text("GHOST V1 · device acceptance",style=MaterialTheme.typography.titleMedium)
+        Text("Offline · landscape 1080p+ · selected-player evidence only. Unlabelled exports are review candidates, not confirmed kills.")
         Button(onClick={picker.launch(arrayOf("video/*"))},enabled=!busy) { Text("Choose replay") }
         val src=source
         if(src!=null) {
@@ -195,7 +206,14 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     }
                 }) { Text(if(step<2) "Validate counter" else "Confirm player name") }
             } else {
-                Button(enabled=!busy,onClick={labels.launch(arrayOf("application/json","text/plain","application/octet-stream"))}) { Text(if(truth==null) "Select independent labels" else "Change independent labels") }
+                Text("Match mode")
+                Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                    V1MatchMode.entries.forEach { m ->
+                        FilterChip(selected=mode==m,onClick={mode=m;montage=null},enabled=!busy && truth==null,label={Text(m.name)})
+                    }
+                }
+                Button(enabled=!busy,onClick={labels.launch(arrayOf("application/json","text/plain","application/octet-stream"))}) { Text(if(truth==null) "Select independent labels (optional)" else "Change independent labels") }
+                if(truth!=null)TextButton(enabled=!busy,onClick={truth=null;score=null;montage=null}){Text("Clear labels")}
                 Button(enabled=!busy,onClick={run {
                     result=null;score=null;message="Scanning native frames and checking selected-player coverage…"
                     val scanned=container.ghostV1MediaWorkspace.run(V1PlanStage.NATIVE_RENDER,0,{}) { work ->
@@ -212,15 +230,15 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
                     Button(enabled=!busy,onClick={chooseMusic.launch(arrayOf("audio/*"))}) { Text(if(music==null)"Choose music (optional)" else "Change music") }
                     if(music!=null)TextButton(enabled=!busy,onClick={music=null}){Text("Clear")}
                 }
-                Button(enabled=!busy && truth!=null,onClick={run {
+                Button(enabled=!busy,onClick={run {
                     montage=null
                     val rendered=V1GameplayQualification.run(context,container.ghostV1MediaWorkspace,src,
-                        requireNotNull(pair),names,requireNotNull(truth),music){message=it}
+                        requireNotNull(pair),names,truth,music,mode){message=it}
                     montage=rendered
                     score=rendered.score
-                    message="Native gameplay qualification montage created."
-                }}) { Text("Scan + generate GHOST V1 montage") }
-                Text("Requires independent labels. Candidate full-resolution output; release not qualified.",style=MaterialTheme.typography.bodySmall)
+                    message=if(rendered.score?.passes==true) "Labelled gameplay fixture passed; montage created." else "Review-only montage created. Accuracy not independently verified."
+                }}) { Text(if(truth==null)"Generate review montage" else "Verify + generate GHOST V1 montage") }
+                Text("Without labels, unresolved events are excluded and accuracy is not certified. Release stays gated.",style=MaterialTheme.typography.bodySmall)
             }
             TextButton(enabled=!busy,onClick={run { withContext(Dispatchers.IO) { bank.clear() }
                 pair=null;p1=null;names=emptyMap();result=null;score=null;step=0;clearSelection();message="Calibration reset." }}) { Text("Reset both HUD placements") }
@@ -231,6 +249,7 @@ internal fun V1ScanPanel(container: AppContainer,onBusy:(Boolean)->Unit) {
         montage?.let { result ->
             Text("${result.rendered.frames} frames · ${result.rendered.musicStatus} · ${result.rendered.outcome.entry.lane}")
             Button(enabled=!busy,onClick={saveMontage.launch("GHOST-V1-gameplay.mp4")}) { Text("Save generated montage") }
+            OutlinedButton(enabled=!busy,onClick={saveReport.launch("GHOST-V1-device-report.json")}) { Text("Save device report") }
         }
         if(busy) { LinearProgressIndicator(Modifier.fillMaxWidth()); TextButton(onClick={job?.cancel()}) { Text("Cancel") } }
         Text(message)

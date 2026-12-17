@@ -7,6 +7,7 @@ on:
       - 'app/src/main/java/com/vyomyn/ai/ghost/v1/**'
       - 'app/src/debug/java/com/vyomyn/ai/ghost/**'
       - 'app/src/debug/java/com/vyomyn/ai/feature/diagnostics/**'
+      - 'app/src/main/java/com/vyomyn/ai/feature/autostudio/**'
       - 'app/src/main/java/com/vyomyn/ai/media/audio/**'
       - 'tools/ghost_v1/device_fixture.py'
       - 'tools/ghost_v1/full_resolution_fixture.py'
@@ -64,6 +65,37 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             bash tools/ghost_v1/run_native_parity.sh
+      - name: Verify single device acceptance APK
+        if: success() && github.ref == 'refs/heads/integration/ghost-v1-native'
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          aapt="$(find "$ANDROID_SDK_ROOT/build-tools" -name aapt | sort -V | tail -1)"
+          signer="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)"
+          "$aapt" dump badging "$apk" | grep -F "package: name='com.aistudio.vyomynai.vymnkr.diagnostics'"
+          permissions="$("$aapt" dump permissions "$apk")"
+          if grep -Fq 'android.permission.INTERNET' <<< "$permissions"; then exit 1; fi
+          "$signer" verify "$apk"
+          python3 - "$apk" <<'PY'
+          import hashlib,sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert hashlib.sha256(z.read("assets/counternet_v03_fp32.tflite")).hexdigest()=="bb697ae7781c3109b995fbc0905da51e69d1bbb05b294bafc5673efb044cae5a"
+              assert "lib/arm64-v8a/libopencv_java4.so" in z.namelist()
+              assert "lib/arm64-v8a/liblitert.so" in z.namelist()
+          PY
+          mkdir -p build/ghost-device-apk
+          cp "$apk" build/ghost-device-apk/GHOST-V1-device-test.apk
+          (cd build/ghost-device-apk && sha256sum GHOST-V1-device-test.apk > GHOST-V1-device-test.apk.sha256)
+      - name: Upload single device acceptance APK
+        if: success() && github.ref == 'refs/heads/integration/ghost-v1-native'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GHOST-V1-device-test-${{ github.sha }}
+          path: build/ghost-device-apk/
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload native qualification evidence
         if: always()
         uses: actions/upload-artifact@v4
