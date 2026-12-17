@@ -9,6 +9,7 @@ on:
       - 'app/src/debug/java/com/vyomyn/ai/feature/diagnostics/**'
       - 'app/src/main/java/com/vyomyn/ai/media/audio/**'
       - 'tools/ghost_v1/device_fixture.py'
+      - 'tools/ghost_v1/full_resolution_fixture.py'
       - 'tools/ghost_v1/run_native_parity.sh'
       - '.github/workflows/ghost-v1-runtime.yml'
   workflow_dispatch:
@@ -20,7 +21,7 @@ concurrency:
 jobs:
   native-synthetic:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       ORG_GRADLE_PROJECT_ghostBeatThis: 'false'
       ORG_GRADLE_PROJECT_vyomynDiagnostics: 'true'
@@ -41,6 +42,7 @@ jobs:
       - name: Generate synthetic source and enable KVM
         run: |
           python3 tools/ghost_v1/device_fixture.py make app/src/androidTest/assets/ghost-parity
+          python3 tools/ghost_v1/full_resolution_fixture.py app/src/androidTest/assets/ghost-parity
           ffmpeg -nostdin -v error -f lavfi -i color=black:s=1920x1080:r=30:d=1 -c:v libx264 -pix_fmt yuv420p -bf 0 -colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m -color_range tv -x264-params 'colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=tv' -movflags +write_colr /tmp/ghost-blank-vui.mp4
           ffmpeg -nostdin -v error -i /tmp/ghost-blank-vui.mp4 -c copy -color_primaries smpte170m -color_trc smpte170m -colorspace smpte170m -color_range tv -movflags +write_colr app/src/androidTest/assets/ghost-parity/blank-hud.mp4
           python3 - <<'PY'
@@ -62,7 +64,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             bash tools/ghost_v1/run_native_parity.sh
-      - name: Upload synthetic evidence only
+      - name: Upload native qualification evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:

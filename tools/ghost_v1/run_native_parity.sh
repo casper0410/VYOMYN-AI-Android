@@ -98,3 +98,41 @@ assert abs(Fraction(audio["duration_ts"])*Fraction(audio["time_base"])-Fraction(
 print("Combined synthetic final MP4 verified:",row)
 PY
 adb logcat -d -s GhostV1Combined:I '*:S' > "$out/combined-native.txt"
+
+# Exercise the new full-resolution path, using real decoded LK (not injected
+# vectors). Airplane mode is enabled only for this combined native run.
+adb shell cmd connectivity airplane-mode enable
+trap 'adb shell cmd connectivity airplane-mode disable || true' EXIT
+test "$(adb shell settings get global airplane_mode_on | tr -d '\r')" = 1
+adb shell am instrument -w -e class com.vyomyn.ai.ghost.v1.V1FullResolutionIntegrationTest "$runner" | tr -d '\r' | tee "$out/full-resolution-instrumentation.txt"
+grep -Eq '^OK \(1 test\)[[:space:]]*$' "$out/full-resolution-instrumentation.txt"
+adb shell cmd connectivity airplane-mode disable
+trap - EXIT
+for name in full-resolution.mp4 full-resolution.csv; do
+  remote="cache/ghost-v1-full-resolution/$name"
+  expected=$(adb shell run-as "$pkg" sha256sum "$remote" | tr -d '\r' | awk 'NR==1{print $1}')
+  [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+  adb exec-out run-as "$pkg" cat "$remote" > "$out/$name"
+  printf '%s  %s\n' "$expected" "$out/$name" | sha256sum --check | tee -a "$out/transfer-check.txt"
+done
+python3 - "$out" <<'PY'
+import csv,json,subprocess,sys
+from fractions import Fraction
+from pathlib import Path
+root=Path(sys.argv[1])
+row=next(csv.DictReader((root/"full-resolution.csv").open()))
+frames=int(row["frames"])
+assert int(row["samples"])==800*frames
+assert int(row["tracks"])>=18 and int(row["groups"])==2
+assert row["lane"]=="VARIATION" and int(row["changed"])>=18
+assert row["fade"]=="true" and float(row["peak"])<=10**(-1/20)
+probe=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-show_packets","-of","json",str(root/"full-resolution.mp4")]))
+v=next(x for x in probe["streams"] if x["codec_type"]=="video")
+a=next(x for x in probe["streams"] if x["codec_type"]=="audio")
+assert (v["width"],v["height"])==(1920,1080)
+assert a["codec_name"]=="aac" and a["sample_rate"]=="48000" and a["channels"]==2
+pts=[Fraction(x["pts_time"]) for x in probe["packets"] if x["stream_index"]==v["index"]]
+assert len(pts)==frames and all(abs(t-Fraction(i,60))<=Fraction(2,1000000) for i,t in enumerate(pts))
+assert abs(Fraction(a["duration_ts"])*Fraction(a["time_base"])-Fraction(frames,60))<=Fraction(1,48000)
+print("Offline full-resolution native LK and final mux:",row)
+PY
