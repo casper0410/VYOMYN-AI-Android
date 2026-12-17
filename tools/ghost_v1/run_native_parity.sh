@@ -134,7 +134,9 @@ assert (v["width"],v["height"])==(1920,1080)
 assert a["codec_name"]=="aac" and a["sample_rate"]=="48000" and a["channels"]==2
 pts=[Fraction(x["pts_time"]) for x in probe["packets"] if x["stream_index"]==v["index"]]
 assert len(pts)==frames and all(abs(t-Fraction(i,60))<=Fraction(2,1000000) for i,t in enumerate(pts))
-assert abs(Fraction(a["duration_ts"])*Fraction(a["time_base"])-Fraction(frames,60))<=Fraction(1,48000)
+audio_duration=Fraction(a["duration_ts"])*Fraction(a["time_base"])
+expected=Fraction(frames,60)
+assert abs(audio_duration-expected)<=Fraction(1,48000), (audio_duration,expected,(audio_duration-expected)*48000)
 decoded=json.loads(subprocess.check_output(["ffprobe","-v","error","-count_frames","-select_streams","v:0","-show_entries","stream=nb_read_frames,level,avg_frame_rate","-of","json",str(root/"full-resolution.mp4")]))["streams"][0]
 assert int(decoded["nb_read_frames"])==frames
 assert Fraction(decoded["avg_frame_rate"])==60

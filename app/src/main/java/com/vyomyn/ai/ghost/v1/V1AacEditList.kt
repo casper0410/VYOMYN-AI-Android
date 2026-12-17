@@ -56,8 +56,48 @@ internal object V1AacEditList {
         } else data.be().putLong(offset, value)
         return Box(box.type, data)
     }
-    private fun ticks(samples: Long, scale: Long, rate: Int): Long =
-        (Math.multiplyExact(samples, scale) + rate / 2) / rate
+    private fun gcd(a: Long, b: Long): Long {
+        var x=a;var y=b
+        while(y!=0L){val r=x%y;x=y;y=r}
+        return x
+    }
+
+    // The movie clock must express both existing movie ticks and every audio
+    // sample exactly. Merely rounding an edit to the muxer's 10 kHz clock can
+    // silently trim two or more samples from otherwise correct AAC.
+    private fun commonScale(old: Long, rate: Int): Long =
+        Math.multiplyExact(old/gcd(old,rate.toLong()),rate.toLong()).also {
+            require(it in 1..0xffffffffL) { "Exact movie timescale exceeds MP4 range" }
+        }
+
+    private fun withScale(box: Box, newScale: Long): Box {
+        val data=box.payload.copyOf()
+        data.be().putInt(if(version(box)==0)12 else 20,newScale.toInt())
+        return Box(box.type,data)
+    }
+
+    // Non-audio edit-list durations are movie ticks; media_time and rate are
+    // in the original media clock and must remain untouched.
+    private fun scaleEdits(edts: Box, factor: Long): Box =
+        container("edts",edts.children().map { box ->
+            if(box.type!="elst")return@map box
+            val data=box.payload.copyOf()
+            val b=data.be()
+            val v=version(box)
+            val stride=if(v==0)12 else 20
+            require(data.size>=8)
+            val count=b.getInt(4)
+            require(count>=0 && 8L+count.toLong()*stride==data.size.toLong())
+            repeat(count){i->
+                val off=8+i*stride
+                val n=if(v==0)b.getInt(off).toLong().and(0xffffffffL) else b.getLong(off)
+                require(n>=0)
+                val scaled=Math.multiplyExact(n,factor)
+                if(v==0){require(scaled<=0xffffffffL);b.putInt(off,scaled.toInt())}
+                else b.putLong(off,scaled)
+            }
+            Box(box.type,data)
+        })
 
     fun apply(file: File, delay: Long, frames: Long, rate: Int, checkpoint: () -> Unit = {}) {
         require(delay >= 0 && frames > 0 && rate > 0)
@@ -89,8 +129,10 @@ internal object V1AacEditList {
             require(mediaFound)
             val children = requireNotNull(movie).children()
             val header = children.one("mvhd")
-            val movieScale = scale(header)
-            val logicalDuration = ticks(frames, movieScale, rate)
+            val oldMovieScale = scale(header)
+            val movieScale = commonScale(oldMovieScale,rate)
+            val factor = movieScale/oldMovieScale
+            val logicalDuration = Math.multiplyExact(frames,movieScale/rate)
             require(logicalDuration > 0)
             var audioCount = 0
             var movieDuration = 0L
@@ -104,8 +146,15 @@ internal object V1AacEditList {
                 val kind = handler.copyOfRange(8, 12).toString(Charsets.US_ASCII)
                 val tkhd = parts.one("tkhd")
                 if (kind != "soun") {
-                    movieDuration = maxOf(movieDuration, duration(tkhd, true))
-                    return@map trak
+                    val scaledDuration=Math.multiplyExact(duration(tkhd,true),factor)
+                    movieDuration=maxOf(movieDuration,scaledDuration)
+                    return@map container("trak",parts.map {
+                        when(it.type){
+                            "tkhd"->withDuration(it,scaledDuration,true)
+                            "edts"->scaleEdits(it,factor)
+                            else->it
+                        }
+                    })
                 }
                 audioCount++
                 val mdhd = media.one("mdhd")
@@ -126,7 +175,7 @@ internal object V1AacEditList {
             }
             require(audioCount == 1)
             val replacement = container("moov", tracks.map {
-                if (it.type == "mvhd") withDuration(it, movieDuration, false) else it
+                if (it.type == "mvhd") withDuration(withScale(it,movieScale), movieDuration, false) else it
             }).bytes()
             checkpoint()
             // Append first, then retire the old movie box without shifting any mdat bytes.

@@ -73,5 +73,10 @@ Branch: integration/ghost-v1-native.
 - Explicit emulator-only qualification configuration requests 30 fps / 10 Mbps from the encoder while retaining every scheduled 1080p output frame at the original 60 Hz PTS and 48 kHz audio clock. Independently decode/count all frames and check average frame rate. Capture codec capability/format diagnostics. This is a render and timeline diagnostic, NOT production codec-level compliance or sustained 1080p60 hardware qualification; no production setting is changed. On actual devices the 60 fps / 19 Mbps request remains intact. CI pending.
 - Full-resolution hardware encoder acceptance remains outstanding. Do not use the diagnostic output as a release artifact.
 
+## E3 audio clock correction
+- 34675e3 host 49943144881 passed. Android instrumentation in 49943144918 passed every test including offline 1080p native LK/render (113 actual tracks, 2 groups, 95 changed frames, variation, fade). Independent host checker failed the final AAC duration: downloaded artifact 17065439493 reports 263 video frames at exactly 60 fps, but 210398 instead of 210400 logical audio samples. The existing movie clock was 10000 Hz and rounded the edit duration.
+- Correct AAC edit publication using LCM(original movie scale,48000), rescale all other track durations and edit-list segment durations exactly, preserve media clocks/start offsets, and write the exact logical sample duration. Local metadata-only reproduction on the downloaded MP4 with movie scale 240000 produced 210400 samples, 263 decoded video frames and average 60/1 without changing encoded media. Native Kotlin implementation still requires CI. No threshold relaxation or additional standalone package.
+- Emulator encoder remains Level 4.1 diagnostic only; production hardware settings are unchanged.
+
 ## Remaining
 Real positive independent HP/SnD/Control scan and full gameplay render, source/reference parity, production Studio wiring and durable recovery, physical device qualification. No kill-to-beat synchronization or mandatory processing deadline. No model replacement. No merge or APK release until mandatory combined qualification.
